@@ -553,3 +553,16 @@ be independently satisfied by those claims. Missing/duplicate criteria or
 unsupported citations become unverified. Declared omissions make coverage
 incomplete. The integration owns source transport, authorization, storage and
 cleanup; the engine performs no automatic retry of a paid model call.
+
+
+### Pull request review language
+
+The host setting `review_language` defaults to `english`. Set it to
+`pull_request` to match the author's description or title, with English as the
+fallback for unclear prose. The report, inline comments, diagram labels and
+coverage notes share that language. Source snippets and GitHub commands stay
+verbatim. The first model response selects the locale for every part of the
+review. For every non-English language, that same response translates all
+headings and publication labels. The engine saves those labels with the report
+and reuses them for later batches and rendering. An entirely excluded change skips inference and
+shows the PR title, revision and excluded file count.

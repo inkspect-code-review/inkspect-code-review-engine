@@ -14,10 +14,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{err, Code, Result};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewLanguage {
+    #[default]
+    English,
+    PullRequest,
+}
+
 /// Operator-owned configuration. Loaded once at startup from a trusted file
 /// and/or environment; a job can never override any of it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
+    #[serde(default)]
+    pub review_language: ReviewLanguage,
     #[serde(default)]
     pub diagram_direction: crate::domain::DiagramDirection,
     /// AWS region for the review model (Bedrock Converse).

@@ -37,6 +37,7 @@ mod index_progress;
 mod model;
 mod pipeline;
 mod review_batches;
+mod review_locale;
 mod validation_json;
 mod prompts;
 mod provider_usage;
@@ -182,7 +183,7 @@ async fn run(cli: Cli) -> error::Result<()> {
         },
         Command::Render { report, out } => {
             let mut report: domain::Report = load_json(&report, "saved report")?;
-            render::attach(&mut report);
+            render::attach_saved(&mut report)?;
             std::fs::write(out, serde_json::to_vec(&report.presentation).map_err(|_| error::err(error::Code::Internal, "presentation encoding failed"))?)
                 .map_err(|_| error::err(error::Code::Internal, "presentation write failed"))?;
             Ok(())

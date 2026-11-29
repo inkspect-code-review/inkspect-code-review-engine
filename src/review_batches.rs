@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::config::{HostConfig, ReviewJob};
 use crate::domain::{Decision, Report, SourceRevision, VerificationGap};
 use crate::error::{err, Code, Result};
+use crate::review_locale::fill;
 use crate::git::{ChangedFile, DiffSummary};
 use crate::model::{ReviewModel, CONTEXT_LIMIT};
 use crate::retrieval::Retrieved;
@@ -178,6 +179,8 @@ impl Prompt<'_> {
 }
 
 struct RequestLimits<'a> {
+    language: crate::config::ReviewLanguage,
+    locale: Option<crate::review_locale::ReviewLocale>,
     window: Option<usize>,
     budget: Option<&'a HostConfig>,
     remaining: u128,
@@ -188,6 +191,8 @@ impl<'a> RequestLimits<'a> {
         let enforce = host.budget_nano_usd > 0 && host.best_effort_review_bytes.is_none();
         Self {
             window,
+            language: host.review_language,
+            locale: None,
             budget: enforce.then_some(host),
             remaining: host.budget_nano_usd.into(),
         }
@@ -260,7 +265,7 @@ pub async fn run_with_context(
         notes: json!(job.review_notes),
         job,
     };
-    let system = prompts::system_prompt(&prompt.nonce);
+    let system = prompts::review_system_prompt(&prompt.nonce, host.review_language);
     let summaries: BTreeMap<_, _> = if scoped.is_none() && job.prior_findings.is_empty() {
         diff.files
             .iter()
@@ -388,17 +393,12 @@ pub async fn run_with_context(
         }
         let mut merged = combine(reports)?;
         if missing_links > 0 {
-            mark_gap(&mut merged,format!("Cross-file context exceeded the model window for {missing_links} change fragment(s)."));
+            let reason = fill(&merged.locale.labels().cross_file, &[("count", &missing_links.to_string())]);
+            mark_gap(&mut merged, reason);
         }
         if !omitted.is_empty() {
-            mark_gap(
-                &mut merged,
-                format!(
-                    "{} change fragment(s) exceeded the model's input limit: {}",
-                    omitted.len(),
-                    omitted.join(", ")
-                ),
-            );
+            let reason = fill(&merged.locale.labels().input_limit, &[("count", &omitted.len().to_string()), ("paths", &omitted.join(", "))]);
+            mark_gap(&mut merged, reason);
         }
         merged
     };
@@ -419,12 +419,11 @@ fn note_binary_files(report: &mut Report, diff: &DiffSummary) {
         return;
     }
     let remaining = paths.count();
-    let mut note = format!(
-        "Binary content has no text diff to review: {}",
-        listed.join(", ")
-    );
+    let labels = report.locale.labels();
+    let mut note = fill(&labels.binary, &[("paths", &listed.join(", "))]);
     if remaining > 0 {
-        note.push_str(&format!(" and {remaining} more"));
+        note.push(' ');
+        note.push_str(&fill(&labels.more, &[("count", &remaining.to_string())]));
     }
     report.presentation_notes.push(note);
 }
@@ -504,10 +503,7 @@ async fn review_summaries(
         reports.push(verified_report(model, prompt.job, target, base, diff, raw));
     }
     let mut report = combine(reports)?;
-    report.presentation_notes.push(format!(
-        "Reviewed {} added validation JSON file(s) using sampled values and field counts.",
-        summaries.len()
-    ));
+    report.presentation_notes.push(fill(&report.locale.labels().sampled, &[("count", &summaries.len().to_string())]));
     note_binary_files(&mut report, diff);
     Ok(Some(report))
 }
@@ -540,6 +536,8 @@ async fn infer_if_fits(
     user: &str,
     limits: &mut RequestLimits<'_>,
 ) -> Result<Option<crate::model::RawReview>> {
+    let pinned = limits.locale.as_ref().map(|locale| prompts::pinned_language_prompt(system, locale));
+    let system = pinned.as_deref().unwrap_or(system);
     let tokens = if limits.window.is_some() || limits.budget.is_some() {
         model.count_input(system, user).await?
     } else {
@@ -549,8 +547,13 @@ async fn infer_if_fits(
         return Ok(None);
     };
     limits.remaining -= cost;
-    match model.review(system, user, job).await {
-        Ok(raw) => Ok(Some(raw)),
+    match model.review(system, user, job, limits.language, limits.locale.as_ref()).await {
+        Ok(raw) => {
+            if limits.language == crate::config::ReviewLanguage::PullRequest && limits.locale.is_none() {
+                limits.locale = Some(raw.locale.clone());
+            }
+            Ok(Some(raw))
+        },
         Err(e) if e.reason == CONTEXT_LIMIT => {
             limits.remaining += cost;
             Ok(None)
@@ -725,9 +728,7 @@ fn combine(mut parts: Vec<Report>) -> Result<Report> {
     report.diagram = None;
     report.change_alignment = None;
     report.summary = review::sanitize_text(&summaries.join("\n\n"), 4000);
-    report.presentation_notes.push(format!(
-        "Combined {count} review passes for the same revision."
-    ));
+    report.presentation_notes.push(fill(&report.locale.labels().passes, &[("count", &count.to_string())]));
     Ok(report)
 }
 
@@ -789,6 +790,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let file_count = if split { 2 } else { 96 };
+        let title = "Ödeme formunu düzelt";
+        let description = "Kart doğrulaması başarısız olduğunda hatayı göster.";
         let server = std::thread::spawn(move || {
             let mut reviewed = Vec::new();
             for stream in listener.incoming() {
@@ -802,6 +805,13 @@ mod tests {
                 };
                 let prompt = conv["messages"][0]["content"][0]["text"].as_str().unwrap();
                 let payload: Value = serde_json::from_str(prompt.lines().nth(1).unwrap()).unwrap();
+                let system = conv["system"][0]["text"].as_str().unwrap();
+                assert!(system.contains(if split { "language of the author's own prose" } else { "Write the review in English." }));
+                if split && !reviewed.is_empty() {
+                    assert!(system.contains("selected review language is tr"));
+                    assert!(!system.contains("OUTPUT SCHEMA EXTENSION"));
+                }
+                assert_eq!(payload["untrusted_pull_request"], json!({"title":title,"body":description}));
                 let files = payload["untrusted_changed_source"].as_array().unwrap();
                 let paths: Vec<_> = files
                     .iter()
@@ -826,10 +836,16 @@ mod tests {
                     }
                     let finding=json!({"severity":"P2","title":"Contract mismatch","reason":"Synthetic mismatch",
                         "suggestion":"Update caller","verification":"Check both ends","path":paths[0],"start_line":1,"end_line":1});
+                    let mut review = json!({"summary":"Review complete","decision":"needs_changes","findings":[finding]});
+                    if split && reviewed.is_empty() {
+                        let mut labels: Value = serde_json::from_str(crate::review_locale::ENGLISH_CATALOG).unwrap();
+                        labels["passes"] = json!("{count} incelemenin sonuçları birleştirildi.");
+                        review["localization"] = json!({"language":"tr","labels":labels});
+                    }
                     reviewed.extend(paths);
                     if fail_second && reviewed.len()==2 {status="500 Internal Server Error";json!({"message":"inference status unknown"})}
                     else {json!({"output":{"message":{"role":"assistant","content":[{"text":
-                        json!({"summary":"Review complete","decision":"needs_changes","findings":[finding]}).to_string()}]}},
+                        review.to_string()}]}},
                         "stopReason":"end_turn","usage":{"inputTokens":50,"outputTokens":10,"totalTokens":60},"metrics":{"latencyMs":1}})}
                 }.to_string();
                 write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
@@ -866,12 +882,14 @@ mod tests {
         let target = job.target_revision();
         let mut base = target.clone();
         base.revision_id = job.base_sha.clone();
+        let mut settings = host();
+        if split { settings.review_language = crate::config::ReviewLanguage::PullRequest; }
         let result = run(
             &model,
-            &host(),
+            &settings,
             &job,
-            "Change",
-            "",
+            title,
+            description,
             &diff,
             &[],
             &target,
@@ -883,6 +901,10 @@ mod tests {
         } else {
             let report = result.unwrap();
             assert!(report.run.coverage_complete);
+            assert_eq!(report.locale.language, if split { "tr" } else { "en" });
+            if split {
+                assert!(report.presentation_notes.iter().any(|note| note.contains("sonuçları birleştirildi")));
+            }
             assert_eq!(report.findings.len(), if split { 2 } else { 1 });
             assert_eq!(report.decision, Decision::NeedsChanges);
         }

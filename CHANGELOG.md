@@ -11,6 +11,10 @@ included. The package's `0.1.0` version does not imply a published tagged releas
 
 ## Unreleased
 
+- 2026-11-29 — Generate review headings and GitHub labels in the selected PR language with the first review response, including Turkish.
+
+- 2026-11-28 — Render the complete pull request review in the selected language, including findings, scores, coverage notes and inline comments.
+
 - 2026-11-27 — Emit an activity receipt when a review starts preparing its repository index, including the indexed revision when known.
 
 - 2026-11-27 — Render PR diagrams vertically by default, with diamonds for decisions and distinct colors for decisions and issues. Hosts can select a horizontal layout.

@@ -13,6 +13,7 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::review_locale::{ReviewLocale, fill};
 use crate::domain::{
     Decision, Diagram, DiagramEdge, DiagramNode, Finding, Location, Report, ReviewExclusions,
     ReviewRun, Severity, SourceRevision,
@@ -112,6 +113,7 @@ pub fn build_report(
     diff: &DiffSummary,
     raw: RawReview,
 ) -> Report {
+    let labels = raw.locale.labels();
     let mut findings: Vec<Finding> = Vec::new();
     let mut discarded = 0usize;
     let mut notes: Vec<String> = Vec::new();
@@ -146,9 +148,7 @@ pub fn build_report(
     findings.sort_by(|a, b| a.severity.cmp(&b.severity).then(a.id.cmp(&b.id)));
 
     if discarded > 0 {
-        notes.push(format!(
-            "Discarded {discarded} candidate finding(s) that did not cite a changed line."
-        ));
+        notes.push(fill(&labels.discarded, &[("count", &discarded.to_string())]));
     }
 
     // Decision: engine-derived, not taken from the model, so a prompt-injected
@@ -173,7 +173,7 @@ pub fn build_report(
         security: map_score(s.security),
     });
 
-    let diagram = raw.diagram.and_then(|d| validate_diagram(d, &mut notes));
+    let diagram = raw.diagram.and_then(|d| validate_diagram(d, &mut notes, labels));
 
     // Carry alignment through, bounding and sanitizing the model's prose. The
     // level is normalized to the allowed set; anything else becomes "unclear".
@@ -189,6 +189,7 @@ pub fn build_report(
     });
 
     Report {
+        locale: raw.locale,
         presentation: None, resolved_findings: Vec::new(),
         schema_version: "1".into(),
         run: ReviewRun {
@@ -220,7 +221,7 @@ pub fn build_report(
 /// whenever a policy exists, and a short note when it excluded files.
 pub fn with_exclusions(mut report: Report, exclusions: Option<ReviewExclusions>) -> Report {
     if let Some(e) = exclusions.as_ref().filter(|e| e.excluded_files > 0) {
-        report.presentation_notes.push(e.note());
+        report.presentation_notes.push(e.localized_note(&report.locale));
     }
     report.run.exclusions = exclusions;
     report
@@ -237,6 +238,7 @@ pub fn excluded_report(
     exclusions: ReviewExclusions,
 ) -> Report {
     let report = Report {
+        locale: ReviewLocale::default(),
         presentation: None, resolved_findings: Vec::new(),
         schema_version: "1".into(),
         run: ReviewRun {
@@ -266,7 +268,7 @@ pub fn excluded_report(
 }
 
 /// Validate the model diagram into the domain shape, or drop it with a note.
-fn validate_diagram(d: RawDiagram, notes: &mut Vec<String>) -> Option<Diagram> {
+fn validate_diagram(d: RawDiagram, notes: &mut Vec<String>, labels: &crate::review_locale::Labels) -> Option<Diagram> {
     if !d.meaningful {
         return None;
     }
@@ -280,7 +282,7 @@ fn validate_diagram(d: RawDiagram, notes: &mut Vec<String>) -> Option<Diagram> {
         || d.edges.is_empty()
         || d.edges.len() > 60
     {
-        notes.push("The behavior diagram was omitted: it did not meet the size/shape rules.".into());
+        notes.push(labels.diagram_shape.clone());
         return None;
     }
     let mut ids = std::collections::HashSet::new();
@@ -292,7 +294,7 @@ fn validate_diagram(d: RawDiagram, notes: &mut Vec<String>) -> Option<Diagram> {
             || n.label.len() > 200
             || !ids.insert(n.id.clone())
         {
-            notes.push("The behavior diagram was omitted: invalid node.".into());
+            notes.push(labels.diagram_node.clone());
             return None;
         }
         nodes.push(DiagramNode {
@@ -306,7 +308,7 @@ fn validate_diagram(d: RawDiagram, notes: &mut Vec<String>) -> Option<Diagram> {
     let mut edges = Vec::with_capacity(d.edges.len());
     for e in d.edges {
         if !ids.contains(&e.from) || !ids.contains(&e.to) || e.label.len() > 200 {
-            notes.push("The behavior diagram was omitted: invalid edge.".into());
+            notes.push(labels.diagram_edge.clone());
             return None;
         }
         edges.push(DiagramEdge {

@@ -136,7 +136,7 @@ impl GitHub {
         &self,
         job: &ReviewJob,
         findings: &[Finding],
-        body_markdown: &str,
+        presentation: &crate::domain::Presentation,
     ) -> Result<usize> {
         let write = self
             .write_token
@@ -145,7 +145,7 @@ impl GitHub {
 
         let patches = self.pr_patches(job).await?;
         let comments: Vec<_> = findings.iter().filter_map(|finding| {
-            inline_comment(&job.run_id, finding, patches.get(&finding.location.path)?)
+            inline_comment(&job.run_id, finding, patches.get(&finding.location.path)?, presentation.github_findings.get(&finding.id)?)
         }).collect();
 
         let posted = comments.len();
@@ -155,7 +155,7 @@ impl GitHub {
         let body = serde_json::json!({
             "commit_id": job.head_sha,
             "event": "COMMENT",
-            "body": body_markdown,
+            "body": presentation.github_summary,
             "comments": comments,
         });
 
@@ -198,14 +198,14 @@ impl GitHub {
     }
 }
 
-fn inline_comment(run_id: &str, finding: &Finding, patch: &str) -> Option<serde_json::Value> {
+fn inline_comment(run_id: &str, finding: &Finding, patch: &str, body: &str) -> Option<serde_json::Value> {
     let loc = &finding.location;
     crate::git::selected_lines(patch, loc.start_line, loc.end_line)?;
     let mut comment = serde_json::json!({
         "path": loc.path,
         "line": loc.end_line,
         "side": "RIGHT",
-        "body": format!("<!-- inkspect:{}:{} -->\n{}", run_id, finding.id, crate::render::finding_comment(finding)),
+        "body": format!("<!-- inkspect:{}:{} -->\n{}", run_id, finding.id, body),
     });
     if loc.start_line != loc.end_line {
         comment["start_line"] = loc.start_line.into();
@@ -280,13 +280,13 @@ mod tests {
         let body = &presentation.github_findings[&finding.id];
         assert!(body.contains("\n\n```suggestion\n\tcorrect();\n    finish();\n\n```\n\n"));
         assert!(!presentation.github_summary.contains("```suggestion"));
-        let comment = inline_comment("test", finding, PATCH).unwrap();
+        let comment = inline_comment("test", finding, PATCH, body).unwrap();
         assert_eq!(comment["body"], format!("<!-- inkspect:test:{} -->\n{body}", finding.id));
         assert_eq!(comment["start_line"], 9);
         assert_eq!(comment["line"], 10);
         assert_eq!(comment["start_side"], "RIGHT");
         assert_eq!(comment["side"], "RIGHT");
-        assert!(inline_comment("test", finding, "@@ -8,2 +8,3 @@\n keep\n-old\n+    finish();\n").is_none());
+        assert!(inline_comment("test", finding, "@@ -8,2 +8,3 @@\n keep\n-old\n+    finish();\n", body).is_none());
     }
 
     #[test]
@@ -297,7 +297,7 @@ mod tests {
             (json!(["```","@name <tag>"]), "````suggestion\n```\n@name <tag>\n````"),
         ] {
             let report = review(9, 9, json!({"original":["    wrong();"], "replacement":replacement}));
-            let comment = inline_comment("test", &report.findings[0], PATCH).unwrap();
+            let comment = inline_comment("test", &report.findings[0], PATCH, &report.presentation.as_ref().unwrap().github_findings[&report.findings[0].id]).unwrap();
             assert!(comment["body"].as_str().unwrap().contains(expected));
             assert_eq!(comment["line"], 9);
             assert!(comment.get("start_line").is_none() && comment.get("start_side").is_none());

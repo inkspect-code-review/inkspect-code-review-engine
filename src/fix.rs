@@ -182,7 +182,7 @@ pub const MAX_ATTEMPTS: usize = 3;
 // Use exactly the all-findings prompt shown in the saved review. Legacy
 // reports without presentation are rendered locally; no new review/model call.
 fn source_fix_prompt(report: &mut Report) -> Result<String> {
-    if report.presentation.is_none() { crate::render::attach(report); }
+    if report.presentation.is_none() { crate::render::attach_saved(report)?; }
     let prompt = &report.presentation.as_ref().unwrap().fix_prompt;
     if prompt.trim().is_empty() { return Err(err(Code::QueueInvalid, "source fix prompt is empty")); }
     Ok(prompt.clone())
@@ -310,7 +310,7 @@ mod tests {
     fn saved_prompt_is_reused_exactly_and_legacy_reports_render_without_review() {
         use crate::domain::*;
         let mut report = Report {
-            presentation: None, resolved_findings: Vec::new(), schema_version:"1".into(),
+            locale: Default::default(), presentation: None, resolved_findings: Vec::new(), schema_version:"1".into(),
             run:ReviewRun { id:"source".into(),status:"completed".into(),freshness:"current".into(),
                 coverage_complete:true,target:SourceRevision::default(),base:SourceRevision::default(),
                 model:ModelSelection{provider:"bedrock".into(),model_id:"model".into()},exclusions:None,review_notes:vec![] },

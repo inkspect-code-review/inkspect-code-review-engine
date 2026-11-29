@@ -158,6 +158,13 @@ pub async fn run(
                 &host.model_id,
                 all_excluded,
             );
+            if host.review_language == crate::config::ReviewLanguage::PullRequest {
+                // No model is called for an entirely excluded PR. Use the author's
+                // own title and the policy/counts rather than infer a language here.
+                report.locale = crate::review_locale::ReviewLocale::no_linguistic_content();
+                report.summary = review::sanitize_text(&snapshot.title, 400);
+                report.presentation_notes.clear();
+            }
             report.run.review_notes = job.review_notes.clone();
             crate::render::attach_with_direction(&mut report, host.diagram_direction);
             crate::telemetry::record(serde_json::json!({"kind":"report.ready"}))?;
@@ -189,7 +196,7 @@ pub async fn run(
         }
         let mut report = crate::review_batches::run_with_context(&model, host, job, &snapshot.title, &snapshot.body, &diff, &retrieved, &target, &base, scoped.as_ref()).await?;
         if contextual_documents > 0 {
-            report.presentation_notes.push(format!("Code-focused review. {contextual_documents} documentation or validation file(s) were searched for supporting excerpts."));
+            report.presentation_notes.push(crate::review_locale::fill(&report.locale.labels().documents, &[("count", &contextual_documents.to_string())]));
         }
         let mut report = review::with_exclusions(report, exclusions);
         report.run.review_notes = job.review_notes.clone();
@@ -202,7 +209,7 @@ pub async fn run(
     // Reserve the diff, instructions and review notes before allocating RAG.
     // This is the existing host byte ceiling, not an estimated token count.
     let nonce = prompts::new_nonce();
-    let system = prompts::system_prompt(&nonce);
+    let system = prompts::review_system_prompt(&nonce, host.review_language);
     let notes_json = serde_json::to_value(&job.review_notes).unwrap_or(serde_json::Value::Null);
     let limit = host.best_effort_review_bytes.unwrap_or(host.model_max_request_bytes);
     let original_files = diff.files.len();
@@ -268,7 +275,7 @@ pub async fn run(
         || request_bytes > limit) {
         return Err(crate::error::err(Code::Model, "model budget or request limit exceeded"));
     }
-    let raw = model.review(&system, &user, job).await?;
+    let raw = model.review(&system, &user, job, host.review_language, None).await?;
     let resolutions = review::verified_resolutions(prior, &diff, &raw);
 
     // Verify + assemble the report.
@@ -287,9 +294,7 @@ pub async fn run(
         if matches!(report.decision, crate::domain::Decision::ReadyForReview) {
             report.decision = crate::domain::Decision::NeedsEvidence;
         }
-        report.presentation_notes.push(format!(
-            "Reviewed {} of {} changed files within the model request limit.", diff.files.len(), original_files
-        ));
+        report.presentation_notes.push(crate::review_locale::fill(&report.locale.labels().limited, &[("reviewed", &diff.files.len().to_string()), ("total", &original_files.to_string())]));
     }
     report.resolved_findings = resolutions;
     report.run.review_notes = job.review_notes.clone();
@@ -328,7 +333,7 @@ async fn publish(gh: &GitHub, job: &ReviewJob, report: &Report) {
         return;
     }
     let Some(presentation) = &report.presentation else { return };
-    match gh.publish_inline(job, &report.findings, &presentation.github_summary).await {
+    match gh.publish_inline(job, &report.findings, presentation).await {
         Ok(n) => tracing::info!(comments = n, "posted review with {n} inline comment(s)"),
         Err(e) => tracing::warn!(error = %e, "inline publish failed"),
     }

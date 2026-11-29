@@ -117,6 +117,11 @@ pub struct RawScores {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawReview {
+    #[serde(default)]
+    pub localization: Option<crate::review_locale::RawLocale>,
+    // Populated only by a PR model call with a trusted language preference.
+    #[serde(skip)]
+    pub locale: crate::review_locale::ReviewLocale,
     pub summary: String,
     /// The model's suggested decision. Advisory only: the engine derives the
     /// authoritative decision from verified findings, so a prompt-injected
@@ -229,8 +234,18 @@ impl ReviewModel {
     }
 
     /// Make a Converse call and return the parsed review.
-    pub async fn review(&self, system: &str, user: &str, job: &crate::config::ReviewJob) -> Result<RawReview> {
-        parse_review(&self.complete(system, user, job).await?)
+    pub async fn review(&self, system: &str, user: &str, job: &crate::config::ReviewJob, language: crate::config::ReviewLanguage, pinned: Option<&crate::review_locale::ReviewLocale>) -> Result<RawReview> {
+        let mut raw = parse_review(&self.complete(system, user, job).await?)?;
+        if let Some(locale) = pinned {
+            if raw.localization.as_ref().is_some_and(|other| !other.language.eq_ignore_ascii_case(&locale.language)) {
+                return Err(err(Code::Model, "inconsistent language across review parts"));
+            }
+            raw.locale = locale.clone();
+        } else if language == crate::config::ReviewLanguage::PullRequest {
+            let supplied = raw.localization.take().ok_or_else(|| err(Code::Model, "missing review localization"))?;
+            raw.locale = supplied.into_review_locale().map_err(|_| err(Code::Model, "invalid review localization"))?;
+        }
+        Ok(raw)
     }
 
     pub async fn complete(&self, system: &str, user: &str, job: &crate::config::ReviewJob) -> Result<String> {
