@@ -23,6 +23,18 @@ pub fn attach_with_direction(report: &mut Report, direction: crate::domain::Diag
     attach(report);
 }
 
+/// A saved review can predate persisted model labels. Keep its original wording.
+pub fn attach_saved(report: &mut Report) -> crate::error::Result<()> {
+    if report.locale.needs_saved_presentation() {
+        if report.presentation.is_none() {
+            return Err(crate::error::err(crate::error::Code::QueueInvalid, "saved review has no presentation or translated labels"));
+        }
+    } else {
+        attach(report);
+    }
+    Ok(())
+}
+
 /// One source for CLI output, persisted reports, and both GitHub publishers.
 pub fn attach(report: &mut Report) {
     let labels = report.locale.labels();
@@ -116,7 +128,7 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
         }
     }
 
-    b.push_str(&format!("## {}\n\n", headline(report.decision, labels)));
+    b.push_str(&format!("## {}\n\n", headline(report.decision, &report.locale)));
     b.push_str(&format!("{}: {}\n\n", if report.run.target.provider == "local" {&labels.snapshot} else {&labels.commit}, md(&report.run.target.revision_id)));
     b.push_str(&md(&report.summary));
     b.push_str("\n\n");
@@ -251,12 +263,14 @@ fn improvement_prompt(area: &str, s: &crate::domain::Score, locale: &crate::revi
 }
 
 /// The headline reflects the review outcome, not who reviews next.
-fn headline(d: Decision, labels: &Labels) -> &str {
-    match d {
-        Decision::NeedsChanges => &labels.needs_changes,
-        Decision::NeedsEvidence => &labels.needs_evidence,
-        Decision::ReadyForReview => &labels.ready,
-    }
+fn headline(d: Decision, locale: &crate::review_locale::ReviewLocale) -> String {
+    let labels = locale.labels();
+    let (symbol, title) = match d {
+        Decision::NeedsChanges => ("⛔", &labels.needs_changes),
+        Decision::NeedsEvidence => ("⚠️", &labels.needs_evidence),
+        Decision::ReadyForReview => ("✅", &labels.ready),
+    };
+    locale.outcome_title(symbol, title)
 }
 
 fn alignment_label<'a>(level: &str, labels: &'a Labels) -> &'a str {
@@ -461,9 +475,24 @@ mod tests {
     }
 
     #[test]
-    fn turkish_report_and_inline_share_the_same_language_after_storage() {
+    fn model_labels_reach_saved_reports_and_inline_comments() {
         let mut report = sample_report();
-        report.locale = serde_json::from_value(serde_json::json!({"language":"tr-TR"})).unwrap();
+        let mut labels: serde_json::Value = serde_json::from_str(crate::review_locale::ENGLISH_CATALOG).unwrap();
+        for (key, text) in [
+            ("needs_changes", "Değişiklik gerekiyor"), ("intent", "PR amacıyla uyumu"),
+            ("scores", "Puanlar"), ("quality", "Kod kalitesi"), ("context", "Bağlam"),
+            ("task", "Görev"), ("incomplete", "İnceleme kapsamı eksik"), ("findings", "Bulgular"),
+            ("location", "Konum"), ("fix", "Düzeltme önerisi"), ("verification", "Doğrulama"),
+            ("full_report", "Raporun tamamını aç"), ("footer", "İnceleyen: {brand} · {version}"),
+            ("rerun", "Otomatik inceleme için {command} yazın."), ("continued", "Süren bulgular"),
+            ("check_blocking", "Engelleyici bulgular"),
+        ] {
+            labels[key] = text.into();
+        }
+        let response: crate::review_locale::RawLocale = serde_json::from_value(
+            serde_json::json!({"language":"tr-TR", "labels": labels})
+        ).unwrap();
+        report.locale = response.into_review_locale().unwrap();
         report.summary = "Oturum süresi kontrol edildi.".into();
         report.change_alignment.as_mut().unwrap().rationale = "Amaçla uyumlu.".into();
         let scores = report.scores.as_mut().unwrap();
@@ -484,16 +513,24 @@ mod tests {
         let presentation = stored.presentation.as_ref().unwrap();
         assert_eq!(markdown(&stored), presentation.github_summary);
         let body = &presentation.github_summary;
-        for label in ["Değişiklik gerekiyor", "PR amacıyla uyumu", "### Puanlar", "Kod&nbsp;kalitesi",
+        for label in ["## ⛔ Değişiklik gerekiyor", "PR amacıyla uyumu", "### Puanlar", "Kod&nbsp;kalitesi",
                       "Bağlam:", "Görev:", "İnceleme kapsamı eksik", "### Bulgular", "Konum:",
-                      "**Önerilen düzeltme:**", "**Doğrulama:**", "Raporun tamamını", "İnceleyen:"] {
+                      "**Düzeltme önerisi:**", "**Doğrulama:**", "Raporun tamamını", "İnceleyen:"] {
             assert!(body.contains(label), "{label}");
         }
         let inline = &presentation.github_findings["F-1"];
-        assert!(inline.contains("**Önerilen düzeltme**") && inline.contains("**Doğrulama**"));
+        assert!(inline.contains("**Düzeltme önerisi**") && inline.contains("**Doğrulama**"));
         assert!(inline.contains("Otomatik inceleme") && inline.contains(" review again`"));
         assert!(inline.contains("```suggestion\ncheckExpiry();\n```"));
-        assert_eq!(presentation.publication_labels["continued"], "Önceki incelemelerden devam eden bulgular");
+        assert_eq!(presentation.publication_labels["continued"], "Süren bulgular");
+        assert_eq!(presentation.publication_labels["check_blocking"], "⛔ Engelleyici bulgular");
+        let mut legacy = serde_json::to_value(&stored).unwrap();
+        legacy["locale"].as_object_mut().unwrap().remove("labels");
+        let mut legacy: Report = serde_json::from_value(legacy).unwrap();
+        attach_saved(&mut legacy).unwrap();
+        assert_eq!(legacy.presentation.as_ref().unwrap().github_summary, *body);
+        legacy.presentation = None;
+        assert!(attach_saved(&mut legacy).is_err());
         for label in ["Suggested fix", "Verification", "Reviewed by", "[!NOTE]", "View the full report"] {
             assert!(!body.contains(label) && !inline.contains(label), "{label}");
         }

@@ -562,6 +562,7 @@ The host setting `review_language` defaults to `english`. Set it to
 fallback for unclear prose. The report, inline comments, diagram labels and
 coverage notes share that language. Source snippets and GitHub commands stay
 verbatim. The first model response selects the locale for every part of the
-review. English and Turkish use bundled labels. Other languages supply their
-labels in that same response. An entirely excluded change skips inference and
+review. For every non-English language, that same response translates all
+headings and publication labels. The engine saves those labels with the report
+and reuses them for later batches and rendering. An entirely excluded change skips inference and
 shows the PR title, revision and excluded file count.

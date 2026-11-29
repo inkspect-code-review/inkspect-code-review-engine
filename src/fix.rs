@@ -182,7 +182,7 @@ pub const MAX_ATTEMPTS: usize = 3;
 // Use exactly the all-findings prompt shown in the saved review. Legacy
 // reports without presentation are rendered locally; no new review/model call.
 fn source_fix_prompt(report: &mut Report) -> Result<String> {
-    if report.presentation.is_none() { crate::render::attach(report); }
+    if report.presentation.is_none() { crate::render::attach_saved(report)?; }
     let prompt = &report.presentation.as_ref().unwrap().fix_prompt;
     if prompt.trim().is_empty() { return Err(err(Code::QueueInvalid, "source fix prompt is empty")); }
     Ok(prompt.clone())

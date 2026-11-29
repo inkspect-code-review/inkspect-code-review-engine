@@ -243,8 +243,7 @@ impl ReviewModel {
             raw.locale = locale.clone();
         } else if language == crate::config::ReviewLanguage::PullRequest {
             let supplied = raw.localization.take().ok_or_else(|| err(Code::Model, "missing review localization"))?;
-            raw.locale = supplied.try_into().map_err(|_| err(Code::Model, "invalid review localization"))?;
-            if raw.locale.scope_only() { return Err(err(Code::Model, "missing review language")); }
+            raw.locale = supplied.into_review_locale().map_err(|_| err(Code::Model, "invalid review localization"))?;
         }
         Ok(raw)
     }

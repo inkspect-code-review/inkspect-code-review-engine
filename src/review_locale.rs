@@ -4,8 +4,6 @@ use std::sync::LazyLock;
 
 pub const ENGLISH_CATALOG: &str = include_str!("review_locales/en.json");
 static ENGLISH: LazyLock<Labels> = LazyLock::new(|| serde_json::from_str(ENGLISH_CATALOG).unwrap());
-static TURKISH: LazyLock<Labels> =
-    LazyLock::new(|| serde_json::from_str(include_str!("review_locales/tr.json")).unwrap());
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -99,29 +97,22 @@ impl TryFrom<RawLocale> for ReviewLocale {
         let language = raw.language.to_ascii_lowercase();
         let labels = match primary.to_ascii_lowercase().as_str() {
             "zxx" if language == "zxx" => None,
-            "en" | "tr" => None,
+            "en" => None,
             "und" | "zxx" => return Err("undetermined review language"),
-            _ => {
-                let mut labels = raw.labels.ok_or("missing review labels")?;
-                let values = serde_json::to_value(&labels).unwrap();
-                let originals = serde_json::to_value(&*ENGLISH).unwrap();
-                for (key, original) in originals.as_object().unwrap() {
-                    let value = values[key].as_str().unwrap();
-                    if !valid_translation(value, original.as_str().unwrap()) {
-                        return Err("invalid review label");
+            _ => raw
+                .labels
+                .map(|labels| {
+                    let values = serde_json::to_value(&labels).unwrap();
+                    let originals = serde_json::to_value(&*ENGLISH).unwrap();
+                    for (key, original) in originals.as_object().unwrap() {
+                        let value = values[key].as_str().unwrap();
+                        if !valid_translation(value, original.as_str().unwrap()) {
+                            return Err("invalid review label");
+                        }
                     }
-                }
-                // A translation returned by the reviewer cannot relabel a verified
-                // blocking verdict as an approval, or reverse a GitHub check.
-                let [changes, evidence, ready] = verdicts(primary);
-                labels.needs_changes = changes.into();
-                labels.needs_evidence = evidence.into();
-                labels.ready = ready.into();
-                labels.check_clean = "✅".into();
-                labels.check_blocking = "⛔".into();
-                labels.check_incomplete = "⚠️".into();
-                Some(labels)
-            }
+                    Ok(labels)
+                })
+                .transpose()?,
         };
         Ok(Self { language, labels })
     }
@@ -163,9 +154,6 @@ impl ReviewLocale {
             ("inline", &labels.inline),
             ("verified", &labels.verified),
             ("view_change", &labels.view_change),
-            ("check_blocking", &labels.check_blocking),
-            ("check_clean", &labels.check_clean),
-            ("check_incomplete", &labels.check_incomplete),
             ("check_range", &labels.check_range),
             ("incomplete", &labels.incomplete),
             ("followup", &labels.followup),
@@ -174,6 +162,13 @@ impl ReviewLocale {
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value.clone()))
         .collect();
+        for (key, symbol, title) in [
+            ("check_blocking", "⛔", &labels.check_blocking),
+            ("check_clean", "✅", &labels.check_clean),
+            ("check_incomplete", "⚠️", &labels.check_incomplete),
+        ] {
+            copy.insert(key.into(), self.outcome_title(symbol, title));
+        }
         if self.scope_only() {
             for (key, value) in [
                 ("followup", "{revision} · {link}"),
@@ -191,81 +186,31 @@ impl ReviewLocale {
         self.language.is_empty() || self.language.split('-').next() == Some("en")
     }
     pub fn labels(&self) -> &Labels {
-        self.labels.as_deref().unwrap_or_else(|| {
-            if self.language.split('-').next() == Some("tr") {
-                &TURKISH
-            } else {
-                &ENGLISH
-            }
-        })
+        self.labels.as_deref().unwrap_or(&ENGLISH)
+    }
+
+    /// Some older reports saved only an outcome symbol in place of a title.
+    pub fn outcome_title(&self, symbol: &str, title: &str) -> String {
+        if self.english() || title == symbol {
+            title.to_owned()
+        } else {
+            format!("{symbol} {title}")
+        }
+    }
+
+    /// Older saved reports kept their rendered presentation without its source labels.
+    pub fn needs_saved_presentation(&self) -> bool {
+        !self.english() && !self.scope_only() && self.labels.is_none()
     }
 }
 
-/// Outcome text belongs to the verifier. For a language without a vetted
-/// outcome translation, the status symbol accompanies the localized summary.
-fn verdicts(language: &str) -> [&'static str; 3] {
-    match language.to_ascii_lowercase().as_str() {
-        "de" => [
-            "Änderungen erforderlich",
-            "Überprüfung erforderlich",
-            "Keine blockierenden Probleme gefunden",
-        ],
-        "es" => [
-            "Se requieren cambios",
-            "Se necesita verificación",
-            "No se encontraron problemas bloqueantes",
-        ],
-        "fr" => [
-            "Modifications demandées",
-            "Vérification nécessaire",
-            "Aucun problème bloquant détecté",
-        ],
-        "it" => [
-            "Modifiche richieste",
-            "Verifica necessaria",
-            "Nessun problema bloccante rilevato",
-        ],
-        "pt" => [
-            "Alterações solicitadas",
-            "Verificação necessária",
-            "Nenhum problema bloqueante encontrado",
-        ],
-        "nl" => [
-            "Wijzigingen vereist",
-            "Verificatie vereist",
-            "Geen blokkerende problemen gevonden",
-        ],
-        "pl" => [
-            "Wymagane zmiany",
-            "Wymagana weryfikacja",
-            "Nie wykryto problemów blokujących",
-        ],
-        "uk" => [
-            "Потрібні зміни",
-            "Потрібна перевірка",
-            "Блокувальних проблем не виявлено",
-        ],
-        "ru" => [
-            "Требуются изменения",
-            "Требуется проверка",
-            "Блокирующих проблем не найдено",
-        ],
-        "ar" => [
-            "تغييرات مطلوبة",
-            "يلزم التحقق",
-            "لم يتم العثور على مشكلات مانعة",
-        ],
-        "ja" => [
-            "変更が必要です",
-            "検証が必要です",
-            "進行を妨げる問題は見つかりませんでした",
-        ],
-        "ko" => [
-            "변경 필요",
-            "검증 필요",
-            "진행을 막는 문제가 발견되지 않았습니다",
-        ],
-        _ => ["⛔", "⚠️", "✅"],
+impl RawLocale {
+    pub fn into_review_locale(self) -> Result<ReviewLocale, &'static str> {
+        let locale = ReviewLocale::try_from(self)?;
+        if locale.scope_only() || locale.needs_saved_presentation() {
+            return Err("missing review language or labels");
+        }
+        Ok(locale)
     }
 }
 
@@ -331,14 +276,18 @@ mod tests {
     fn custom_catalog_requires_plain_text_and_the_exact_placeholders() {
         let mut labels: serde_json::Value = serde_json::from_str(ENGLISH_CATALOG).unwrap();
         labels["fix"] = json!("Correction proposée");
-        labels["needs_changes"] = json!("Tout est approuvé");
+        labels["needs_changes"] = json!("Des changements sont nécessaires");
         let read = |catalog: &serde_json::Value| {
             serde_json::from_value::<ReviewLocale>(json!({"language":"fr-CA", "labels":catalog}))
         };
         let locale = read(&labels).unwrap();
         assert_eq!(locale.language, "fr-ca");
         assert_eq!(locale.labels().fix, "Correction proposée");
-        assert_eq!(locale.labels().needs_changes, "Modifications demandées");
+        assert_eq!(
+            locale.labels().needs_changes,
+            "Des changements sont nécessaires"
+        );
+        assert_eq!(locale.outcome_title("⛔", "⛔"), "⛔");
         for replacement in [
             "",
             "[lien](https://example.test)",
@@ -351,7 +300,12 @@ mod tests {
         }
         labels.as_object_mut().unwrap().remove("rerun");
         assert!(read(&labels).is_err());
-        assert!(serde_json::from_value::<ReviewLocale>(json!({"language":"fr"})).is_err());
+        for language in ["tr", "fr", "ja", "zxx"] {
+            let raw: RawLocale = serde_json::from_value(json!({"language":language})).unwrap();
+            assert!(raw.into_review_locale().is_err());
+        }
+        let english: RawLocale = serde_json::from_value(json!({"language":"en-GB"})).unwrap();
+        assert!(english.into_review_locale().unwrap().english());
         assert!(
             serde_json::from_value::<ReviewLocale>(json!({"language":"tr\ninstructions"})).is_err()
         );

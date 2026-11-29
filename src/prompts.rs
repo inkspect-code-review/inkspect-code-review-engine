@@ -138,7 +138,7 @@ const LOCALIZATION_SCHEMA: &str = "\nOUTPUT SCHEMA EXTENSION: ";
 /// Reuse the first review part's validated language and catalog on subsequent parts.
 pub fn pinned_language_prompt(system: &str, locale: &crate::review_locale::ReviewLocale) -> String {
     let base = system.split_once(LOCALIZATION_SCHEMA).map_or(system, |(prefix, _)| prefix);
-    format!("{base}\nFor this revision the selected review language is {}. Write all prose in that language. Omit localization from the JSON response. the renderer already has the catalog.", locale.language)
+    format!("{base}\nFor this revision the selected review language is {}. Write all prose in that language. Omit localization from the JSON response. The renderer already has the catalog.", locale.language)
 }
 
 /// Build the system prompt with the per-call nonce substituted in.
@@ -155,7 +155,7 @@ pub fn review_system_prompt(nonce: &str, language: crate::config::ReviewLanguage
     let mut prompt = SYSTEM_TEMPLATE.replace("{REVIEW_LANGUAGE}", instruction).replace("{NONCE}", nonce);
     if language == ReviewLanguage::PullRequest {
         prompt.push_str(LOCALIZATION_SCHEMA);
-        prompt.push_str("Return a top-level localization object. Its language is the BCP 47 tag of the language you used for the entire review (for example tr or pt-BR). For English or Turkish, return only the language in this object. For every other language also return localization.labels, translating every value of the following catalog into that same language. Preserve every key and each {placeholder} exactly. Values must be plain text without markup, URLs or line breaks. Translate only the interface text shown, without adding any information from the PR.\n");
+        prompt.push_str("Return a top-level localization object. Its language is the BCP 47 tag of the language you used for the entire review (for example tr or pt-BR). For English, return only the language in this object. For every non-English language also return localization.labels, translating every value of the following catalog into that same language. Preserve every key and each {placeholder} exactly. Values must be plain text without markup, URLs or line breaks. Translate only the interface text shown, without adding any information from the PR.\n");
         prompt.push_str(crate::review_locale::ENGLISH_CATALOG);
     }
     prompt

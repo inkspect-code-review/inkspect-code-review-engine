@@ -836,10 +836,16 @@ mod tests {
                     }
                     let finding=json!({"severity":"P2","title":"Contract mismatch","reason":"Synthetic mismatch",
                         "suggestion":"Update caller","verification":"Check both ends","path":paths[0],"start_line":1,"end_line":1});
+                    let mut review = json!({"summary":"Review complete","decision":"needs_changes","findings":[finding]});
+                    if split && reviewed.is_empty() {
+                        let mut labels: Value = serde_json::from_str(crate::review_locale::ENGLISH_CATALOG).unwrap();
+                        labels["passes"] = json!("{count} incelemenin sonuçları birleştirildi.");
+                        review["localization"] = json!({"language":"tr","labels":labels});
+                    }
                     reviewed.extend(paths);
                     if fail_second && reviewed.len()==2 {status="500 Internal Server Error";json!({"message":"inference status unknown"})}
                     else {json!({"output":{"message":{"role":"assistant","content":[{"text":
-                        json!({"summary":"Review complete","decision":"needs_changes","findings":[finding],"localization":{"language":"tr"}}).to_string()}]}},
+                        review.to_string()}]}},
                         "stopReason":"end_turn","usage":{"inputTokens":50,"outputTokens":10,"totalTokens":60},"metrics":{"latencyMs":1}})}
                 }.to_string();
                 write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
