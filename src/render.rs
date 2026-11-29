@@ -6,6 +6,7 @@
 //! mentions before embedding. Code fences grow to exceed any backtick run in
 //! the content so a crafted snippet cannot close its enclosing block.
 
+use crate::review_locale::{Labels, fill};
 use crate::domain::{Decision, Finding, Presentation, Report, Severity};
 use crate::review::{mermaid, sanitize_text};
 
@@ -24,6 +25,7 @@ pub fn attach_with_direction(report: &mut Report, direction: crate::domain::Diag
 
 /// One source for CLI output, persisted reports, and both GitHub publishers.
 pub fn attach(report: &mut Report) {
+    let labels = report.locale.labels();
     let full = markdown(report);
     let mut summary = full.clone();
     if summary.len() > 58_000 {
@@ -38,24 +40,26 @@ pub fn attach(report: &mut Report) {
         f.id.clone(), format!("{}\n{}:{}\n{}\n{}\n{}", f.title, f.location.path, f.location.start_line, f.reason, f.suggestion, f.verification)
     )).collect();
     let mut fix_parts: Vec<_> = report.findings.iter().filter_map(|f| finding_prompts.get(&f.id).cloned()).collect();
-    fix_parts.extend(report.verification_gaps.iter().map(|g| format!("Verification gap: {}", g.reason)));
+    fix_parts.extend(report.verification_gaps.iter().map(|g| format!("{}: {}", labels.gap, g.reason)));
     report.presentation = Some(Presentation {
+        publication_labels: report.locale.publication_labels(),
         version: 1,
         markdown: full,
         github_summary: summary,
-        github_findings: report.findings.iter().map(|f| (f.id.clone(), finding_comment(f))).collect(),
+        github_findings: report.findings.iter().map(|f| (f.id.clone(), finding_comment(f, labels))).collect(),
         finding_prompts,
         fix_prompt: fix_parts.join("\n\n"),
     });
 }
 
-pub fn finding_comment(f: &Finding) -> String {
+fn finding_comment(f: &Finding, labels: &Labels) -> String {
     let login = app_login(&std::env::var("INKSPECT_GITHUB_APP_SLUG").unwrap_or_default());
-    let mut body = format!("**{} · {}**\n\n{}\n\n**Suggested fix**\n{}",
+    let mut body = format!("**{} · {}**\n\n{}\n\n**{}**\n{}",
         severity_label(f.severity), md(&sanitize_text(&f.title, 500)), md(&sanitize_text(&f.reason, 3000)),
-        md(&sanitize_text(&f.suggestion, 3000)));
-    let footer = format!("\n\n**Verification**\n{}\n\nNew pushes trigger an automatic review when enabled. To request another pass on the same commit, comment `@{login} review again`.",
-        md(&sanitize_text(&f.verification, 3000)));
+        labels.fix, md(&sanitize_text(&f.suggestion, 3000)));
+    let command = format!("`@{login} review again`");
+    let footer = format!("\n\n**{}**\n{}\n\n{}", labels.verification,
+        md(&sanitize_text(&f.verification, 3000)), fill(&labels.rerun, &[("command", &command)]));
     if let Some(lines) = &f.replacement_lines {
         let source = lines.join("\n");
         let fence = code_fence(&source);
@@ -96,15 +100,29 @@ pub fn markdown(report: &Report) -> String {
 }
 
 fn render_markdown(report: &Report, omitted_findings: bool) -> String {
+    let labels = report.locale.labels();
     let mut b = String::new();
+    if report.locale.scope_only() {
+        if let Some(scope) = &report.run.exclusions {
+            let count = scope.excluded_files;
+            let title = if report.summary.trim().is_empty() { ".inkspectignore".into() } else { md(&report.summary) };
+            b.push_str(&format!("## {title}\n\n`{}`\n\n🚫 {count}/{count} · `.inkspectignore` @ `{}`\n\n",
+                md(&report.run.target.revision_id), md(&scope.ignore.revision.revision_id)));
+            for note in &report.run.review_notes {
+                b.push_str(&format!("> {}: {}\n\n", md(&note.author), md(&note.body)));
+            }
+            b.push_str(&format!("[Inkspect]({}) · v{}\n", report_link(report), ENGINE_VERSION));
+            return b;
+        }
+    }
 
-    b.push_str(&format!("## {}\n\n", headline(report.decision)));
-    b.push_str(&format!("{}: {}\n\n", if report.run.target.provider == "local" {"Snapshot"} else {"Commit"}, md(&report.run.target.revision_id)));
+    b.push_str(&format!("## {}\n\n", headline(report.decision, labels)));
+    b.push_str(&format!("{}: {}\n\n", if report.run.target.provider == "local" {&labels.snapshot} else {&labels.commit}, md(&report.run.target.revision_id)));
     b.push_str(&md(&report.summary));
     b.push_str("\n\n");
 
     if !report.run.review_notes.is_empty() {
-        b.push_str("**Review requests in this run**\n\n");
+        b.push_str(&format!("**{}**\n\n", labels.requests));
         for note in &report.run.review_notes {
             b.push_str(&format!("- {}: {}\n", md(&note.author), md(&note.body)));
         }
@@ -113,16 +131,17 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
 
     if let Some(a) = &report.change_alignment {
         b.push_str(&format!(
-            "**Change vs. PR intent:** {}. {}\n\n",
-            alignment_label(&a.level),
+            "**{}:** {}. {}\n\n", labels.intent,
+            alignment_label(&a.level, labels),
             md(&a.rationale)
         ));
     }
 
     if let Some(s) = &report.scores {
-        b.push_str("### Scores\n\n");
-        b.push_str("| Area | Score | Rationale |\n| --- | :---: | --- |\n");
-        for (area, score) in [("Code&nbsp;quality", &s.code_quality), ("Security", &s.security)] {
+        b.push_str(&format!("### {}\n\n", labels.scores));
+        b.push_str(&format!("| {} | {} | {} |\n| --- | :---: | --- |\n", labels.area, labels.score, labels.rationale));
+        for (name, score) in [(&labels.quality, &s.code_quality), (&labels.security, &s.security)] {
+            let area = name.replace(' ', "&nbsp;");
             b.push_str(&format!(
                 "| **{area}** | {} | {} |\n",
                 score_bar(score.score),
@@ -130,12 +149,12 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
             ));
         }
         b.push('\n');
-        b.push_str(&improvement_prompt("Code quality", &s.code_quality));
-        b.push_str(&improvement_prompt("Security", &s.security));
+        b.push_str(&improvement_prompt(&labels.quality, &s.code_quality, &report.locale));
+        b.push_str(&improvement_prompt(&labels.security, &s.security, &report.locale));
     }
 
     if !report.run.coverage_complete || report.run.status != "completed" {
-        b.push_str("> Coverage is incomplete; some areas could not be fully reviewed.\n\n");
+        b.push_str(&format!("> {}\n\n", labels.incomplete));
     }
 
     // Behavior diagram (if present), shown directly under its own title as a
@@ -151,9 +170,9 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
     if report.findings.is_empty() && omitted_findings {
         // A shortened comment must never claim that the review had no findings.
     } else if report.findings.is_empty() {
-        b.push_str("No findings on the changed lines.\n\n");
+        b.push_str(&format!("{}\n\n", labels.none));
     } else {
-        b.push_str("### Findings\n\n");
+        b.push_str(&format!("### {}\n\n", labels.findings));
         for f in &report.findings {
             b.push_str(&format!(
                 "#### {} · {}\n\n",
@@ -161,41 +180,40 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
                 md(&f.title)
             ));
             b.push_str(&format!(
-                "Location: `{}:{}..{}`\n\n",
+                "{}: `{}:{}..{}`\n\n", labels.location,
                 md(&f.location.path),
                 f.location.start_line,
                 f.location.end_line
             ));
-            b.push_str(&format!("**Reason:** {}\n\n", md(&f.reason)));
-            b.push_str(&format!("**Suggested fix:** {}\n\n", md(&f.suggestion)));
-            b.push_str(&format!("**Verification:** {}\n\n", md(&f.verification)));
+            b.push_str(&format!("**{}:** {}\n\n", labels.reason, md(&f.reason)));
+            b.push_str(&format!("**{}:** {}\n\n", labels.fix, md(&f.suggestion)));
+            b.push_str(&format!("**{}:** {}\n\n", labels.verification, md(&f.verification)));
         }
     }
 
     for gap in &report.verification_gaps {
-        b.push_str(&format!("> Verification gap: {}\n\n", md(&gap.reason)));
+        b.push_str(&format!("> {}: {}\n\n", labels.gap, md(&gap.reason)));
     }
 
     // Trusted scope metadata (a count and a commit id), not model text.
     if let Some(e) = report.run.exclusions.as_ref().filter(|e| e.excluded_files > 0) {
-        b.push_str(&format!("> {}\n\n", md(&e.note())));
+        b.push_str(&format!("> {}\n\n", md(&e.localized_note(&report.locale))));
     }
 
     for note in &report.presentation_notes {
         b.push_str(&format!("> {}\n\n", md(note)));
     }
     if omitted_findings {
-        b.push_str("> This comment omits findings to fit GitHub's limit. Open the full report in Inkspect for all findings.\n\n");
+        b.push_str(&format!("> {}\n\n", labels.omitted));
     }
 
     if report.run.target.provider != "local" {
-        b.push_str(&format!("[View the full report in Inkspect]({})\n\n", report_link(report)));
+        b.push_str(&format!("[{}]({})\n\n", labels.full_report, report_link(report)));
     }
 
     // Footer: our own attribution and site link. No model details, no dashes.
     b.push_str(&format!(
-        "---\n\nReviewed by [Inkspect](https://inkspect.si) · engine v{}\n",
-        ENGINE_VERSION,
+        "---\n\n{}\n", fill(&labels.footer, &[("brand", "[Inkspect](https://inkspect.si)"), ("version", ENGINE_VERSION)]),
     ));
 
     b
@@ -210,44 +228,43 @@ fn score_bar(score: u8) -> String {
 /// For a sub-5 score, a collapsible block holding a ready-to-use prompt that
 /// combines the "why" and the concrete improvement, so a user can paste it into
 /// their own coding agent with full context. Nothing is emitted for 5/5.
-fn improvement_prompt(area: &str, s: &crate::domain::Score) -> String {
+fn improvement_prompt(area: &str, s: &crate::domain::Score, locale: &crate::review_locale::ReviewLocale) -> String {
     if s.score >= 5 || s.to_improve.trim().is_empty() {
         return String::new();
     }
     // The prompt text itself is sanitized (dash-free) and escaped. It is placed
     // in a fenced block so it is easy to copy.
-    let mut prompt = String::new();
-    prompt.push_str(&format!(
-        "Improve the {} of this change to a 5/5 standard.\n\n",
-        area.to_lowercase()
-    ));
+    let labels = locale.labels();
+    let name = if locale.english() { area.to_lowercase() } else { area.to_owned() };
+    let mut prompt = fill(&labels.improve, &[("area", &name)]);
+    prompt.push_str("\n\n");
     if !s.rationale.trim().is_empty() {
-        prompt.push_str(&format!("Context: {}\n\n", sanitize_text(&s.rationale, 400)));
+        prompt.push_str(&format!("{}: {}\n\n", labels.context, sanitize_text(&s.rationale, 400)));
     }
-    prompt.push_str(&format!("Task: {}", sanitize_text(&s.to_improve, 500)));
+    prompt.push_str(&format!("{}: {}", labels.task, sanitize_text(&s.to_improve, 500)));
 
     format!(
-        "<details>\n<summary>AI prompt to reach 5/5 on {}</summary>\n\n{}\n</details>\n\n",
-        md(area),
+        "<details>\n<summary>{}</summary>\n\n{}\n</details>\n\n",
+        fill(&labels.improve_title, &[("area", area)]),
         fenced("text", &prompt),
     )
 }
 
 /// The headline reflects the review outcome, not who reviews next.
-fn headline(d: Decision) -> &'static str {
+fn headline(d: Decision, labels: &Labels) -> &str {
     match d {
-        Decision::NeedsChanges => "Changes requested",
-        Decision::NeedsEvidence => "Needs verification",
-        Decision::ReadyForReview => "No blocking issues found",
+        Decision::NeedsChanges => &labels.needs_changes,
+        Decision::NeedsEvidence => &labels.needs_evidence,
+        Decision::ReadyForReview => &labels.ready,
     }
 }
 
-fn alignment_label(level: &str) -> &'static str {
+fn alignment_label<'a>(level: &str, labels: &'a Labels) -> &'a str {
     match level {
-        "aligned" => "Aligned",
-        "partial" => "Partially aligned",
-        "diverging" => "Diverging from stated intent",
-        _ => "Unclear",
+        "aligned" => &labels.aligned,
+        "partial" => &labels.partial,
+        "diverging" => &labels.diverging,
+        _ => &labels.unclear,
     }
 }
 
@@ -317,7 +334,7 @@ mod tests {
 
     fn sample_report() -> Report {
         Report {
-            presentation: None, resolved_findings: Vec::new(),
+            locale: Default::default(), presentation: None, resolved_findings: Vec::new(),
             schema_version: "1".into(),
             run: ReviewRun {
                 id: "J-1".into(),
@@ -417,7 +434,7 @@ mod tests {
         assert!(p.markdown.contains("Focus on validation"));
         assert!(!p.markdown.contains("<script>") && !p.markdown.contains("@everyone"));
         assert!(!p.markdown.contains("injected-id") && !p.markdown.contains("--> evil"));
-        assert_eq!(p.github_findings["F-1"], finding_comment(&report.findings[0]));
+        assert_eq!(p.github_findings["F-1"], finding_comment(&report.findings[0], report.locale.labels()));
         assert!(!p.github_findings["F-1"].contains("@user"));
         assert!(p.github_findings["F-1"].contains(" review again`"));
         assert!(!p.github_findings["F-1"].contains("Reply “fixed”"));
@@ -441,6 +458,61 @@ mod tests {
                          "n2[\"Run\"]", "classDef decision", "classDef issue", "n0 -->|\"Yes\"| n2"] {
             assert!(body.contains(fragment), "{fragment}");
         }
+    }
+
+    #[test]
+    fn turkish_report_and_inline_share_the_same_language_after_storage() {
+        let mut report = sample_report();
+        report.locale = serde_json::from_value(serde_json::json!({"language":"tr-TR"})).unwrap();
+        report.summary = "Oturum süresi kontrol edildi.".into();
+        report.change_alignment.as_mut().unwrap().rationale = "Amaçla uyumlu.".into();
+        let scores = report.scores.as_mut().unwrap();
+        scores.code_quality.rationale = "Süre aşımı denenmemiş.".into();
+        scores.code_quality.to_improve = "Süre aşımı testi ekleyin.".into();
+        scores.security.rationale = "Ek girdi yok.".into();
+        report.decision = Decision::NeedsChanges;
+        report.run.coverage_complete = false;
+        report.findings.push(Finding {
+            id: "F-1".into(), title: "Eksik kontrol".into(), severity: Severity::High,
+            reason: "Süre kontrol edilmiyor.".into(), suggestion: "Süreyi kontrol edin.".into(),
+            verification: "Süresi dolan oturumu deneyin.".into(), replacement_lines: Some(vec!["checkExpiry();".into()]),
+            location: Location { path: "session.ts".into(), start_line: 2, end_line: 2 },
+            revision: Default::default(), evidence_ids: vec![], advisory: None,
+        });
+        attach(&mut report);
+        let stored: Report = serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
+        let presentation = stored.presentation.as_ref().unwrap();
+        assert_eq!(markdown(&stored), presentation.github_summary);
+        let body = &presentation.github_summary;
+        for label in ["Değişiklik gerekiyor", "PR amacıyla uyumu", "### Puanlar", "Kod&nbsp;kalitesi",
+                      "Bağlam:", "Görev:", "İnceleme kapsamı eksik", "### Bulgular", "Konum:",
+                      "**Önerilen düzeltme:**", "**Doğrulama:**", "Raporun tamamını", "İnceleyen:"] {
+            assert!(body.contains(label), "{label}");
+        }
+        let inline = &presentation.github_findings["F-1"];
+        assert!(inline.contains("**Önerilen düzeltme**") && inline.contains("**Doğrulama**"));
+        assert!(inline.contains("Otomatik inceleme") && inline.contains(" review again`"));
+        assert!(inline.contains("```suggestion\ncheckExpiry();\n```"));
+        assert_eq!(presentation.publication_labels["continued"], "Önceki incelemelerden devam eden bulgular");
+        for label in ["Suggested fix", "Verification", "Reviewed by", "[!NOTE]", "View the full report"] {
+            assert!(!body.contains(label) && !inline.contains(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn excluded_auto_language_result_needs_only_the_title_revision_and_policy_count() {
+        let mut report = sample_report();
+        report.summary = "Belge güncellemesi".into();
+        report.locale = crate::review_locale::ReviewLocale::no_linguistic_content();
+        report.run.exclusions = Some(ReviewExclusions {
+            excluded_files: 3,
+            ignore: IgnoreSnapshot { revision: Default::default(), digest: "sha256:test".into() },
+        });
+        attach(&mut report);
+        let body = &report.presentation.as_ref().unwrap().github_summary;
+        assert!(body.starts_with("## Belge güncellemesi") && body.contains("3/3") && body.contains(".inkspectignore"));
+        assert!(!body.contains("No findings") && !body.contains("Reviewed by"));
+        assert_eq!(report.locale.publication_labels()["check_clean"], "∅");
     }
 
     #[test]

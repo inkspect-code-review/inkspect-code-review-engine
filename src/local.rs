@@ -503,7 +503,7 @@ pub async fn run(host: &HostConfig, path: &Path, base: Option<&str>) -> Result<R
             host.model_max_output_tokens,
         )
         .await?;
-        let raw = model.review(&system, &user, &job).await?;
+        let raw = model.review(&system, &user, &job, crate::config::ReviewLanguage::English, None).await?;
         review::build_report(
             &run_id,
             &snapshot.target,
