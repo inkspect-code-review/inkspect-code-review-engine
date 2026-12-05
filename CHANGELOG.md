@@ -11,6 +11,8 @@ included. The package's `0.1.0` version does not imply a published tagged releas
 
 ## Unreleased
 
+- 2026-12-05 — Review suggestions now explain missing preconditions and how to verify them. Findings retain their severity when the proposed fix is uncertain, and the reviewer omits the inline patch.
+
 - 2026-12-05 — Record structured engine errors and deliver sanitized failure events to optional webhook and file destinations.
 
 - 2026-12-04 — Reserve independent main finding files for focused passes and require a source connection for discretionary follow-ups.

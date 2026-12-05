@@ -33,7 +33,7 @@ use serde_json::json;
 
 /// Prompt version tag, retained for provenance/audit.
 #[allow(dead_code)]
-pub const PROMPT_VERSION: &str = "rust-review-single-v3";
+pub const PROMPT_VERSION: &str = "rust-review-single-v4";
 
 /// The fixed system prompt. It is a constant: no untrusted text is ever
 /// formatted into it. `{NONCE}` is replaced with the per-call random boundary
@@ -65,6 +65,9 @@ PULL REQUEST INTENT
 
 EVERY finding MUST cite a location on a changed target line (or, for a deletion, the line immediately adjacent). A finding whose location is not on a changed line will be discarded.
 
+FIX RECOMMENDATIONS
+Assess the defect and its remedy separately. Set severity from the impact of the evidenced defect. Before recommending a specific implementation, trace its preconditions in the state that triggers the finding. A successful call in a different state does not establish that the same resources or guarantees are available here. Recommend the concrete fix when its implementation establishes the required behavior or a supplied test exercises the candidate under those conditions and asserts the required outcome. Describe what the test covers without claiming it ran. If a necessary precondition is unresolved, retain the finding and its severity. State the required behavior and the missing precondition in suggestion, describe a check and its observable outcome in verification, and omit code_fix. Apply the same evidence standard to remedy advice throughout the review.
+
 SECRET EXPOSURE
 Mandatory for EVERY review: assess whether the changed code contains or exposes values that could be real, live secrets. This check is required even when security is not mentioned in the PR or review notes. Lack of a recognized prefix, an unused value, or a test/demo label is not evidence that a value is safe. Inability to verify that a credential is active is not a reason to omit a source-supported exposure finding.
 
@@ -95,7 +98,7 @@ OUTPUT SCHEMA (all fields required unless marked optional; no additional fields)
       "start_line": 1,
       "end_line": 1,
       "reason": "why this is a problem, grounded in the changed lines",
-      "suggestion": "concrete fix in prose",
+      "suggestion": "supported fix, or required behavior and unresolved precondition",
       "rule_source": { "path": "applicable REVIEW.md path (optional object)", "line": 1, "quote": "exact rule line" },
       "code_fix": { "original": ["exact selected source line"], "replacement": ["complete replacement line"] },
       "verification": "how a human can confirm the issue and the fix"
@@ -311,4 +314,21 @@ pub fn new_nonce() -> String {
     h.update(stack_marker.to_le_bytes());
     let hex = hex::encode(h.finalize());
     format!("INKSPECT-UNTRUSTED-{}", &hex[..24])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remedy_guidance_survives_language_selection_and_follow_up_parts() {
+        let english = system_prompt("nonce");
+        let localized = review_system_prompt("nonce", crate::config::ReviewLanguage::PullRequest);
+        let follow_up = pinned_language_prompt(&localized, &crate::review_locale::ReviewLocale::default());
+        for prompt in [&english, &localized, &follow_up] {
+            assert!(prompt.contains("retain the finding and its severity"));
+            assert!(prompt.contains("missing precondition in suggestion"));
+            assert!(prompt.contains("omit code_fix"));
+        }
+    }
 }
