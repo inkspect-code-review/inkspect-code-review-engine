@@ -331,6 +331,7 @@ mod tests {
             ));
             assert!(prompt.contains("retain the finding and its severity"));
             assert!(prompt.contains("missing precondition in suggestion"));
+            assert!(prompt.contains("describe a check and its observable outcome in verification"));
             assert!(prompt.contains("omit code_fix"));
         }
     }
