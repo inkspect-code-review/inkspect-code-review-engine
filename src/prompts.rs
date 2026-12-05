@@ -326,6 +326,9 @@ mod tests {
         let localized = review_system_prompt("nonce", crate::config::ReviewLanguage::PullRequest);
         let follow_up = pinned_language_prompt(&localized, &crate::review_locale::ReviewLocale::default());
         for prompt in [&english, &localized, &follow_up] {
+            assert!(prompt.contains(
+                "Before recommending a specific implementation, trace its preconditions in the state that triggers the finding."
+            ));
             assert!(prompt.contains("retain the finding and its severity"));
             assert!(prompt.contains("missing precondition in suggestion"));
             assert!(prompt.contains("omit code_fix"));
