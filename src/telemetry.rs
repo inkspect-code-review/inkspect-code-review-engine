@@ -10,9 +10,19 @@ pub fn record(mut value: serde_json::Value) -> Result<()> {
     if let (Some(fields), Ok(now)) = (value.as_object_mut(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)) {
         fields.insert("occurred_ms".into(), serde_json::Value::from(now.as_millis() as u64));
     }
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    append(std::path::Path::new(&path), &value)
+}
+
+pub(crate) fn append(path: &std::path::Path, value: &serde_json::Value) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)
         .map_err(|_| err(Code::Internal, "usage journal unavailable"))?;
-    let mut bytes = serde_json::to_vec(&value).map_err(|_| err(Code::Internal, "usage encoding failed"))?;
+    let mut bytes = serde_json::to_vec(value).map_err(|_| err(Code::Internal, "usage encoding failed"))?;
     bytes.push(b'\n');
     file.write_all(&bytes).and_then(|_| file.sync_data())
         .map_err(|_| err(Code::Internal, "usage journal write failed"))

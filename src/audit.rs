@@ -42,7 +42,10 @@ pub fn capture_model_receipt(receipt: usize, value: &serde_json::Value) -> Resul
 pub fn capture_failure(error: &crate::error::EngineError) -> Result<()> {
     let Some(path) = std::env::var_os("INKSPECT_REVIEW_CONTEXT_FILE") else { return Ok(()); };
     // Restricted operator evidence, never part of the public job or usage log.
-    write_private(&Path::new(&path).with_file_name("failure.json"), &serde_json::json!({"code":error.code.as_str(),"diagnostic_code":error.diagnostic_code(),"reason":error.reason}))
+    let mut record = serde_json::json!({"code":error.code.as_str(),"diagnostic_code":error.diagnostic_code(),
+        "reason":error.reason,"engine_file":error.origin.file(),"engine_line":error.origin.line()});
+    if let Some(git) = &error.git { record["git"] = serde_json::json!(git); }
+    write_private(&Path::new(&path).with_file_name("failure.json"), &record)
 }
 
 fn document(job: &ReviewJob, model: &str, region: &str, max_tokens: i32, system: &str, user: &str) -> serde_json::Value {

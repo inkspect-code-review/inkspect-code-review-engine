@@ -266,7 +266,7 @@ mod tests {
             "summary":"Review","decision":"needs_changes","findings":[finding]
         }).to_string()).unwrap();
         let rev = SourceRevision::default();
-        let mut report = crate::review::build_report("test", &rev, &rev, "test", "test", &diff, raw);
+        let mut report = crate::review::build_report("test", &rev, &rev, "test", "test", &diff, raw, None);
         crate::render::attach(&mut report);
         report
     }

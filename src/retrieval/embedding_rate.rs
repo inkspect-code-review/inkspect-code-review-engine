@@ -80,11 +80,13 @@ impl DocumentRate {
         result.map_err(|_| err(Code::Retrieval, "embedding rate state unavailable"))
     }
 
-    pub async fn acquire(&self, bytes: usize) -> Result<()> {
+    pub async fn acquire(&self, bytes: usize, adaptive: bool) -> Result<()> {
         // Batch validation caps bytes at 120,000. The estimate counts UTF-8 bytes.
         let units = (bytes * 5).div_ceil(8);
         loop {
-            let wait = self.apply(|w, now| w.reserve(now, units))?;
+            let wait = self.apply(|w, now| {
+                if adaptive { w.blocked_until.saturating_sub(now) } else { w.reserve(now, units) }
+            })?;
             if wait == 0 {
                 return Ok(());
             }

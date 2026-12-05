@@ -69,6 +69,9 @@ fn finding_comment(f: &Finding, labels: &Labels) -> String {
     let mut body = format!("**{} · {}**\n\n{}\n\n**{}**\n{}",
         severity_label(f.severity), md(&sanitize_text(&f.title, 500)), md(&sanitize_text(&f.reason, 3000)),
         labels.fix, md(&sanitize_text(&f.suggestion, 3000)));
+    if let Some(link) = rule_link(f) {
+        body.push_str(&format!("\n\n{link}"));
+    }
     let command = format!("`@{login} review again`");
     let footer = format!("\n\n**{}**\n{}\n\n{}", labels.verification,
         md(&sanitize_text(&f.verification, 3000)), fill(&labels.rerun, &[("command", &command)]));
@@ -83,6 +86,16 @@ fn finding_comment(f: &Finding, labels: &Labels) -> String {
     }
     body.push_str(&footer);
     body
+}
+
+fn rule_link(finding: &Finding) -> Option<String> {
+    let source = finding.rule_source.as_ref()?;
+    let mut url = reqwest::Url::parse("https://github.com").ok()?;
+    url.path_segments_mut().ok()?.extend([source.owner.as_str(), &source.repo, "blob", &source.revision])
+        .extend(source.path.split('/'));
+    url.set_fragment(Some(&format!("L{}", source.line)));
+    let href = url.as_str().replace('(', "%28").replace(')', "%29");
+    Some(format!("[{}:{}]({href})", md(&source.path), source.line))
 }
 
 fn app_login(value: &str) -> String {
@@ -161,8 +174,19 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
             ));
         }
         b.push('\n');
-        b.push_str(&improvement_prompt(&labels.quality, &s.code_quality, &report.locale));
-        b.push_str(&improvement_prompt(&labels.security, &s.security, &report.locale));
+        let prompts = improvement_prompt(&labels.quality, &s.code_quality, &report.locale)
+            + &improvement_prompt(&labels.security, &s.security, &report.locale);
+        if !prompts.is_empty() {
+            if report.locale.english() {
+                b.push_str("> [!NOTE]\n");
+            }
+            for line in prompts.trim_end().lines() {
+                b.push_str(if line.is_empty() { ">" } else { "> " });
+                b.push_str(line);
+                b.push('\n');
+            }
+            b.push('\n');
+        }
     }
 
     if !report.run.coverage_complete || report.run.status != "completed" {
@@ -197,6 +221,9 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
                 f.location.start_line,
                 f.location.end_line
             ));
+            if let Some(link) = rule_link(f) {
+                b.push_str(&format!("{link}\n\n"));
+            }
             b.push_str(&format!("**{}:** {}\n\n", labels.reason, md(&f.reason)));
             b.push_str(&format!("**{}:** {}\n\n", labels.fix, md(&f.suggestion)));
             b.push_str(&format!("**{}:** {}\n\n", labels.verification, md(&f.verification)));
@@ -256,7 +283,7 @@ fn improvement_prompt(area: &str, s: &crate::domain::Score, locale: &crate::revi
     prompt.push_str(&format!("{}: {}", labels.task, sanitize_text(&s.to_improve, 500)));
 
     format!(
-        "<details>\n<summary>{}</summary>\n\n{}\n</details>\n\n",
+        "<details>\n<summary><strong>{}</strong></summary>\n\n{}\n\n</details>\n\n",
         fill(&labels.improve_title, &[("area", area)]),
         fenced("text", &prompt),
     )
@@ -396,19 +423,37 @@ mod tests {
             "| --- | :---: | --- |\n",
             "| **Code&nbsp;quality** | ████░&nbsp;**4/5** | Check A \\| B on retry. |\n",
             "| **Security** | █████&nbsp;**5/5** | No new external input. |\n\n",
-            "<details>",
+            "> [!NOTE]\n> <details>",
         )));
     }
 
     #[test]
     fn sub_five_score_emits_collapsible_ai_prompt_with_context_and_task() {
         let md = markdown(&sample_report());
-        assert!(md.contains("<summary>AI prompt to reach 5/5 on Code quality</summary>"));
+        assert!(md.contains("> <summary><strong>AI prompt to reach 5/5 on Code quality</strong></summary>"));
         // The prompt carries BOTH the why (context) and the improvement (task).
         assert!(md.contains("Context: Tests do not cover the new path."));
         assert!(md.contains("Task: Add an integration test for the new path."));
         // Security is 5/5, so it gets no prompt block.
         assert!(!md.contains("AI prompt to reach 5/5 on Security"));
+    }
+
+    #[test]
+    fn both_prompts_share_a_note_and_perfect_scores_hide_it() {
+        let mut report = sample_report();
+        let scores = report.scores.as_mut().unwrap();
+        scores.security.score = 3;
+        scores.security.to_improve = "Add the missing check.".into();
+        let body = markdown(&report);
+        assert_eq!(body.matches("> [!NOTE]").count(), 1);
+        assert_eq!(body.matches("> <details>").count(), 2);
+        assert!(body.contains("> </details>\n>\n> <details>"));
+        assert_eq!(body.matches("> ```text").count(), 2);
+
+        let scores = report.scores.as_mut().unwrap();
+        scores.code_quality.score = 5;
+        scores.security.score = 5;
+        assert!(!markdown(&report).contains("> [!NOTE]"));
     }
 
     #[test]
@@ -436,7 +481,7 @@ mod tests {
         report.diagram = Some(Diagram { direction: Default::default(), title: "Flow".into(), view: "current".into(), evidence_ids: vec![],
             nodes: vec![DiagramNode { id: "injected-id".into(), decision: true, label: "a\"] --> evil[\"b".into(), issue: false, evidence_ids: vec![] }], edges: vec![] });
         report.findings.push(Finding { replacement_lines: None, id: "F-1".into(), title: "<b>@user</b>".into(), severity: Severity::Medium,
-            reason: "A bug".into(), suggestion: "Fix it".into(), verification: "Check it".into(), advisory: None,
+            reason: "A bug".into(), suggestion: "Fix it".into(), verification: "Check it".into(), advisory: None, rule_source: None,
             revision: SourceRevision::default(), location: Location { path: "math.ts".into(), start_line: 3, end_line: 3 }, evidence_ids: vec![] });
         attach(&mut report);
         let p = report.presentation.as_ref().unwrap();
@@ -506,7 +551,7 @@ mod tests {
             reason: "Süre kontrol edilmiyor.".into(), suggestion: "Süreyi kontrol edin.".into(),
             verification: "Süresi dolan oturumu deneyin.".into(), replacement_lines: Some(vec!["checkExpiry();".into()]),
             location: Location { path: "session.ts".into(), start_line: 2, end_line: 2 },
-            revision: Default::default(), evidence_ids: vec![], advisory: None,
+            revision: Default::default(), evidence_ids: vec![], advisory: None, rule_source: None,
         });
         attach(&mut report);
         let stored: Report = serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
@@ -556,7 +601,7 @@ mod tests {
     fn oversized_summary_preserves_full_report_and_never_claims_no_findings() {
         let mut report = sample_report();
         report.findings.push(Finding { replacement_lines: None, id: "F-large".into(), title: "Large finding".into(), severity: Severity::Medium,
-            reason: "界".repeat(30_000), suggestion: "Fix".into(), verification: "Test".into(), advisory: None,
+            reason: "界".repeat(30_000), suggestion: "Fix".into(), verification: "Test".into(), advisory: None, rule_source: None,
             revision: SourceRevision::default(), location: Location { path: "math.ts".into(), start_line: 1, end_line: 1 }, evidence_ids: vec![] });
         attach(&mut report);
         let p = report.presentation.unwrap();

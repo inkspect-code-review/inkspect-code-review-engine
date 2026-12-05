@@ -10,7 +10,7 @@
 //! as the model prompt context and to build RAG queries. No raw file bytes
 //! leave this module except the diff hunks themselves.
 
-use crate::error::{err, Code, Result};
+use crate::error::Result;
 use crate::ignore::IgnorePolicy;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -64,7 +64,7 @@ pub(crate) async fn index_git(repo_dir: &Path, args: &[&str], token: &str) -> Re
 /// passed as pathspecs.
 async fn index_git_args<S>(repo_dir: &Path, args: &[S], token: &str, remaining: Option<u64>) -> Result<Vec<u8>>
 where
-    S: AsRef<OsStr> + std::fmt::Debug,
+    S: AsRef<OsStr>,
 {
     use base64::Engine;
     let mut cmd = tokio::process::Command::new("git");
@@ -76,6 +76,8 @@ where
         .args([
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "core.quotePath=false",
             "-c",
             "protocol.allow=never",
             "-c",
@@ -104,30 +106,17 @@ where
             .env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {auth}"));
     }
 
-    if let Some(limit) = remaining {
-        use tokio::io::AsyncReadExt;
-        use std::process::Stdio;
-        let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
-            .map_err(|_| err(Code::Source, "git invocation failed"))?;
-        let mut raw=Vec::new();
-        child.stdout.take().ok_or_else(|| err(Code::Source, "missing diff stream"))?
-            .take(limit.saturating_add(1)).read_to_end(&mut raw).await
-            .map_err(|_| err(Code::Source, "diff read failed"))?;
-        if raw.len() as u64 > limit { return Err(err(Code::Source, "diff exceeds worker memory allowance")); }
-        if !child.wait().await.is_ok_and(|status| status.success()) {return Err(err(Code::Source,"git command returned an error"));}
-        return Ok(raw);
-    }
-
-    let out = cmd
-        .output()
-        .await
-        .map_err(|_| err(Code::Source, "git invocation failed"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        tracing::debug!(args = ?args, "index git failed: {}", stderr.trim());
-        return Err(err(Code::Source, "git command returned an error"));
-    }
-    Ok(out.stdout)
+    let mut verbs = args.iter().map(AsRef::as_ref);
+    let mut verb = verbs.next();
+    if verb == Some(OsStr::new("--literal-pathspecs")) { verb = verbs.next(); }
+    let operation = match verb.and_then(OsStr::to_str) {
+        Some("diff") => "source.git_diff",
+        Some("ls-tree") => "source.git_ls_tree",
+        Some("cat-file") => "source.git_cat_file",
+        _ => "source.git_read",
+    };
+    cmd.stdout(std::process::Stdio::piped());
+    crate::git_process::run(cmd, operation, remaining).await
 }
 
 /// Compute the diff between base and head. Both commits/trees are present in
@@ -289,8 +278,12 @@ fn parse_unified_diff(text: &str, complete: bool) -> Result<DiffSummary> {
         } else if line.starts_with("deleted file mode") {
             f.kind = "deleted".into();
             f.path = f.base_path.clone();
-        } else if line.starts_with("rename from ") || line.starts_with("rename to ") {
+        } else if let Some(path) = line.strip_prefix("rename from ") {
             f.kind = "renamed".into();
+            if !path.starts_with('"') { f.base_path = path.into(); }
+        } else if let Some(path) = line.strip_prefix("rename to ") {
+            f.kind = "renamed".into();
+            if !path.starts_with('"') { f.path = path.into(); }
         } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
             f.unknown = true;
         } else if let Some(h) = line.strip_prefix("@@ ") {
@@ -299,7 +292,15 @@ fn parse_unified_diff(text: &str, complete: bool) -> Result<DiffSummary> {
             }
             push_diff_line(&mut hunk_buf, line, complete);
         } else if line.starts_with("+++") || line.starts_with("---") {
-            // header lines; keep in hunk text for readability but not required
+            // The separate headers disambiguate spaces and literal " b/" in a path.
+            if f.edits.is_empty() {
+                if let Some(path) = line.strip_prefix("+++ b/") {
+                    f.path = path.trim_end_matches('\t').into();
+                } else if let Some(path) = line.strip_prefix("--- a/") {
+                    f.base_path = path.trim_end_matches('\t').into();
+                    if f.kind == "deleted" { f.path.clone_from(&f.base_path); }
+                }
+            }
             push_diff_line(&mut hunk_buf, line, complete);
         } else if line.starts_with('+') || line.starts_with('-') || line.starts_with(' ') {
             push_diff_line(&mut hunk_buf, line, complete);

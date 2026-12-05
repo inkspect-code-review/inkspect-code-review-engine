@@ -80,6 +80,8 @@ pub enum Severity {
 pub struct Finding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisory: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_source: Option<crate::review_rules::RuleSource>,
     pub id: String,
     pub title: String,
     pub severity: Severity,

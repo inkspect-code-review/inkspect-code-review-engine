@@ -137,7 +137,7 @@ fn collect(
                 continue;
             }
             bytes += input.len();
-            if (limit > 0 && bytes > limit) || parts.len() >= 30_000 {
+            if limit > 0 && bytes > limit {
                 return Err(err(Code::Retrieval, "PR index exceeds input allowance"));
             }
             let id = point_id(&GoJson::Array(vec![
@@ -171,9 +171,11 @@ fn completed(value: Value) -> Result<()> {
 }
 
 pub trait DocumentVectors {
+    fn adaptive_batches(&self) -> bool { false }
     async fn documents(&self, input: &[String]) -> Result<Vec<Vec<f32>>>;
 }
 impl DocumentVectors for Bedrock {
+    fn adaptive_batches(&self) -> bool { self.adaptive_document_rate }
     async fn documents(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
         self.embed_documents_async(input).await
     }
@@ -254,7 +256,7 @@ async fn match_parts(
     focus: &str,
     context: &mut Context,
 ) -> Result<()> {
-    let mut code_vectors = Vec::new();
+    let mut code_vectors = super::scratch::ScratchRecords::new()?;
     for batch in parts.chunks(16) {
         let inputs = batch
             .iter()
@@ -264,17 +266,14 @@ async fn match_parts(
         if vectors.len() != batch.len() {
             return Err(err(Code::Retrieval, "PR embedding count mismatch"));
         }
-        let points = batch
-            .iter()
-            .zip(vectors)
-            .map(|(v, vector)| {
-                if chat::implementation(&v.file.path) {
-                    code_vectors.push((v, vector.clone()));
-                }
-                json!({"id":v.id,"vector":vector,
-                "payload":{"scope":scope,"document":v.doc,"expires":now+86400}})
-            })
-            .collect::<Vec<_>>();
+        let mut points = Vec::with_capacity(batch.len());
+        for (part, vector) in batch.iter().zip(vectors) {
+            if chat::implementation(&part.file.path) {
+                code_vectors.write(std::slice::from_ref(&vector))?;
+            }
+            points.push(json!({"id":part.id,"vector":vector,
+                "payload":{"scope":scope,"document":part.doc,"expires":now+86400}}));
+        }
         completed(
             p.qdrant
                 .put(
@@ -286,9 +285,11 @@ async fn match_parts(
     }
     let by_id: HashMap<_, _> = parts.iter().map(|v| (v.id.as_str(), v)).collect();
     let mut verified = HashMap::new();
-    let code_count = code_vectors.len();
+    let code_parts = parts.iter().filter(|p| chat::implementation(&p.file.path));
+    let code_count = code_parts.clone().count();
     let query_limit = p.config.queries.min(code_count);
-    for (n, (part, document_vector)) in code_vectors.into_iter().enumerate() {
+    for (n, (part, document_vector)) in code_parts.zip(code_vectors.records()?).enumerate() {
+        let document_vector = document_vector?;
         // Spread the configured paid query/rerank calls across the change.
         // Every other hunk still searches both indexes with its existing vector.
         let rerank = (n + 1) * query_limit / code_count > n * query_limit / code_count;
@@ -440,6 +441,14 @@ mod tests {
             }],
         }
     }
+    #[test]
+    fn indexes_over_thirty_thousand_pr_fragments() {
+        let job = serde_json::from_str(include_str!("../../examples/job.example.json")).unwrap();
+        let files: Vec<_> = (0..30_001).map(|i| file(&format!("src/f{i}.rs"), "text")).collect();
+        let parts = collect(&files, "a", &mut Context::default(), &job, 0).unwrap();
+        assert_eq!(parts.len(), files.len());
+    }
+
     #[test]
     fn code_under_docs_is_primary_and_unindexed_or_prior_documents_stay_in_scope() {
         let mut job: ReviewJob =

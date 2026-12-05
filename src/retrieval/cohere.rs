@@ -25,6 +25,7 @@ pub struct Bedrock {
     embed_model: String,
     rerank_model: String,
     dimensions: u32,
+    pub(super) adaptive_document_rate: bool,
 }
 
 impl Bedrock {
@@ -34,6 +35,7 @@ impl Bedrock {
         rerank_region: &str,
         rerank_model: &str,
         dimensions: u32,
+        adaptive_document_rate: bool,
     ) -> Result<Bedrock> {
         // Each paid attempt gets its own durable receipt. Document retry/backoff
         // happens above embed_batch; hidden SDK retries would lose attribution.
@@ -48,6 +50,7 @@ impl Bedrock {
             .load()
             .await;
         Ok(Bedrock {
+            adaptive_document_rate,
             document_rate: super::embedding_rate::DocumentRate::new(embed_region, embed_model),
             embed_client: Client::new(&embed_cfg),
             rerank_client: Client::new(&rerank_cfg),
@@ -76,7 +79,7 @@ impl Bedrock {
             return Err(err(Code::Retrieval, "embedding batch too large"));
         }
         if input_type == "search_document" {
-            self.document_rate.acquire(total).await?;
+            self.document_rate.acquire(total, self.adaptive_document_rate).await?;
         }
         let body = serde_json::json!({
             "texts": texts,

@@ -20,6 +20,7 @@
 use base64::Engine;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use crate::git_process;
 
 use crate::config::{ReviewJob, SandboxConfig};
 use crate::error::{err, Code, Result};
@@ -51,7 +52,7 @@ pub async fn clone_pr(cfg: &SandboxConfig, job: &ReviewJob, token: &str) -> Resu
     let guard = tempfile::Builder::new()
         .prefix("inkspect-rust-clone-")
         .tempdir()
-        .map_err(|_| err(Code::Source, "could not create clone dir"))?;
+        .map_err(|e| git_process::io_error("source.clone_directory", "create directory", e))?;
     let dir = guard.path().to_path_buf();
 
     // Credential: Authorization: Basic base64("x-access-token:<token>"), scoped
@@ -78,23 +79,23 @@ pub async fn clone_pr(cfg: &SandboxConfig, job: &ReviewJob, token: &str) -> Resu
         "gc.auto=0".into(),
     ];
 
-    run_git(&dir, &auth, &base_args, &["init", "--bare", "--template=", "."]).await?;
+    run_git(&dir, &auth, &base_args, "source.clone_init", &["init", "--bare", "--template=", "."]).await?;
 
     // A named `origin` remote is required so the partial clone records a
     // promisor remote and can lazy-fetch omitted blobs later.
     let remote = format!("https://github.com/{}/{}.git", job.owner, job.repo);
-    run_git(&dir, &auth, &base_args, &["remote", "add", "origin", &remote]).await?;
+    run_git(&dir, &auth, &base_args, "source.clone_remote", &["remote", "add", "origin", &remote]).await?;
 
     // Disk watchdog: abort if the on-disk size exceeds the configured cap.
     let watch_dir = dir.clone();
-    let cap_bytes = cfg.clone_mib * 1024 * 1024;
+    let cap_bytes = cfg.clone_mib.saturating_mul(1024 * 1024);
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let watcher = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut stop_rx => return Ok(()),
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                    if dir_size(&watch_dir) > cap_bytes {
+                    if cap_bytes > 0 && dir_size(&watch_dir) > cap_bytes {
                         return Err(());
                     }
                 }
@@ -117,7 +118,7 @@ pub async fn clone_pr(cfg: &SandboxConfig, job: &ReviewJob, token: &str) -> Resu
             &job.base_sha,
             &job.head_sha,
         ];
-        run_git(&dir, &auth, &base_args, &fetch_args).await
+        run_git(&dir, &auth, &base_args, "source.clone_fetch", &fetch_args).await
     };
 
     let fetch_res = tokio::time::timeout(Duration::from_secs(900), fetch).await;
@@ -138,7 +139,7 @@ pub async fn clone_pr(cfg: &SandboxConfig, job: &ReviewJob, token: &str) -> Resu
 }
 
 /// Run git with the token injected via GIT_CONFIG_* env (never argv/disk).
-async fn run_git(dir: &Path, auth: &str, base_args: &[String], args: &[&str]) -> Result<()> {
+async fn run_git(dir: &Path, auth: &str, base_args: &[String], operation: &'static str, args: &[&str]) -> Result<()> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.kill_on_drop(true);
     cmd.current_dir(dir);
@@ -160,17 +161,8 @@ async fn run_git(dir: &Path, auth: &str, base_args: &[String], args: &[&str]) ->
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
         .env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {auth}"));
-    // Discard output so a failing fetch cannot echo the token.
     cmd.stdout(std::process::Stdio::null());
-    cmd.stderr(std::process::Stdio::null());
-
-    let status = cmd
-        .status()
-        .await
-        .map_err(|_| err(Code::Source, "git invocation failed"))?;
-    if !status.success() {
-        return Err(err(Code::Source, "git clone step failed"));
-    }
+    git_process::run(cmd, operation, None).await?;
     Ok(())
 }
 

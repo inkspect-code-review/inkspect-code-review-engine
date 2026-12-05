@@ -173,6 +173,10 @@ pub async fn run(
         }
     }
 
+    let mut review_job = job.clone();
+    review_job.review_rules = crate::review_rules::Rules::load(&repo_dir, &job.base_sha, &token, &diff.files, policy.as_ref()).await?;
+    review_job.knowledge_matches = crate::workspace_knowledge::retrieve(host, &diff.files, &mut review_job.workspace_knowledge).await?;
+    let job = &review_job;
     if host.token_planned_review {
         let (retrieved, scoped) = match retrieve(host, job, &diff, &target, &repo_dir, &token, policy.as_ref()).await {
             Ok(context) => context,
@@ -214,7 +218,7 @@ pub async fn run(
     let limit = host.best_effort_review_bytes.unwrap_or(host.model_max_request_bytes);
     let original_files = diff.files.len();
     let make_message = |files: &[git::ChangedFile], context: &[crate::retrieval::Retrieved], prior: &[crate::config::PriorFinding]| {
-        prompts::user_message(&nonce, &snapshot.title, &snapshot.body, files, files, context, &notes_json, prior)
+        prompts::user_message_with_links(&nonce, &snapshot.title, &snapshot.body, files, files, context, &notes_json, prior, None, None, Some(job))
     };
     let mut prior = job.prior_findings.as_slice();
     let mut without_context = make_message(&diff.files, &[], prior);
@@ -287,6 +291,7 @@ pub async fn run(
         model.model_id(),
         &diff,
         raw,
+        Some(job),
     );
     let mut report = review::with_exclusions(report, exclusions);
     if diff.files.len() < original_files {
@@ -368,6 +373,7 @@ async fn retrieve(
         &rc.rerank_region,
         &rc.rerank_model,
         rc.dimensions,
+        rc.adaptive_document_rate,
     )
     .await?;
     let qdrant = Qdrant::from_env()?;

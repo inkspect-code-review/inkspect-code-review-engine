@@ -29,7 +29,9 @@ mod fix_verification;
 mod config;
 mod domain;
 mod error;
+mod failure_reporting;
 mod git;
+mod git_process;
 mod github;
 mod github_app;
 mod ignore;
@@ -37,6 +39,9 @@ mod index_progress;
 mod model;
 mod pipeline;
 mod review_batches;
+mod review_focus;
+mod review_rules;
+mod workspace_knowledge;
 mod review_locale;
 mod validation_json;
 mod prompts;
@@ -136,21 +141,22 @@ async fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
-    match run(cli).await {
+    let mut run_id = None;
+    match run(cli, &mut run_id).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // Stable, non-sensitive error line for the dispatching API.
             eprintln!("error: {e}");
-            let _ = audit::capture_failure(&e);
-            // The API discards stderr, so the usage journal carries the stable
-            // code (never the reason) for failures it can explain. Best effort.
-            let _ = telemetry::record(serde_json::json!({"kind": "engine.failed", "code": e.code.as_str(), "diagnostic_code":e.diagnostic_code()}));
+            if let Err(write_error) = audit::capture_failure(&e) {
+                tracing::error!(%write_error, "could not persist engine failure");
+            }
+            failure_reporting::report(&e, run_id.as_deref()).await;
             ExitCode::FAILURE
         }
     }
 }
 
-async fn run(cli: Cli) -> error::Result<()> {
+async fn run(cli: Cli, run_id: &mut Option<String>) -> error::Result<()> {
     match cli.command {
         Command::Setup(options) => setup::prepare(options),
         Command::PrepareJob(options) => setup::prepare_job(options),
@@ -191,9 +197,15 @@ async fn run(cli: Cli) -> error::Result<()> {
         Command::Service { config, job, request, mode, out } => {
             let host: HostConfig = load_json(&config, "host config")?;
             let job: ReviewJob = load_json(&job, "job")?;
+            *run_id = Some(job.run_id.clone());
             let request: serde_json::Value = load_json(&request, "request")?;
-            let result = tokio::time::timeout(std::time::Duration::from_secs(host.timeout_seconds), service::operation(&host, &job, &mode, request)).await
-                .map_err(|_| error::err(error::Code::Internal, if matches!(mode.as_str(), "index" | "index-slice") { "index slice expired" } else { "operation timeout" }))??;
+            let operation = service::operation(&host, &job, &mode, request);
+            let result = if matches!(mode.as_str(), "index" | "index-stats") && supervised_progress(&host) {
+                operation.await?
+            } else {
+                tokio::time::timeout(std::time::Duration::from_secs(host.timeout_seconds), operation).await
+                    .map_err(|_| error::err(error::Code::Internal, if matches!(mode.as_str(), "index" | "index-slice") { "index slice expired" } else { "operation timeout" }))??
+            };
             std::fs::write(out, serde_json::to_vec(&result).unwrap()).map_err(|_| error::err(error::Code::Internal, "output write failed"))?;
             Ok(())
         },
@@ -211,9 +223,15 @@ async fn run(cli: Cli) -> error::Result<()> {
         } => {
             let host: HostConfig = load_json(&config, "host config")?;
             let job: ReviewJob = load_json(&job, "review job")?;
+            *run_id = Some(job.run_id.clone());
 
-            let report = tokio::time::timeout(std::time::Duration::from_secs(host.timeout_seconds), pipeline::run(&host, &job, repo_dir)).await
-                .map_err(|_| error::err(error::Code::Internal, "review timeout"))??;
+            let operation = pipeline::run(&host, &job, repo_dir);
+            let report = if supervised_progress(&host) {
+                operation.await?
+            } else {
+                tokio::time::timeout(std::time::Duration::from_secs(host.timeout_seconds), operation).await
+                    .map_err(|_| error::err(error::Code::Internal, "review timeout"))??
+            };
 
             let rendered = match format.as_str() {
                 "markdown" | "md" => report.presentation.as_ref().ok_or_else(|| error::err(error::Code::Internal, "missing engine presentation"))?.markdown.clone(),
@@ -237,4 +255,8 @@ fn load_json<T: serde::de::DeserializeOwned>(path: &PathBuf, what: &str) -> erro
         .map_err(|_| error::err(error::Code::QueueInvalid, format!("could not read {what}")))?;
     serde_json::from_slice(&bytes)
         .map_err(|_| error::err(error::Code::QueueInvalid, format!("invalid {what} JSON")))
+}
+
+fn supervised_progress(host: &HostConfig) -> bool {
+    host.progress_based_timeout && std::env::var_os("INKSPECT_INDEX_PROGRESS_FILE").is_some()
 }

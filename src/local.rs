@@ -454,7 +454,7 @@ pub async fn run(host: &HostConfig, path: &Path, base: Option<&str>) -> Result<R
     let snapshot = snapshot(path, base).await?;
     let run_id = format!("L-{}", prompts::new_nonce());
     let mut report = if snapshot.diff.files.is_empty() {
-        review::build_report(&run_id,&snapshot.target,&snapshot.base,"none","none",&snapshot.diff,serde_json::from_value(serde_json::json!({"summary":"No reviewable local changes were found.","decision":"ready_for_review","findings":[]})).unwrap())
+        review::build_report(&run_id,&snapshot.target,&snapshot.base,"none","none",&snapshot.diff,serde_json::from_value(serde_json::json!({"summary":"No reviewable local changes were found.","decision":"ready_for_review","findings":[]})).unwrap(),None)
     } else {
         let nonce = prompts::new_nonce();
         let system=format!("{}\nLOCAL REVIEW: There is no GitHub pull request. Assess only the supplied local snapshot. Files marked added may represent existing files in a folder without Git. Do not invent PR intent; omit change_alignment. Do not claim tests were run.",prompts::system_prompt(&nonce));
@@ -493,7 +493,10 @@ pub async fn run(host: &HostConfig, path: &Path, base: Option<&str>) -> Result<R
             head_sha: snapshot.target.revision_id.clone(),
             head_ref: String::new(),
             review_notes: vec![],
-        prior_findings: vec![],
+            prior_findings: vec![],
+            workspace_knowledge: vec![],
+            knowledge_matches: Default::default(),
+            review_rules: Default::default(),
             publish_inline_comments: false,
             auto_review: false,
         };
@@ -512,6 +515,7 @@ pub async fn run(host: &HostConfig, path: &Path, base: Option<&str>) -> Result<R
             model.model_id(),
             &snapshot.diff,
             raw,
+            None,
         )
     };
     report.change_alignment = None;

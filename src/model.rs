@@ -33,8 +33,10 @@ pub struct RawFinding {
     pub reason: String,
     pub suggestion: String,
     pub verification: String,
-    #[serde(default, deserialize_with = "optional_code_fix")]
+    #[serde(default, deserialize_with = "optional_field")]
     pub code_fix: Option<RawCodeFix>,
+    #[serde(default, deserialize_with = "optional_field")]
+    pub rule_source: Option<crate::review_rules::RuleCitation>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,7 +47,7 @@ pub struct RawCodeFix {
 }
 
 // A malformed optional edit must not discard an otherwise valid finding.
-fn optional_code_fix<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Option<RawCodeFix>, D::Error> {
+fn optional_field<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(de: D) -> std::result::Result<Option<T>, D::Error> {
     let value = serde_json::Value::deserialize(de)?;
     Ok(serde_json::from_value(value).ok())
 }
@@ -152,6 +154,11 @@ pub struct ReviewModel {
     review_calls: std::cell::Cell<usize>,
 }
 
+fn response_byte_limit(output_tokens: i32) -> usize {
+    // Allow verbose UTF-8/JSON output while bounding the retained provider text.
+    (output_tokens.max(0) as usize).saturating_mul(16).clamp(256 * 1024, 8 * 1024 * 1024)
+}
+
 impl ReviewModel {
     pub async fn new(region: &str, model_id: &str, max_output_tokens: i32) -> Result<ReviewModel> {
         if let Some(provider) = crate::byok::Provider::from_pipe()? {
@@ -170,7 +177,7 @@ impl ReviewModel {
             model_id: model_id.to_string(),
             region: region.to_string(),
             max_output_tokens,
-            max_response_bytes: 256 * 1024,
+            max_response_bytes: response_byte_limit(max_output_tokens),
         })
     }
 
@@ -181,7 +188,7 @@ impl ReviewModel {
             region: provider.provider.clone(),
             review_calls: 0.into(),
             max_output_tokens: max_output_tokens.min(provider.max_output_tokens),
-            max_response_bytes: 256 * 1024,
+            max_response_bytes: response_byte_limit(max_output_tokens),
             byok: Some(provider),
         }
     }
@@ -385,6 +392,13 @@ pub(crate) fn unwrap_fence(raw: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_output_allowances_accept_larger_responses_with_a_bounded_buffer() {
+        assert_eq!(response_byte_limit(4096), 256 * 1024);
+        assert_eq!(response_byte_limit(128_000), 2_048_000);
+        assert_eq!(response_byte_limit(i32::MAX), 8 * 1024 * 1024);
+    }
 
     #[test]
     fn rejects_unknown_fields() {

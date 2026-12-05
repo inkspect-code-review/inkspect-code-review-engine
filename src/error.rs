@@ -75,13 +75,17 @@ impl fmt::Display for Code {
 pub struct EngineError {
     pub code: Code,
     pub reason: String,
+    pub origin: &'static std::panic::Location<'static>,
+    pub git: Option<crate::git_process::GitFailure>,
 }
 
 impl EngineError {
     // Only engine-owned categories reach public diagnostics. Never derive one
     // from provider prose, source text, paths or a model's explanation.
     pub fn diagnostic_code(&self) -> &'static str {
+        if let Some(git) = &self.git { return git.operation; }
         match self.reason.as_str() {
+            "clone timed out" => "source.clone_timeout",
             "clone exceeded size limit" => "index.size_exceeded",
             "index slice expired" => "index.slice_expired",
             "generator could not propose a complete safe repair" => "fix.no_safe_repair",
@@ -106,10 +110,13 @@ impl EngineError {
             _ => self.code.as_str(),
         }
     }
+    #[track_caller]
     pub fn new(code: Code, reason: impl Into<String>) -> Self {
         Self {
             code,
             reason: reason.into(),
+            origin: std::panic::Location::caller(),
+            git: None,
         }
     }
 }
@@ -123,6 +130,7 @@ impl fmt::Display for EngineError {
 impl std::error::Error for EngineError {}
 
 /// Convenience constructors keep call sites terse while forcing a code.
+#[track_caller]
 pub fn err(code: Code, reason: impl Into<String>) -> EngineError {
     EngineError::new(code, reason)
 }

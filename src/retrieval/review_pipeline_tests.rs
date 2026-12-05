@@ -368,7 +368,13 @@ async fn merged_tree_reuses_only_current_chunks_and_preserves_previous_sources()
     let checkpoint=tempfile::tempdir().unwrap();
     let mut slices=0;
     loop {
-        let page=run_at(checkpoint.path(),dir.path(),&rev,&schema,&embed,&db,"",None,&mut IndexProgress::default(),1_000_000_000,384_000).await.unwrap();
+        let mut progress = IndexProgress::default();
+        let page=run_at(checkpoint.path(),dir.path(),&rev,&schema,&embed,&db,"",None,&mut progress,1_000_000_000,384_000).await.unwrap();
+        assert!(progress.embedded + progress.reused <= progress.chunks);
+        if page["indexed"] == true {
+            assert_eq!(progress.embedded + progress.reused, progress.chunks);
+            assert_eq!(page["chunks"], progress.chunks);
+        }
         slices+=1;
         if page["indexed"]==true {break;}
         assert_eq!(page["indexed"],false);
@@ -394,4 +400,50 @@ async fn merged_tree_reuses_only_current_chunks_and_preserves_previous_sources()
     index_repository(dir.path(),&empty,&rev,&schema,&embed,&db,"",None,&mut IndexProgress::default(),0).await.unwrap();
     let active = db.manifest(&ns,&schema).unwrap().unwrap();
     assert!(db.query(&ns,&schema,&active,&[1.,0.,0.],10).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable Qdrant server"]
+async fn overlapping_cold_revisions_embed_shared_content_once() {
+    use crate::index_progress::IndexProgress;
+    use crate::retrieval::indexer::persist_chunks;
+    use crate::retrieval::pull::DocumentVectors;
+    if std::env::var_os("INKSPECT_EMBEDDING_RATE_DIR").is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "overlapping_cold_revisions_embed_shared_content_once"])
+            .env("INKSPECT_EMBEDDING_RATE_DIR",tmp.path()).status().unwrap();
+        assert!(child.success());
+        return;
+    }
+    struct Vectors(std::cell::Cell<usize>);
+    impl DocumentVectors for Vectors {
+        fn adaptive_batches(&self) -> bool { true }
+        async fn documents(&self, docs: &[String]) -> Result<Vec<Vec<f32>>> {
+            self.0.set(self.0.get()+docs.len());
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            Ok(vec![vec![1.,0.,0.];docs.len()])
+        }
+    }
+    let endpoint=std::env::var("INKSPECT_TEST_QDRANT_URL").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    let db=Qdrant{endpoint,api_key:None,client:reqwest::Client::new()};
+    let schema=Schema::cohere(3);
+    db.ensure(&schema).await.unwrap();
+    let base=SourceRevision{tenant_id:format!("concurrent-{}",rand::random::<u64>()),provider:"github".into(),
+        provider_instance:"github.com".into(),repository_id:"1".into(),revision_id:"base".into()};
+    let head=SourceRevision{revision_id:"head".into(),..base.clone()};
+    let chunks:Vec<_>=(0..300).map(|n|{
+        let mut chunk=Chunk{key:String::new(),path:format!("src/{n}.rs"),start_line:1,end_line:1,
+            file_sha256:String::new(),content:"fn example() {}".into()};
+        chunk.key=chunk.computed_key();
+        chunk
+    }).collect();
+    let vectors=Vectors(0.into());
+    let (mut a,mut b)=(IndexProgress::default(),IndexProgress::default());
+    let (left,right)=tokio::join!(persist_chunks(&chunks,&base,&schema,&vectors,&db,&mut a),
+        persist_chunks(&chunks,&head,&schema,&vectors,&db,&mut b));
+    left.unwrap();right.unwrap();
+    assert_eq!(vectors.0.get(),chunks.len());
+    assert_eq!(a.reused+b.reused,chunks.len());
 }

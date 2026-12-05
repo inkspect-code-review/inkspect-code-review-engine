@@ -119,6 +119,13 @@ pub(in crate::retrieval) async fn run_at(
     let mut left = allowance;
     let mut page = SnapshotFiles::new();
     let started = Instant::now();
+    // A resumed slice already owns all the chunks in its committed pages.
+    progress.chunks = cursor.chunks;
+    progress.reused = cursor.chunks;
+    progress.scan = Scan {
+        measured: true, stage: "reading".into(), total, processed: cursor.next,
+        read: cursor.read, chunks: cursor.chunks, ..Scan::default()
+    };
     progress.stage("reading", "Preparing repository index.".into());
     let start = cursor.next;
     for (path, blob) in tree.into_iter().skip(start) {
@@ -134,6 +141,8 @@ pub(in crate::retrieval) async fn run_at(
                 .and_then(|f| f.get(&path))
                 .filter(|f| f.blob == blob)
             {
+                progress.chunks += old.points.len();
+                progress.reused += old.points.len();
                 old.clone()
             } else {
                 let content = read_pinned_blob(repo, &blob, token).await?;
@@ -155,6 +164,9 @@ pub(in crate::retrieval) async fn run_at(
                         ..Default::default()
                     },
                 );
+                // Publish the denominator before any reused or embedded batch.
+                // A partly saved file stays visible until the next slice resumes it.
+                progress.chunks += chunks.len();
                 if !persist_points(
                     &chunks,
                     &mut part,
@@ -164,7 +176,7 @@ pub(in crate::retrieval) async fn run_at(
                     embedder,
                     db,
                     progress,
-                    &mut left,
+                    Some(&mut left),
                 )
                 .await?
                 {
@@ -187,7 +199,6 @@ pub(in crate::retrieval) async fn run_at(
         cursor.pages += 1;
         save(&path, &cursor)?;
     }
-    progress.chunks = cursor.chunks;
     progress.scan = Scan {
         measured: true,
         stage: "reading".into(),

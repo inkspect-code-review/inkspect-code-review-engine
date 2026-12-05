@@ -38,6 +38,12 @@ When changing how findings are identified or validated, run the review module’
 cargo test --locked --bin inkspect-engine review::tests::
 ```
 
+## Pull request review rules
+
+Place a UTF-8 `REVIEW.md` at the repository root for shared review criteria or in a directory for its subtree. For example, `payments/refund.ts` receives rules from the root and from `payments/REVIEW.md`. The engine reads regular files from the PR's verified merge base and respects `.inkspectignore`. A PR changing its own rules is reviewed with the earlier version. Rule files can be up to 64 KiB each and 2 MiB combined for the changed paths.
+
+When a finding cites an applicable rule, its PR comment links to the verified line at that commit. Workspace rules marked for every PR enter every review part in full. Together those documents may contain up to 96,000 content bytes across 100 documents. For other documents the engine selects passages using changed paths and identifiers on added and removed lines. Configured retrieval can also rerank passages against the diff. Each review part receives matches for its own files; the same process runs when the repository has no review rules.
+
 ## Other workflows
 
 - [Review a GitHub pull request](docs/USAGE.md#2-connect-github) and [publish findings](docs/USAGE.md#post-the-review-to-github).
@@ -48,3 +54,24 @@ cargo test --locked --bin inkspect-engine review::tests::
 
 [MIT license](LICENSE) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
 [Support](SUPPORT.md) · [Changelog](CHANGELOG.md) · [Community guidelines](CODE_OF_CONDUCT.md)
+
+### Forward engine errors
+
+Set `INKSPECT_ERROR_FEED` to an append-only JSONL file in a private directory
+writable by the engine. A log shipper can tail this file and forward failures
+to another destination. For a direct JSON POST, set `INKSPECT_ERROR_WEBHOOK_URL`
+to an HTTPS receiver and optionally set `INKSPECT_ERROR_WEBHOOK_TOKEN` for
+bearer authentication. The engine attempts delivery once with a three-second
+timeout. Configure these options in the engine process environment. Workers
+with an isolated subprocess environment can ship the existing per-operation
+`usage.jsonl` files, selecting only `kind == "engine.failed"`.
+
+The normal per-operation usage journal receives the
+same event. On replay, use `event_id` to deduplicate records.
+
+Each `engine.failed` record includes `schema_version` (currently 1),
+`event_id`, `occurred_ms` (Unix milliseconds), `engine_version`, `code`
+and `diagnostic_code`, with `run_id` and the engine source location (`engine_source`) when available. Git failures can also carry `git.operation`,
+`git.cause`, `git.exit_code`, `git.signal` and `git.os_error`.
+Collectors should accept additional fields. Raw stderr and credentials stay
+out of the feed. A failed write is logged and preserves the engine exit status.

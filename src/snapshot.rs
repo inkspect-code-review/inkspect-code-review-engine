@@ -330,6 +330,9 @@ pub async fn run(host: &HostConfig, input: Input) -> Result<Output> {
         head_ref: String::new(),
         review_notes: vec![],
         prior_findings: vec![],
+        workspace_knowledge: vec![],
+        knowledge_matches: Default::default(),
+        review_rules: Default::default(),
         publish_inline_comments: false,
         auto_review: false,
     };
@@ -407,7 +410,7 @@ fn finish(
     let mut base = target.clone();
     base.revision_id = input.baseline.reference.clone();
     let mut report =
-        review::build_report(run_id, &target, &base, provider, model, diff, raw.review);
+        review::build_report(run_id, &target, &base, provider, model, diff, raw.review, None);
     let mut evidence = Vec::new();
     let mut assessments = Vec::new();
     for c in &input.task.criteria {

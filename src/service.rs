@@ -14,7 +14,8 @@ pub async fn operation(host: &HostConfig, job: &ReviewJob, mode: &str, request: 
         let token = std::env::var("INKSPECT_GITHUB_READ_TOKEN").map_err(|_| err(Code::GitHub, "missing scoped token"))?;
         let clone = sandbox::clone_pr(&host.sandbox, job, &token).await?;
         if mode == "describe" {
-            return Ok(json!({"description_sources": description_sources(clone.path(), &job.head_sha, &token).await?}));
+            let policy = crate::ignore::load(clone.path(), &job.head_sha, &token).await?;
+            return Ok(json!({"description_sources": retrieval::indexer::description::sources(clone.path(), &job.head_sha, &token, policy.as_ref()).await?}));
         }
         if mode == "index-stats" {
             let policy = crate::ignore::load(clone.path(), &job.head_sha, &token).await?;
@@ -22,7 +23,7 @@ pub async fn operation(host: &HostConfig, job: &ReviewJob, mode: &str, request: 
             return Ok(json!({"revision":job.head_sha, "scan":progress.scan}));
         }
         let rc = &host.retrieval;
-        let bedrock = retrieval::cohere::Bedrock::new(&rc.region, &rc.embed_model, &rc.rerank_region, &rc.rerank_model, rc.dimensions).await?;
+        let bedrock = retrieval::cohere::Bedrock::new(&rc.region, &rc.embed_model, &rc.rerank_region, &rc.rerank_model, rc.dimensions, rc.adaptive_document_rate).await?;
         let qdrant = retrieval::qdrant::Qdrant::from_env()?;
         let schema = retrieval::Schema::cohere(rc.dimensions);
         let rev = job.target_revision();
@@ -38,7 +39,7 @@ pub async fn operation(host: &HostConfig, job: &ReviewJob, mode: &str, request: 
         let chunks = retrieval::indexer::index_repository(clone.path(), &job.head_sha, &rev, &schema, &bedrock, &qdrant, &token, policy.as_ref(), &mut progress, host.index_max_input_bytes).await?;
         return Ok(json!({"revision":job.head_sha,"chunks":chunks,"embedded":progress.embedded,"reused":progress.reused,"indexed":true,
             "scan":progress.scan,
-            "description_sources":description_sources(clone.path(), &job.head_sha, &token).await?}));
+            "description_sources":retrieval::indexer::description::sources(clone.path(), &job.head_sha, &token, policy.as_ref()).await?}));
     }
     let rc = &host.retrieval;
     let qdrant = retrieval::qdrant::Qdrant::from_env()?;
@@ -63,7 +64,7 @@ pub async fn operation(host: &HostConfig, job: &ReviewJob, mode: &str, request: 
     }
     let question = request["question"].as_str().filter(|q| !q.trim().is_empty() && q.len() <= 6000)
         .ok_or_else(|| err(Code::QueueInvalid, "invalid question"))?;
-    let bedrock = retrieval::cohere::Bedrock::new(&rc.region, &rc.embed_model, &rc.rerank_region, &rc.rerank_model, rc.dimensions).await?;
+    let bedrock = retrieval::cohere::Bedrock::new(&rc.region, &rc.embed_model, &rc.rerank_region, &rc.rerank_model, rc.dimensions, rc.adaptive_document_rate).await?;
     let vector = bedrock.embed_query(question)?;
     let inspection = match request.get("retrieval").and_then(Value::as_str) {
         None | Some("lookup") => false,
@@ -115,18 +116,4 @@ pub async fn operation(host: &HostConfig, job: &ReviewJob, mode: &str, request: 
     Ok(json!({"revision":rev,"snapshot":manifest.snapshot,"snippets":snippets,"omissions":omissions,
         "retrieval_stats":{"strategy":if inspection {"file_diverse_inspection"} else {"semantic_lookup"},
         "candidate_chunks":candidate_count,"candidate_files":candidate_files,"lockfiles_filtered":lockfiles_filtered,"reranked_chunks":verified.len()}}))
-}
-
-async fn description_sources(path: &std::path::Path, head: &str, token: &str) -> Result<Vec<Value>> {
-    let mut sources = Vec::new();
-    let mut bytes = 0usize;
-    for file in ["README.md", "README", "package.json", "Cargo.toml", "go.mod", "pyproject.toml", "requirements.txt", "composer.json", "Gemfile", "project.godot"] {
-        if let Some(content) = retrieval::indexer::read_blob(path, head, file, token).await? {
-            let content = content.lines().take(120).collect::<Vec<_>>().join("\n");
-            if bytes + content.len() > 64000 { continue; }
-            bytes += content.len();
-            sources.push(json!({"path":file,"content":content}));
-        }
-    }
-    Ok(sources)
 }

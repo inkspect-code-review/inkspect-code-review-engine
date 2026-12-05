@@ -18,6 +18,7 @@ mod embedding_rate;
 pub mod chat;
 pub mod hash;
 pub mod indexer;
+mod scratch;
 pub mod qdrant;
 pub mod review;
 pub mod pull;
@@ -103,7 +104,7 @@ impl Namespace {
 
 /// A chunk of repository source stored in Qdrant. Matches Go `retrieval.Chunk`
 /// (Content is carried separately in the payload `content` field).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Chunk {
     pub key: String,
     pub path: String,

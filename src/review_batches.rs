@@ -20,10 +20,7 @@ struct Links<'a> {
     frequency: HashMap<&'a str, usize>,
 }
 
-fn identifiers(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|word| word.len() >= 4 && word.chars().any(char::is_alphabetic))
-}
+use crate::review_focus::identifiers;
 
 impl<'a> Links<'a> {
     fn new(files: &'a [ChangedFile]) -> Self {
@@ -174,6 +171,7 @@ impl Prompt<'_> {
             &self.job.prior_findings,
             links,
             summaries,
+            Some(self.job),
         )
     }
 }
@@ -221,6 +219,7 @@ impl<'a> RequestLimits<'a> {
         }
         let cost = input * u128::from(host.input_nano_usd)
             + host.model_max_output_tokens as u128 * u128::from(host.output_nano_usd);
+        if host.allow_review_overage { return Ok(Some(0)); }
         if cost > self.remaining {
             return Err(err(Code::ReviewBudget, "review inference budget exceeded"));
         }
@@ -277,6 +276,7 @@ pub async fn run_with_context(
         BTreeMap::new()
     };
     // The optional summary pass and subsequent raw parts share one admission.
+    let optional_calls = if host.focus_start_nano_usd > 0 { crate::review_focus::MAX_PASSES } else { 0 };
     let maximum = diff
         .files
         .iter()
@@ -288,26 +288,14 @@ pub async fn run_with_context(
         } else {
             diff.files.len()
         };
-    crate::telemetry::record(json!({"kind":"review.plan","parts_limit":maximum}))?;
+    crate::telemetry::record(json!({"kind":"review.plan","parts_limit":maximum + optional_calls}))?;
     let mut limits = RequestLimits::new(model.input_limit().await?, host);
-    if !summaries.is_empty() {
-        if let Some(report) = review_summaries(
-            model,
-            &prompt,
-            &system,
-            diff,
-            &summaries,
-            retrieved,
-            target,
-            base,
-            &mut limits,
-        )
-        .await?
-        {
-            return Ok(report);
-        }
-    }
-    let mut report = if let Some(raw) = attempt(
+    let preview = if summaries.is_empty() { None } else {
+        review_summaries(model, &prompt, &system, diff, &summaries, retrieved, target, base, &mut limits).await?
+    };
+    let mut report = if let Some(report) = preview {
+        report
+    } else if let Some(raw) = attempt(
         model,
         &prompt,
         &system,
@@ -402,8 +390,140 @@ pub async fn run_with_context(
         }
         merged
     };
+    if host.focus_start_nano_usd > 0 {
+        let evidence = scoped.map(|ctx| ctx.select(&diff.files)).unwrap_or_default();
+        add_focused_findings(model, host, &prompt, &system, diff, retrieved, &evidence, target, base, &mut limits, &mut report).await?;
+    }
     note_binary_files(&mut report, diff);
     Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn add_focused_findings(
+    model: &ReviewModel,
+    host: &HostConfig,
+    prompt: &Prompt<'_>,
+    system: &str,
+    diff: &DiffSummary,
+    retrieved: &[Retrieved],
+    evidence: &[&Value],
+    target: &SourceRevision,
+    base: &SourceRevision,
+    limits: &mut RequestLimits<'_>,
+    report: &mut Report,
+) -> Result<()> {
+    let questions = "Review these connected changes from the perspective of someone running them. Use the questions that apply:
+- For each known finding, what assumption failed? Which other changed entry points rely on it? Check each independently. If repairing the known site would leave a different entry point broken, report that site separately with its own trigger and consequence.
+- What does each entry point acquire, start or persist, directly or through a helper? For normal completion, partial setup, failure, cancellation and retry, trace the owner responsible for releasing or reconciling each resource. Does its cleanup actually cover everything its callees created? Check any deliberate handoff or restart contract before reporting a leak.
+- Where one component acts on another's state, what happens if evidence is missing, stale or contradictory? Follow the producer, consumer and guards. Before reporting a user-visible failure, check whether a caller or UI guard makes the path unreachable.
+Use referenced_changes as supporting source only. Anchor findings in the primary changed files. A shared cause fixed in one place warrants one finding. Do not treat matching symptoms, an omitted helper or a known finding as proof. Return every independently supported additional defect; keep other mandatory fields brief.";
+    let system = format!("{questions}\n{system}");
+    limits.locale = Some(report.locale.clone());
+    // The full changed hunks are already in the request. Reuse the primary
+    // retrieval's bounded head excerpts to check guards outside the changed set.
+    let head_evidence: Vec<_> = evidence
+        .iter()
+        .filter(|v| v["source"] == "repository_head")
+        .collect();
+    let focused = Prompt {
+        scoped: None,
+        nonce: prompt.nonce.clone(),
+        notes: prompt.notes.clone(),
+        ..*prompt
+    };
+    let baseline = report.findings.len();
+    let mut planner = crate::review_focus::Planner::new(&diff.files);
+    for _ in 0..crate::review_focus::MAX_PASSES {
+        let Some(focus) = planner.next(&report.findings, baseline) else {
+            break;
+        };
+        let spend = crate::review_focus::spent(host, model.model_id());
+        if !crate::review_focus::can_start(spend, host.focus_start_nano_usd) {
+            crate::telemetry::record(
+                json!({"kind":"review.focus_stopped","reason":if spend.is_some() {"threshold"} else {"unmeasured"}}),
+            )?;
+            break;
+        }
+        let mut primary = focus.primary;
+        let mut files: Vec<_> = primary.iter().map(|&i| diff.files[i].clone()).collect();
+        let mut companions = crate::review_focus::referenced_files(&diff.files, &files);
+        if let Some(f) = focus.lead.map(|i| &report.findings[i]) {
+            if !files
+                .iter()
+                .chain(companions.iter().copied())
+                .any(|p| p.path == f.location.path)
+            {
+                if let Some(source) = diff.files.iter().find(|p| p.path == f.location.path) {
+                    companions.insert(0, source);
+                }
+            }
+        }
+        loop {
+            let known: Vec<_> = report
+                .findings
+                .iter()
+                .enumerate()
+                .filter(|(i, f)| {
+                    Some(*i) == focus.lead
+                        || files
+                            .iter()
+                            .chain(companions.iter().copied())
+                            .any(|p| p.path == f.location.path)
+                })
+                .map(|(_, f)| json!({"title":f.title,"location":f.location,"reason":f.reason}))
+                .collect();
+            let references: Vec<_> = companions
+                .iter()
+                .map(|f| json!({"path":f.path,"hunk":f.hunk_text}))
+                .collect();
+            let mut links = json!({"known_findings":known,"matching_evidence":head_evidence,"referenced_changes":references});
+            if let Some(evidence) = &focus.evidence {
+                links["source_connection"] = evidence.clone();
+            }
+            if let Some(lead) = focus.lead.filter(|_| focus.evidence.is_some()) {
+                let f = &report.findings[lead];
+                links["follow_up_finding"] =
+                    json!({"title":f.title,"location":f.location,"reason":f.reason});
+            }
+            let user = focused.message(&files, retrieved, Some(&links), None);
+            match infer_if_fits(model, prompt.job, &system, &user, limits).await {
+                Ok(Some(raw)) => {
+                    let part = verified_report(
+                        model,
+                        prompt.job,
+                        target,
+                        base,
+                        &DiffSummary { files },
+                        raw,
+                    );
+                    planner.finish(&primary);
+                    let added = crate::review_focus::merge(report, part);
+                    crate::telemetry::record(
+                        json!({"kind":"review.focus_complete","added":added}),
+                    )?;
+                    break;
+                }
+                Ok(None) if !companions.is_empty() => {
+                    companions.truncate(companions.len() / 2);
+                }
+                Ok(None) if files.len() > 2 => {
+                    files.pop();
+                    primary.pop();
+                }
+                Ok(None) => {
+                    planner.finish(&primary[..1]);
+                    break;
+                }
+                Err(_) => {
+                    crate::telemetry::record(
+                        json!({"kind":"review.focus_stopped","reason":"optional_request_failed"}),
+                    )?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // Full PR diffs flag binary content with `unknown`. Its presence describes
@@ -456,6 +576,7 @@ fn verified_report(
         model.model_id(),
         scope,
         raw,
+        Some(job),
     );
     report.resolved_findings = resolutions;
     report
@@ -504,7 +625,6 @@ async fn review_summaries(
     }
     let mut report = combine(reports)?;
     report.presentation_notes.push(fill(&report.locale.labels().sampled, &[("count", &summaries.len().to_string())]));
-    note_binary_files(&mut report, diff);
     Ok(Some(report))
 }
 
@@ -1008,6 +1128,19 @@ mod tests {
         assert!(report.run.coverage_complete && report.verification_gaps.is_empty());
     }
 
+    #[test]
+    fn host_overage_keeps_request_limits() {
+        let mut host: HostConfig = serde_json::from_str(include_str!("../examples/host.example.json")).unwrap();
+        host.budget_nano_usd = 1;
+        host.allow_review_overage = true;
+        host.model_input_allowance = 2048;
+        host.model_max_request_bytes = 8192;
+        let limits = RequestLimits::new(Some(1024), &host);
+        assert_eq!(limits.reservation(Some(100), 400).unwrap(), Some(0));
+        assert_eq!(limits.reservation(Some(1025), 400).unwrap(), None);
+        assert_eq!(limits.reservation(Some(100), 8193).unwrap(), None);
+    }
+
     #[tokio::test]
     async fn insufficient_operation_budget_prevents_unauthorized_inference() {
         for (budget, expected) in [(5095, vec![]), (2 * 5096 - 1, vec![8])] {
@@ -1248,7 +1381,7 @@ mod tests {
         )
         .unwrap();
         let ready =
-            review::build_report(&job.run_id, &target, &target, "test", "test", &scope, raw);
+            review::build_report(&job.run_id, &target, &target, "test", "test", &scope, raw, None);
         let mut incomplete = ready.clone();
         mark_gap(&mut incomplete, "Missing source".into());
         for decision in [Decision::ReadyForReview, Decision::NeedsChanges] {
@@ -1288,7 +1421,7 @@ mod tests {
         )
         .unwrap();
         let report =
-            review::build_report(&job.run_id, &target, &target, "test", "test", &scope, raw);
+            review::build_report(&job.run_id, &target, &target, "test", "test", &scope, raw, None);
         for (decision, incomplete) in [
             (Decision::ReadyForReview, false),
             (Decision::NeedsChanges, false),

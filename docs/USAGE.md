@@ -169,6 +169,24 @@ To add review focus, edit `review_notes`, for example:
 [{ "author": "reviewer", "body": "Focus on error handling and missing tests." }]
 ```
 
+For token-planned PR reviews, the host may also set `focus_start_nano_usd`.
+The engine groups changed files by shared identifiers, starting with files cited
+by the main review. Each distinct main finding file is reserved as a primary
+focus, in severity order within the available call budget. Several findings
+in one primary file are reviewed together. After these passes, a follow-up
+requires a changed-line call matching a unique visible definition or an explicit
+source file reference. Its request records both ends of that link. With a clean
+main report, an explicit link can seed a pair of files. Up to three groups receive a pass
+before the engine renders the report. A focused pass follows ownership and
+failure paths across its primary files. A literal file reference can bring a
+changed helper into the request as supporting evidence when its path is
+unambiguous. Findings must cite a changed line in a primary file.
+An in-flight pass can finish above this
+threshold. A missing model usage receipt stops additional passes. Existing
+request and operation limits still apply. Admission uses host-supplied cache
+rates in `focus_pricing` when available, or the configured input and output
+rates for the same model. A zero threshold disables the additional passes.
+
 Generate a fresh job after new commits are pushed. The engine checks the PR again
 before reviewing and stops if the pinned commits no longer match.
 

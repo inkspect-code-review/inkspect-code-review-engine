@@ -11,7 +11,35 @@ included. The package's `0.1.0` version does not imply a published tagged releas
 
 ## Unreleased
 
+- 2026-12-05 — Record structured engine errors and deliver sanitized failure events to optional webhook and file destinations.
+
+- 2026-12-04 — Reserve independent main finding files for focused passes and require a source connection for discretionary follow-ups.
+
+- 2026-12-04 — Select each focused PR pass from the updated report and remaining changes. Include known findings from supporting files when checking related paths.
+
+- 2026-12-04 — Trace ownership, failure exits and independent sibling fixes in focused PR reviews, using referenced changed files as supporting evidence.
+
+- 2026-12-04 — Add optional focused passes over related PR changes before rendering one report. A host-supplied spend threshold controls admission of additional calls.
+
+- 2026-12-02 — Retrieve relevant workspace passages from changed paths and diff lines while retaining always-included review rules.
+
+- 2026-12-02 — Apply base-revision REVIEW.md criteria to PR changes under each directory and link verified rule lines in findings. Accept optional workspace review context independently.
+
+- 2026-12-02 — Generate repository descriptions from a varied sample of eligible files at the indexed revision, including projects without a README or package manifest. Respect repository ignore rules when sampling.
+
+- 2026-12-02 — Share immutable chunk vectors across concurrent repository revisions and size embedding batches for gateways that can route around throttling.
+
+- 2026-12-01 — Process large repository indexes and PR hunk indexes in batches without a fixed total chunk count. Support worker-supervised progress deadlines.
+
 - 2026-11-29 — Generate review headings and GitHub labels in the selected PR language with the first review response, including Turkish.
+
+- 2026-11-28 — Render the entire PR review in its selected language, including findings, scores, coverage notes and inline comments.
+
+- 2026-11-28 — Write review prose and diagram labels in English or the language of the pull request title and description.
+
+- 2026-11-27 — Scale the retained model response size for larger output token allowances.
+
+- 2026-11-27 — Keep indexing progress accurate while saving, reusing, or resuming partial batches across files.
 
 - 2026-11-28 — Render the complete pull request review in the selected language, including findings, scores, coverage notes and inline comments.
 

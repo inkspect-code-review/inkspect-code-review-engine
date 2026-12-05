@@ -39,6 +39,9 @@ pub struct HostConfig {
     pub model_max_output_tokens: i32,
     /// Overall deadline (seconds) for the whole job.
     pub timeout_seconds: u64,
+    /// Let the supervising worker time out stalled operations using durable progress.
+    #[serde(default)]
+    pub progress_based_timeout: bool,
     #[serde(default)]
     pub model_input_allowance: u64,
     #[serde(default)]
@@ -49,6 +52,9 @@ pub struct HostConfig {
     pub output_nano_usd: u64,
     #[serde(default)]
     pub budget_nano_usd: u64,
+    /// Continue metered review batches beyond the operation budget. Per-request limits still apply.
+    #[serde(default)]
+    pub allow_review_overage: bool,
     /// For PR reviews, fit changed files to this request size and record the
     /// estimated cost without enforcing the monetary budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +62,11 @@ pub struct HostConfig {
     /// Plan PR review requests against the selected model and combine all parts.
     #[serde(default)]
     pub token_planned_review: bool,
+    /// Start optional focused PR inference only below this cumulative model spend.
+    #[serde(default)]
+    pub focus_start_nano_usd: u64,
+    #[serde(default)]
+    pub focus_pricing: Option<crate::review_focus::Pricing>,
     /// Require a current index and successful retrieval; never silently fall back.
     #[serde(default)]
     pub require_indexed_context: bool,
@@ -78,6 +89,10 @@ pub struct HostConfig {
 /// and embedding space.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetrievalConfig {
+    /// The embedding gateway tries alternate capacity on throttling. Honor its backoff
+    /// without reserving a fixed local token allowance for every successful batch.
+    #[serde(default)]
+    pub adaptive_document_rate: bool,
     pub region: String,
     /// Inference-profile embed model, e.g. "eu.cohere.embed-v4:0". The schema
     /// model stored in Qdrant is always the base id "cohere.embed-v4:0".
@@ -101,6 +116,7 @@ impl Default for RetrievalConfig {
     fn default() -> Self {
         // Matches engine DefaultConfig() + review-bedrock-rag.example.json.
         Self {
+            adaptive_document_rate: false,
             region: "eu-west-2".into(),
             embed_model: "eu.cohere.embed-v4:0".into(),
             rerank_region: "eu-central-1".into(),
@@ -125,7 +141,7 @@ pub struct SandboxConfig {
     pub cpu_millis: u32,
     pub memory_mib: u32,
     pub pids: u32,
-    /// Max on-disk clone size in MiB; the host aborts the fetch past this.
+    /// Max on-disk clone size in MiB. Zero disables the per-clone size ceiling.
     pub clone_mib: u64,
     /// Whether to run the clone inside a container (true) or in a hardened
     /// host-side temp dir (false). Both disable hooks, submodules and non-https
@@ -175,6 +191,13 @@ pub struct ReviewJob {
     pub review_notes: Vec<ReviewNote>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_findings: Vec<PriorFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_knowledge: Vec<KnowledgePassage>,
+    // Populated by the engine from verified Git objects, never from the job input.
+    #[serde(skip)]
+    pub review_rules: crate::review_rules::Rules,
+    #[serde(skip)]
+    pub knowledge_matches: crate::workspace_knowledge::Matches,
     /// When true, the engine posts inline comments on the PR (the capability
     /// the Go engine lacks). When false it only returns the report.
     #[serde(default)]
@@ -193,6 +216,14 @@ pub struct PriorFinding {
     pub title: String,
     pub reason: String,
     pub suggestion: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnowledgePassage {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always_include: bool,
+    pub title: String,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +270,10 @@ impl ReviewJob {
             f.thread.is_empty() || f.thread.len() > 20 || !f.thread.bytes().all(|b| b.is_ascii_digit())
             || f.path.len() > 1024 || f.title.len() + f.reason.len() + f.suggestion.len() > 4096) {
             return Err(err(Code::QueueInvalid, "invalid prior findings"));
+        }
+        if self.workspace_knowledge.len() > 100 || self.workspace_knowledge.iter().any(|d| d.title.len() > 500)
+            || self.workspace_knowledge.iter().map(|d| d.content.len()).sum::<usize>() > 96_000 {
+            return Err(err(Code::QueueInvalid, "workspace knowledge exceeds review limits"));
         }
         if self.review_notes.len() > 5 {
             return Err(err(Code::QueueInvalid, "too many review notes"));

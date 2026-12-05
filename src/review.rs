@@ -112,6 +112,7 @@ pub fn build_report(
     model_id: &str,
     diff: &DiffSummary,
     raw: RawReview,
+    job: Option<&crate::config::ReviewJob>,
 ) -> Report {
     let labels = raw.locale.labels();
     let mut findings: Vec<Finding> = Vec::new();
@@ -130,6 +131,7 @@ pub fn build_report(
         }
         let id = finding_id(target, &loc, &rf.title, &rf.reason);
         findings.push(Finding {
+            rule_source: job.and_then(|j| j.review_rules.verify(&loc.path, rf.rule_source.as_ref()?, j)),
             advisory: None,
             id,
             title: rf.title,

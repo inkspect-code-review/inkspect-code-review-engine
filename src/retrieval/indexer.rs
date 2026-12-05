@@ -27,7 +27,9 @@ use crate::error::{err, Code, Result};
 use crate::ignore::IgnorePolicy;
 use crate::index_progress::{IndexProgress, Scan};
 
+use super::scratch::ScratchRecords;
 pub mod slice;
+pub mod description;
 
 const CHUNK_LINES: usize = 80;
 const CHUNK_BYTES: usize = 2400;
@@ -35,7 +37,6 @@ const OVERLAP_LINES: usize = 8;
 const EMBED_BATCH: usize = 32;
 const EMBED_BATCH_BYTES: usize = 48_000;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
-const MAX_CHUNKS: usize = 30_000;
 
 /// Index the repository at `head_sha` from the prepared bare clone into Qdrant.
 /// Returns the number of chunks indexed. A repository with no eligible files
@@ -57,18 +58,18 @@ pub async fn index_repository(
     qdrant.ensure(schema).await?;
     let previous = qdrant.manifest(&ns, schema)?;
     let (changed, files) = collect_snapshot(repo_dir, head_sha, token, ignore, progress, max_input_bytes, previous.as_ref()).await?;
-    persist_changes(&changed, files, previous.as_ref(), rev, schema, embedder, qdrant, progress).await?;
+    persist_changes(changed, files, previous.as_ref(), rev, schema, embedder, qdrant, progress).await?;
     Ok(progress.chunks)
 }
 
 async fn collect_snapshot(
     repo_dir: &Path, head_sha: &str, token: &str, ignore: Option<&IgnorePolicy>,
     progress: &mut IndexProgress, max_input_bytes: usize, previous: Option<&Manifest>,
-) -> Result<(Vec<Chunk>, SnapshotFiles)> {
+) -> Result<(ScratchRecords<Chunk>, SnapshotFiles)> {
     let previous_files = previous.and_then(|m| m.files.as_ref());
     let tree = list_blobs(repo_dir, head_sha, token).await?;
     let mut files = SnapshotFiles::new();
-    let mut changed = Vec::new();
+    let mut changed = ScratchRecords::new()?;
     progress.scan = Scan { measured: true, stage: "reading".into(), total: tree.len(), ..Scan::default() };
     progress.stage("reading", "Checking files against the previous index.".into());
     for (path, blob) in tree {
@@ -90,14 +91,13 @@ async fn collect_snapshot(
                     count = chunks.len();
                     file.input_bytes = chunks.iter().map(|c| c.input().len()).sum();
                     progress.scan.read += 1;
-                    changed.extend(chunks);
+                    changed.write(&chunks)?;
                 }
                 files.insert(path, file);
             }
         }
         if count == 0 { progress.scan.skipped += 1; }
         progress.chunks += count;
-        if progress.chunks > MAX_CHUNKS { return Err(err(Code::Retrieval, "repository exceeds chunk limit")); }
         progress.reading(false);
     }
     progress.scan.stage = "completed".into();
@@ -106,7 +106,7 @@ async fn collect_snapshot(
     Ok((changed, files))
 }
 
-async fn persist_changes(chunks: &[Chunk], mut files: SnapshotFiles, previous: Option<&Manifest>,
+async fn persist_changes(chunks: ScratchRecords<Chunk>, mut files: SnapshotFiles, previous: Option<&Manifest>,
     rev: &SourceRevision, schema: &Schema, embedder: &impl super::pull::DocumentVectors,
     qdrant: &Qdrant, progress: &mut IndexProgress) -> Result<()> {
     let namespace = Namespace::for_revision(rev);
@@ -115,8 +115,7 @@ async fn persist_changes(chunks: &[Chunk], mut files: SnapshotFiles, previous: O
     progress.stage("embedding", format!("Indexing changed chunks for {total} repository chunks."));
     if let Some(m) = previous { qdrant.archive_previous(&namespace, schema, m, &snapshot).await?; }
 
-    let mut remaining = usize::MAX;
-    persist_points(chunks, &mut files, previous, rev, schema, embedder, qdrant, progress, &mut remaining).await?;
+    persist_store(chunks, &mut files, previous, rev, schema, embedder, qdrant, progress).await?;
     publish_files(files, rev, schema, qdrant, progress).await
 }
 
@@ -131,77 +130,113 @@ pub async fn review_snapshot(
     qdrant.ensure(schema).await?;
     let (changed, mut files) = collect_snapshot(repo_dir, &rev.revision_id, token, ignore,
         progress, max_input_bytes, previous).await?;
-    let mut remaining = usize::MAX;
-    persist_points(&changed, &mut files, previous, rev, schema, embedder, qdrant, progress, &mut remaining).await?;
+    persist_store(changed, &mut files, previous, rev, schema, embedder, qdrant, progress).await?;
     Ok(Manifest { snapshot: snapshot_id(rev, schema), revision: Some(rev.clone()), files: Some(files) })
+}
+
+async fn persist_store(store: ScratchRecords<Chunk>, files: &mut SnapshotFiles, previous: Option<&Manifest>,
+    rev: &SourceRevision, schema: &Schema, embedder: &impl super::pull::DocumentVectors,
+    qdrant: &Qdrant, progress: &mut IndexProgress) -> Result<()> {
+    let mut records = store.records()?;
+    loop {
+        let batch = records.by_ref().take(256).collect::<Result<Vec<_>>>()?;
+        if batch.is_empty() { break; }
+        persist_points(&batch, files, previous, rev, schema, embedder, qdrant, progress, None).await?;
+    }
+    Ok(())
+}
+
+async fn shared_page_lock(ns: &Namespace, schema: &Schema) -> Result<Option<std::fs::File>> {
+    let Some(dir) = std::env::var_os("INKSPECT_EMBEDDING_RATE_DIR") else { return Ok(None) };
+    let dir = std::path::PathBuf::from(dir).join("index-locks");
+    let key = digest(&GoJson::Array(vec![ns.go_json(), schema.go_json()]));
+    tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        std::fs::create_dir_all(&dir)?;
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(key))?;
+        file.lock()?;
+        Ok(Some(file))
+    }).await.map_err(|_| err(Code::Internal, "index lock worker unavailable"))?
+        .map_err(|_| err(Code::Internal, "index lock unavailable"))
 }
 
 async fn persist_points(chunks: &[Chunk], files: &mut SnapshotFiles, previous: Option<&Manifest>,
     rev: &SourceRevision, schema: &Schema, embedder: &impl super::pull::DocumentVectors,
-    qdrant: &Qdrant, progress: &mut IndexProgress, remaining: &mut usize) -> Result<bool> {
+    qdrant: &Qdrant, progress: &mut IndexProgress, mut remaining: Option<&mut usize>) -> Result<bool> {
     let namespace = Namespace::for_revision(rev);
     let snapshot = snapshot_id(rev, schema);
     let total = progress.chunks;
+    // Workers sharing storage coordinate only the check-and-write of this page.
+    // File membership and the manifest stay pinned to each caller's revision.
+    let guard = shared_page_lock(&namespace, schema).await?;
+    let shared_origin = "index-content-v1";
     // A legacy manifest has one physical snapshot. Newer manifests may reference
     // immutable points from multiple commits. The target revision can also have
     // already persisted points from an interrupted run.
     let mut candidates = Vec::with_capacity(chunks.len() * 2);
     let ids: Vec<_> = chunks.iter().map(|chunk| {
-        let target = chunk_point_id(&namespace, schema, &snapshot, &chunk.key);
+        let legacy = chunk_point_id(&namespace, schema, &snapshot, &chunk.key);
+        let target = if guard.is_some() {
+            chunk_point_id(&namespace, schema, shared_origin, &chunk.key)
+        } else { legacy.clone() };
+        if target != legacy { candidates.push(legacy.clone()); }
         let prior = previous.and_then(|m| match &m.files {
             Some(fs) => fs.get(&chunk.path)?.points.get(&chunk.key).cloned(),
             None => Some(chunk_point_id(&namespace, schema, &m.snapshot, &chunk.key)),
         });
         candidates.push(target.clone());
         if let Some(id) = &prior { if id != &target { candidates.push(id.clone()); } }
-        (target, prior)
+        (target, prior, legacy)
     }).collect();
     let saved = qdrant.saved_chunk_ids(schema, &candidates).await?;
     let mut pending = Vec::new();
-    for (chunk, (target, prior)) in chunks.iter().zip(ids) {
-        let point = prior.filter(|id| saved.contains(id)).unwrap_or(target);
+    for (chunk, (target, prior, legacy)) in chunks.iter().zip(ids) {
+        let point = prior.filter(|id| saved.contains(id))
+            .or_else(|| saved.contains(&legacy).then_some(legacy)).unwrap_or(target);
         if saved.contains(&point) { progress.reused += 1; } else { pending.push(chunk); }
         files.get_mut(&chunk.path).ok_or_else(|| err(Code::Retrieval, "missing indexed file"))?
             .points.insert(chunk.key.clone(), point);
     }
     progress.embedding();
-    let mut embedded = 0usize;
+    let adaptive = embedder.adaptive_batches();
+    let (batch_size, batch_bytes) = if adaptive && remaining.is_none() { (96, 120_000) }
+        else { (EMBED_BATCH, EMBED_BATCH_BYTES) };
     let mut i = 0;
     while i < pending.len() {
         let mut batch: Vec<&Chunk> = Vec::new();
         let mut bytes = 0usize;
-        while i < pending.len() && batch.len() < EMBED_BATCH {
+        while i < pending.len() && batch.len() < batch_size {
             let input_len = pending[i].input().len();
-            if !batch.is_empty() && bytes + input_len > EMBED_BATCH_BYTES {
+            if !batch.is_empty() && bytes + input_len > batch_bytes {
                 break;
             }
             bytes += input_len;
             batch.push(pending[i]);
             i += 1;
         }
-        if bytes > *remaining { return Ok(false); }
-        *remaining -= bytes;
+        if let Some(left) = remaining.as_deref_mut() {
+            if bytes > *left { return Ok(false); }
+            *left -= bytes;
+        }
         let inputs: Vec<String> = batch.iter().map(|c| c.input()).collect();
         let vectors = embedder.documents(&inputs).await?;
         // Pace requests to stay under the Bedrock tokens-per-minute quota.
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if !adaptive { tokio::time::sleep(std::time::Duration::from_millis(400)).await; }
         if vectors.len() != batch.len() {
             return Err(err(Code::Retrieval, "embedding count mismatch"));
         }
         let points: Vec<serde_json::Value> = batch
             .iter()
             .zip(vectors)
-            .map(|(c, vector)| chunk_point(&namespace, schema, &snapshot, c, vector))
+            .map(|(c, vector)| chunk_point(&namespace, schema, if guard.is_some() { shared_origin } else { &snapshot }, c, vector))
             .collect();
         // Upsert in smaller sub-batches to keep each request well under any
         // request-size limit (96 points * 1024 floats + content can be several MB).
         for sub in points.chunks(16) {
             qdrant.upsert(schema, sub.to_vec()).await?;
         }
-        embedded += batch.len();
-        progress.embedded = embedded;
+        progress.embedded += batch.len();
         progress.embedding();
-        tracing::info!(embedded, total, "indexing progress");
+        tracing::info!(embedded = progress.embedded, total, "indexing progress");
     }
 
     Ok(true)
@@ -230,7 +265,9 @@ pub(super) async fn persist_chunks(chunks: &[Chunk], rev: &SourceRevision, schem
     let mut files = SnapshotFiles::new();
     for c in chunks { files.entry(c.path.clone()).or_default().input_bytes += c.input().len(); }
     progress.chunks = chunks.len();
-    persist_changes(chunks, files, previous.as_ref(), rev, schema, embedder, qdrant, progress).await
+    let mut store = ScratchRecords::new()?;
+    store.write(chunks)?;
+    persist_changes(store, files, previous.as_ref(), rev, schema, embedder, qdrant, progress).await
 }
 
 /// Count files with exactly the same filters and chunking as a full index.
@@ -241,7 +278,7 @@ pub async fn scan_repository(
     token: &str,
     ignore: Option<&IgnorePolicy>,
     progress: &mut IndexProgress,
-) -> Result<Vec<Chunk>> {
+) -> Result<()> {
     // 1. Discover eligible files and build chunks. Paths the repository's
     //    `.inkspectignore` excludes are never read or embedded.
     progress.stage("discovering", "Scanning repository files.".into());
@@ -249,21 +286,20 @@ pub async fn scan_repository(
     progress.scan = Scan { measured: true, stage: "reading".into(), total: files.len(), ..Scan::default() };
     progress.stage("discovering", format!("Scanning files: {} found.", files.len()));
     progress.stage("reading", "Reading repository files.".into());
-    let mut chunks: Vec<Chunk> = Vec::new();
     for path in files {
         if !eligible(&path) || ignore.is_some_and(|policy| policy.excluded(&path)) {
-            collect_file(&path, None, &mut chunks, progress)?;
+            count_file(&path, None, progress);
             continue;
         }
         let content = read_blob(repo_dir, head_sha, &path, token).await?;
-        collect_file(&path, content.as_deref(), &mut chunks, progress)?;
+        count_file(&path, content.as_deref(), progress);
     }
     progress.scan.stage = "completed".into();
     progress.reading(true);
-    Ok(chunks)
+    Ok(())
 }
 
-fn collect_file(path: &str, content: Option<&str>, chunks: &mut Vec<Chunk>, progress: &mut IndexProgress) -> Result<()> {
+fn count_file(path: &str, content: Option<&str>, progress: &mut IndexProgress) {
     progress.scan.processed += 1;
     if let Some(content) = content {
         progress.scan.read += 1;
@@ -271,18 +307,11 @@ fn collect_file(path: &str, content: Option<&str>, chunks: &mut Vec<Chunk>, prog
         // "read" counts safe text files loaded, including empty files;
         // "skipped" counts files that contribute no searchable chunks.
         if file_chunks.is_empty() { progress.scan.skipped += 1; }
-        for c in file_chunks {
-            chunks.push(c);
-            if chunks.len() > MAX_CHUNKS {
-                return Err(err(Code::Retrieval, "repository exceeds chunk limit"));
-            }
-        }
+        progress.chunks += file_chunks.len();
     } else {
         progress.scan.skipped += 1;
     }
-    progress.chunks = chunks.len();
     progress.reading(false);
-    Ok(())
 }
 
 /// Opaque snapshot id for a repository index: hash of the indexed commit and
@@ -487,7 +516,7 @@ pub(crate) fn eligible(path: &str) -> bool {
         }
     }
     const SPECIAL: &[&str] = &["go.mod", "Dockerfile", "Makefile", "CMakeLists.txt", "Gemfile"];
-    if SPECIAL.contains(&base) {
+    if SPECIAL.contains(&base) || base.eq_ignore_ascii_case("README") || base == "project.godot" {
         return true;
     }
     let ext = base.rsplit('.').next().map(|e| format!(".{}", e.to_lowercase()));
@@ -545,20 +574,47 @@ fn has_token_prefix(s: &str, prefix: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_large_pinned_snapshot_keeps_every_chunk_in_order() {
+        use std::process::{Command, Stdio};
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let object = |args: &[&str], data: &[u8]| {
+            let mut child = Command::new("git").current_dir(dir.path()).args(args)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(data).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        object(&["init","--quiet","--bare"], b"");
+        let blob = object(&["hash-object","-w","--stdin"], "x\n".repeat(144_000).as_bytes());
+        let listing: String = (0..16).map(|i| format!("100644 blob {blob}\tf{i:02}.rs\n")).collect();
+        let tree = object(&["mktree"], listing.as_bytes());
+        let mut progress = IndexProgress::default();
+        let (store, files) = collect_snapshot(dir.path(), &tree, "", None, &mut progress, 0, None).await.unwrap();
+        assert_eq!(files.len(), 16);
+        assert!(progress.chunks > 30_000);
+        let mut count = 0;
+        for record in store.records().unwrap() {
+            let chunk = record.unwrap();
+            assert_eq!(chunk.computed_key(), chunk.key);
+            count += 1;
+        }
+        assert_eq!(count, progress.chunks);
+    }
+
     #[test]
     fn scan_counts_read_and_omitted_files_without_inventing_chunks() {
         let mut progress = IndexProgress::default();
-        let mut chunks = Vec::new();
-        collect_file("code.rs", Some("fn main() {}\n"), &mut chunks, &mut progress).unwrap();
-        collect_file("binary.rs", None, &mut chunks, &mut progress).unwrap();
-        collect_file("empty.rs", Some(" \n"), &mut chunks, &mut progress).unwrap();
-        collect_file("long.rs", Some(&"x".repeat(CHUNK_BYTES + 1)), &mut chunks, &mut progress).unwrap();
+        count_file("code.rs", Some("fn main() {}\n"), &mut progress);
+        count_file("binary.rs", None, &mut progress);
+        count_file("empty.rs", Some(" \n"), &mut progress);
+        count_file("long.rs", Some(&"x".repeat(CHUNK_BYTES + 1)), &mut progress);
         assert_eq!(progress.scan.processed, 4);
         assert_eq!(progress.scan.read, 3);
         assert_eq!(progress.scan.skipped, 3);
         assert_eq!(progress.chunks, 1);
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].path, "code.rs");
     }
 
     #[test]
