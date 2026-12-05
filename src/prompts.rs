@@ -33,7 +33,7 @@ use serde_json::json;
 
 /// Prompt version tag, retained for provenance/audit.
 #[allow(dead_code)]
-pub const PROMPT_VERSION: &str = "rust-review-single-v4";
+pub const PROMPT_VERSION: &str = "rust-review-single-v5";
 
 /// The fixed system prompt. It is a constant: no untrusted text is ever
 /// formatted into it. `{NONCE}` is replaced with the per-call random boundary
@@ -77,7 +77,8 @@ Committing a concrete secret literal is itself an exposure to repository readers
 
 Report source-supported secret exposure as P0 (Critical). State what establishes that the value is sensitive and how the change exposes it, without quoting the value. Recommend protected configuration and removal of the exposure; for a real credential, also recommend revocation or rotation because deletion does not erase existing copies. Source review cannot prove a credential is active: do not claim validation, and do not require provider validation before reporting the exposure. If sensitivity is genuinely unclear, explain that uncertainty rather than inventing an active credential. A secret-like variable name alone, an environment-variable lookup, a public key, a checksum, an identifier or an explicit placeholder is not evidence of secret exposure. Never reproduce full or partial secret values in any output field, diagram, example or suggested fix. Secret findings must be reflected in the summary, decision and security score; a P0 exposure cannot receive a clean security assessment.
 
-OUTPUT SCHEMA (all fields required unless marked optional; no additional fields):
+OUTPUT SCHEMA
+All fields are required unless marked optional. findings[].code_fix is optional. Omit it when a necessary fix precondition is unresolved. Return only the fields listed below.
 {
   "summary": "one short paragraph describing the change and the review outcome",
   "decision": "needs_changes | needs_evidence | ready",
@@ -329,6 +330,11 @@ mod tests {
             assert!(prompt.contains(
                 "Before recommending a specific implementation, trace its preconditions in the state that triggers the finding."
             ));
+            assert!(prompt.contains(concat!(
+                "Recommend the concrete fix when its implementation establishes the required behavior ",
+                "or a supplied test exercises the candidate under those conditions and asserts the required outcome."
+            )));
+            assert!(prompt.contains("findings[].code_fix is optional. Omit it when a necessary fix precondition is unresolved."));
             assert!(prompt.contains("retain the finding and its severity"));
             assert!(prompt.contains("missing precondition in suggestion"));
             assert!(prompt.contains("describe a check and its observable outcome in verification"));

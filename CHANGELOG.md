@@ -11,7 +11,7 @@ included. The package's `0.1.0` version does not imply a published tagged releas
 
 ## Unreleased
 
-- 2026-12-05 — Review suggestions now explain missing preconditions and how to verify them. Findings retain their severity when the proposed fix is uncertain, and the reviewer omits the inline patch.
+- 2026-12-05 — Review suggestions now explain missing preconditions and how to verify them. Findings retain their severity when the proposed fix is uncertain. The output schema marks the inline patch as optional and requires its omission when a necessary fix precondition is unresolved.
 
 - 2026-12-05 — Record structured engine errors and deliver sanitized failure events to optional webhook and file destinations.
 
