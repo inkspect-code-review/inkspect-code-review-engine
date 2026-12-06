@@ -109,6 +109,7 @@ pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
                       diff: &DiffSummary) {
     let count = raw.findings.len();
     let mut historical_confirmation = false;
+    let mut confirmed = std::collections::BTreeSet::new();
     raw.findings.retain_mut(|f| {
         if scope.includes(&f.path, f.start_line) { return true; }
         if f.change_evidence.as_ref().is_some_and(|cause|
@@ -119,13 +120,16 @@ pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
             return true;
         }
         let same_site = |old: &crate::config::PreviousDiagnosis| old.current_location.as_ref().is_some_and(|loc|
-            loc.path == f.path && loc.start_line <= f.start_line && f.start_line <= loc.end_line);
-        // A reference alone can only republish the original diagnosis and advice.
-        // Never attach an unrelated claim or replacement to its historical site.
-        if let Some((old,advice)) = f.continuing_diagnosis.and_then(|id| id.checked_sub(1))
-            .and_then(|i| scope.previous_findings.get(i)).filter(|old| same_site(old))
-            .and_then(|old| Some((old,old.published.as_ref()?))) {
-            let loc = old.current_location.as_ref().expect("same_site requires a mapped location");
+            loc.path == f.path && loc.start_line <= f.start_line && f.end_line <= loc.end_line);
+        let exact = |old: &&crate::config::PreviousDiagnosis|
+            same_site(old) && old.title == f.title && old.reason == f.reason;
+        let mut matches = scope.previous_findings.iter().filter(exact);
+        let text_match = matches.next().filter(|_| matches.next().is_none());
+        let referenced = f.continuing_diagnosis.and_then(|id| id.checked_sub(1))
+            .and_then(|i| scope.previous_findings.get(i)).filter(|old| same_site(old));
+        let Some(old) = text_match.or(referenced) else { return false };
+        if let (Some(advice),Some(loc)) = (&old.published,&old.current_location) {
+            if !confirmed.insert((&loc.path,loc.start_line,loc.end_line,&old.title,&old.reason)) { return false; }
             f.start_line = loc.start_line;
             f.end_line = loc.end_line;
             f.title.clone_from(&old.title);
@@ -138,7 +142,8 @@ pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
             historical_confirmation = true;
             return true;
         }
-        scope.previous_findings.iter().any(|old| same_site(old) && old.title == f.title && old.reason == f.reason)
+        f.code_fix = None;
+        text_match.is_some()
     });
     if historical_confirmation || raw.findings.len() != count {
         // The model's prose and scores can otherwise repeat a rejected claim.
@@ -668,6 +673,14 @@ mod resolution_tests {
         let mut continued = candidate("callee.rs","Reworded title");
         continued["reason"] = json!("An updated explanation");
         continued["continuing_diagnosis"] = json!(1);
+        let mut exact = candidate("callee.rs","Existing");
+        exact["suggestion"] = json!("Unverified advice");
+        exact["code_fix"] = json!({"original":["process();"],"replacement":[]});
+        let mut exact_review = serde_json::from_value(json!({"summary":"Exact","decision":"needs_changes","findings":[exact]})).unwrap();
+        scope_followup(&mut exact_review,&scope,&diff);
+        assert_eq!(exact_review.findings[0].suggestion,"Original advice");
+        assert_eq!(exact_review.findings[0].severity,Severity::Medium);
+        assert!(exact_review.findings[0].code_fix.is_none());
         let mut other_site = continued.clone();
         other_site["start_line"] = json!(15);
         other_site["end_line"] = json!(15);
@@ -681,7 +694,7 @@ mod resolution_tests {
         let payload: serde_json::Value = serde_json::from_str(prompt.lines().nth(1).unwrap()).unwrap();
         assert_eq!(payload["followup"]["ranges"][0]["path"],"caller.rs");
         let mut raw = serde_json::from_value(json!({"summary":"Unrelated","decision":"needs_changes",
-            "findings":[candidate("caller.rs","Direct"),continued,effect,unrelated,other_site,candidate("callee.rs","Old code")]})).unwrap();
+            "findings":[candidate("caller.rs","Direct"),continued,effect,unrelated,other_site,exact,candidate("callee.rs","Old code")]})).unwrap();
         scope_followup(&mut raw,&scope,&diff);
         assert_eq!(raw.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(),["Direct","Existing","Affected by caller"]);
         assert_eq!(raw.findings[1].suggestion,"Original advice");
