@@ -177,7 +177,7 @@ Each entry carries a thread ID, path, inclusive current line range (`start` and
 `end`), original title and reason, and the participant's feedback. The host
 verifies the revision comparison and maps the range before supplying an entry.
 For an edited range, `previous_code` requests a fresh check against current
-source. A dismissal applies only to the same diagnosis at that location.
+source. The model checks whether the dismissal still applies. A finding it reports after reassessment remains eligible even when its wording matches the original.
 
 To add review focus, edit `review_notes`, for example:
 

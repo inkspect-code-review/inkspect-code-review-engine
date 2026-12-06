@@ -41,6 +41,8 @@ pub struct RawFinding {
     #[serde(rename = "dismissed_thread")]
     pub _dismissed_thread: Option<String>,
     #[serde(default, deserialize_with = "optional_field")]
+    pub continuing_diagnosis: Option<usize>,
+    #[serde(default, deserialize_with = "optional_field")]
     pub change_evidence: Option<ChangeEvidence>,
 }
 

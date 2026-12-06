@@ -108,10 +108,22 @@ fn verified_replacement(
 pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
                       diff: &DiffSummary) {
     let count = raw.findings.len();
-    raw.findings.retain(|f| {
-        if scope.includes(&f.path, f.start_line) || scope.previous_findings.iter().any(|old|
-            old.title == f.title && old.reason == f.reason && old.current_location.as_ref().is_some_and(|loc|
-                loc.path == f.path && loc.start_line <= f.start_line && f.start_line <= loc.end_line)) {
+    let mut rewritten = false;
+    raw.findings.retain_mut(|f| {
+        if scope.includes(&f.path, f.start_line) { return true; }
+        let same_site = |old: &crate::config::PreviousDiagnosis| old.current_location.as_ref().is_some_and(|loc|
+            loc.path == f.path && loc.start_line <= f.start_line && f.start_line <= loc.end_line);
+        if let Some(old) = f.continuing_diagnosis.and_then(|id| id.checked_sub(1))
+            .and_then(|i| scope.previous_findings.get(i)).filter(|old| same_site(old)) {
+            // The reference confirms a published claim. Only that claim may
+            // use the exemption, even if the response supplied other prose.
+            rewritten |= f.title != old.title || f.reason != old.reason;
+            f.title.clone_from(&old.title);
+            f.reason.clone_from(&old.reason);
+            f.code_fix = None;
+            return true;
+        }
+        if scope.previous_findings.iter().any(|old| same_site(old) && old.title == f.title && old.reason == f.reason) {
             return true;
         }
         let Some(cause) = &f.change_evidence else { return false };
@@ -120,7 +132,7 @@ pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
                 && crate::git::selected_lines(&file.hunk_text, cause.line, cause.line)
                     .is_some_and(|lines| lines.first().copied() == Some(cause.quote.as_str())))
     });
-    if raw.findings.len() != count {
+    if rewritten || raw.findings.len() != count {
         // The model's prose and scores can otherwise repeat a rejected claim.
         raw.summary = if raw.findings.is_empty() { raw.locale.labels().none.clone() }
             else { raw.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>().join(". ") };
@@ -157,12 +169,6 @@ pub fn build_report(
         };
         if !loc.valid() || !on_changed_line(diff, &loc.path, loc.start_line, loc.end_line) {
             discarded += 1;
-            continue;
-        }
-        if job.is_some_and(|j| j.dismissed_findings.iter().any(|old|
-            old.path == loc.path && old.start <= loc.end_line && loc.start_line <= old.end
-            && old.previous_code.is_none() && normalize_ws(&old.title) == normalize_ws(&rf.title)
-            && normalize_ws(&old.reason) == normalize_ws(&rf.reason))) {
             continue;
         }
         let id = finding_id(target, &loc, &rf.title, &rf.reason);
@@ -556,7 +562,7 @@ mod resolution_tests {
     use serde_json::json;
 
     #[test]
-    fn dismissals_apply_only_to_the_verified_claim_and_current_range() {
+    fn historical_dismissals_do_not_override_current_review_evidence() {
         let mut job: crate::config::ReviewJob = serde_json::from_str(include_str!("../examples/job.example.json")).unwrap();
         let old = json!({"thread":"15","path":"app.rs","start":12,"end":12,"title":"Missing guard",
             "reason":"The handler assumes a user.","feedback":"Die Middleware prüft das bereits."});
@@ -581,10 +587,10 @@ mod resolution_tests {
         elsewhere["end_line"] = json!(13);
         different["dismissed_thread"] = json!("15");
         let mut result = report(&job,json!([candidate,paraphrase,different,elsewhere]));
-        assert_eq!(result.findings.len(),3);
+        assert_eq!(result.findings.len(),4);
         crate::render::attach(&mut result);
-        assert_eq!(result.presentation.unwrap().github_findings.len(),3);
-        assert!(report(&job,json!([candidate])).findings.is_empty());
+        assert_eq!(result.presentation.unwrap().github_findings.len(),4);
+        assert_eq!(report(&job,json!([candidate])).findings.len(),1);
         job.dismissed_findings[0].previous_code = Some("old implementation".into());
         assert_eq!(report(&job,json!([paraphrase,candidate])).findings.len(),2);
     }
@@ -648,7 +654,10 @@ mod resolution_tests {
         effect["change_evidence"] = json!({"path":"caller.rs","line":5,"quote":"call_unchecked();"});
         let mut unrelated = candidate("callee.rs","Unrelated");
         unrelated["change_evidence"] = json!({"path":"caller.rs","line":5,"quote":"unseen();"});
-        let mut other_site = candidate("callee.rs","Existing");
+        let mut continued = candidate("callee.rs","Reworded title");
+        continued["reason"] = json!("An updated explanation");
+        continued["continuing_diagnosis"] = json!(1);
+        let mut other_site = continued.clone();
         other_site["start_line"] = json!(15);
         other_site["end_line"] = json!(15);
         assert!(scope.covered_by(&diff));
@@ -661,7 +670,7 @@ mod resolution_tests {
         let payload: serde_json::Value = serde_json::from_str(prompt.lines().nth(1).unwrap()).unwrap();
         assert_eq!(payload["followup"]["ranges"][0]["path"],"caller.rs");
         let mut raw = serde_json::from_value(json!({"summary":"Unrelated","decision":"needs_changes",
-            "findings":[candidate("caller.rs","Direct"),candidate("callee.rs","Existing"),effect,unrelated,other_site,candidate("callee.rs","Old code")]})).unwrap();
+            "findings":[candidate("caller.rs","Direct"),continued,effect,unrelated,other_site,candidate("callee.rs","Old code")]})).unwrap();
         scope_followup(&mut raw,&scope,&diff);
         assert_eq!(raw.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(),["Direct","Existing","Affected by caller"]);
         assert!(!raw.summary.contains("Unrelated"));
