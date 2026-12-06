@@ -209,7 +209,14 @@ since that head. The PR diff stays available as context to check repairs. New
 findings must cite a causal edit, either at the finding itself or through
 `change_evidence` with an exact source line. The engine can also retain an
 existing diagnosis. An initial review or a job without a reliable comparison
-uses the full PR scope.
+uses the full PR scope. The same fallback applies when the cumulative diff
+cannot verify all supplied edit ranges, such as a file restored to its base
+version. To identify a continuing diagnosis, supply its verified target-side
+`current_location`. All batches receive the previous diagnoses and ranges.
+
+Serialized `finding_feedback` is limited to 65,536 bytes and 512 entries.
+Serialized `followup` is limited to 32,768 bytes, 512 ranges and 200 prior
+diagnoses. Both job and snapshot validation reject oversized inputs explicitly.
 
 Generate a fresh job after new commits are pushed. The engine checks the PR again
 before reviewing and stops if the pinned commits no longer match.

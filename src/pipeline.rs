@@ -179,6 +179,14 @@ pub async fn run(
         review_job.finding_feedback.retain(|item| !policy.excluded(&item.finding.path)
             && item.current_location.as_ref().is_none_or(|loc| !policy.excluded(&loc.path)));
     }
+    if let Some(scope) = &mut review_job.followup {
+        if let Some(policy) = &policy {
+            scope.ranges.retain(|loc| !policy.excluded(&loc.path));
+            scope.previous_findings.retain(|old| !policy.excluded(&old.path)
+                && old.current_location.as_ref().is_none_or(|loc| !policy.excluded(&loc.path)));
+        }
+    }
+    review_job.followup = review_job.followup.filter(|scope| scope.covered_by(&diff));
     review_job.review_rules = crate::review_rules::Rules::load(&repo_dir, &job.base_sha, &token, &diff.files, policy.as_ref()).await?;
     review_job.knowledge_matches = crate::workspace_knowledge::retrieve(host, &diff.files, &mut review_job.workspace_knowledge).await?;
     let job = &review_job;

@@ -11,6 +11,8 @@ included. The package's `0.1.0` version does not imply a published tagged releas
 
 ## Unreleased
 
+- 2026-12-06 — Bound historical review context, retain findings at distinct sites, share causal ranges across batches and use full review scope when a target range cannot be verified.
+
 - 2026-12-06 — Pass PR feedback to each review batch for reassessment against current code. Scope follow-up findings to edited lines, previously reported diagnoses, or cross-file effects with a verifiable source line.
 
 - 2026-12-05 — Accept PR-scoped false-positive feedback verified for the current revision and omit recurring findings at their mapped location.

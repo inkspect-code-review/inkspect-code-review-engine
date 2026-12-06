@@ -195,7 +195,7 @@ fn digest(files: &[File]) -> String {
 }
 impl Input {
     pub fn validate(&self) -> Result<()> {
-        if self.followup.as_ref().is_some_and(|scope| !scope.valid()) || self.finding_feedback.iter().any(|item| !item.valid()) {
+        if self.followup.as_ref().is_some_and(|scope| !scope.valid()) || !crate::config::valid_feedback(&self.finding_feedback) {
             return Err(invalid());
         }
         if self.schema_version != 1
@@ -283,7 +283,7 @@ For this mode ONLY, wrap the review object from OUTPUT SCHEMA in a new object:
 Return one assessment per criterion, no extra fields. Source references must be exact, existing lines, at most 40 lines per reference. A satisfied source criterion requires after-side source evidence. Before-side evidence can explain a removal, never prove current implementation. Use unverified rather than inventing evidence. Test references do not establish source implementation. All prose must avoid quoting any secret values.
 "#;
 
-pub async fn run(host: &HostConfig, input: Input) -> Result<Output> {
+pub async fn run(host: &HostConfig, mut input: Input) -> Result<Output> {
     input.validate()?;
     let mut files = Vec::new();
     for f in &input.files {
@@ -299,6 +299,7 @@ pub async fn run(host: &HostConfig, input: Input) -> Result<Output> {
         }
     }
     let diff = DiffSummary { files };
+    input.followup = input.followup.filter(|scope| scope.covered_by(&diff));
     let nonce = prompts::new_nonce();
     let system = format!("{}\n{}", prompts::system_prompt(&nonce), SNAPSHOT_PROMPT);
     let changes:Vec<_>=diff.files.iter().map(|f|serde_json::json!({"kind":f.kind,"path":f.path,"base_path":f.base_path,"edits":f.edits.iter().map(|e|serde_json::json!({"base_start":e.base_start,"base_lines":e.base_lines,"target_start":e.target_start,"target_lines":e.target_lines})).collect::<Vec<_>>()})).collect();
@@ -410,7 +411,7 @@ fn finish(
         return Err(err(Code::Model, "oversized snapshot review"));
     }
     if let Some(scope) = &input.followup {
-        review::scope_followup(&mut raw.review,scope,diff,&[]);
+        review::scope_followup(&mut raw.review,scope,diff);
     }
     let requested_evidence = raw.review.decision == "needs_evidence";
     let target = SourceRevision {

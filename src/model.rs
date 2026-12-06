@@ -38,7 +38,8 @@ pub struct RawFinding {
     #[serde(default, deserialize_with = "optional_field")]
     pub rule_source: Option<crate::review_rules::RuleCitation>,
     #[serde(default, deserialize_with = "optional_field")]
-    pub dismissed_thread: Option<String>,
+    #[serde(rename = "dismissed_thread")]
+    pub _dismissed_thread: Option<String>,
     #[serde(default, deserialize_with = "optional_field")]
     pub change_evidence: Option<ChangeEvidence>,
 }

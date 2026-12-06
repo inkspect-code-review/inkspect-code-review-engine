@@ -106,12 +106,12 @@ fn verified_replacement(
 /// Keep historical PR code available as evidence without opening unrelated
 /// findings on it. A cross-file symptom needs a verifiable causal edit.
 pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
-                      diff: &DiffSummary, prior: &[crate::config::PriorFinding]) {
+                      diff: &DiffSummary) {
     let count = raw.findings.len();
     raw.findings.retain(|f| {
         if scope.includes(&f.path, f.start_line) || scope.previous_findings.iter().any(|old|
-            old.path == f.path && old.title == f.title && old.reason == f.reason) || prior.iter().any(|old|
-            old.path == f.path && old.title == f.title && old.reason == f.reason) {
+            old.title == f.title && old.reason == f.reason && old.current_location.as_ref().is_some_and(|loc|
+                loc.path == f.path && loc.start_line <= f.start_line && f.start_line <= loc.end_line)) {
             return true;
         }
         let Some(cause) = &f.change_evidence else { return false };
@@ -141,8 +141,8 @@ pub fn build_report(
     mut raw: RawReview,
     job: Option<&crate::config::ReviewJob>,
 ) -> Report {
-    if let Some((j,scope)) = job.and_then(|j| j.followup.as_ref().map(|scope| (j,scope))) {
-        scope_followup(&mut raw,scope,diff,&j.prior_findings);
+    if let Some(scope) = job.and_then(|j| j.followup.as_ref()) {
+        scope_followup(&mut raw,scope,diff);
     }
     let labels = raw.locale.labels();
     let mut findings: Vec<Finding> = Vec::new();
@@ -161,9 +161,8 @@ pub fn build_report(
         }
         if job.is_some_and(|j| j.dismissed_findings.iter().any(|old|
             old.path == loc.path && old.start <= loc.end_line && loc.start_line <= old.end
-            && (rf.dismissed_thread.as_ref() == Some(&old.thread)
-                || (old.previous_code.is_none() && normalize_ws(&old.title) == normalize_ws(&rf.title)
-                    && normalize_ws(&old.reason) == normalize_ws(&rf.reason))))) {
+            && old.previous_code.is_none() && normalize_ws(&old.title) == normalize_ws(&rf.title)
+            && normalize_ws(&old.reason) == normalize_ws(&rf.reason))) {
             continue;
         }
         let id = finding_id(target, &loc, &rf.title, &rf.reason);
@@ -580,13 +579,14 @@ mod resolution_tests {
         let mut elsewhere = paraphrase.clone();
         elsewhere["start_line"] = json!(13);
         elsewhere["end_line"] = json!(13);
+        different["dismissed_thread"] = json!("15");
         let mut result = report(&job,json!([candidate,paraphrase,different,elsewhere]));
-        assert_eq!(result.findings.len(),2);
+        assert_eq!(result.findings.len(),3);
         crate::render::attach(&mut result);
-        assert_eq!(result.presentation.unwrap().github_findings.len(),2);
+        assert_eq!(result.presentation.unwrap().github_findings.len(),3);
         assert!(report(&job,json!([candidate])).findings.is_empty());
         job.dismissed_findings[0].previous_code = Some("old implementation".into());
-        assert_eq!(report(&job,json!([candidate])).findings.len(),1);
+        assert_eq!(report(&job,json!([paraphrase,candidate])).findings.len(),2);
     }
 
     #[test]
@@ -618,10 +618,26 @@ mod resolution_tests {
     }
 
     #[test]
+    fn review_context_limits_use_serialized_bytes() {
+        let reply = json!({"thread":"15","original_head":"a".repeat(40),"path":"app.rs","start":1,"end":1,
+            "title":"Title","reason":"Reason","feedback":"x".repeat(8000)});
+        let feedback: crate::config::FindingFeedback = serde_json::from_value(reply).unwrap();
+        assert!(crate::config::valid_feedback(&vec![feedback.clone(); 7]));
+        assert!(!crate::config::valid_feedback(&vec![feedback; 9]));
+        let mut scope: crate::config::FollowupScope = serde_json::from_value(json!({
+            "previous_head":"a".repeat(40),"ranges":[],
+            "previous_findings":[{"path":"app.rs","title":"Title","reason":"x".repeat(6000)}]})).unwrap();
+        scope.previous_findings = vec![scope.previous_findings[0].clone();5];
+        assert!(scope.valid());
+        scope.previous_findings.push(scope.previous_findings[0].clone());
+        assert!(!scope.valid());
+    }
+
+    #[test]
     fn followups_keep_new_edits_verified_cross_file_effects_and_continuing_diagnoses() {
-        let scope = serde_json::from_value(json!({"previous_head":"a".repeat(40),
+        let scope: crate::config::FollowupScope = serde_json::from_value(json!({"previous_head":"a".repeat(40),
             "ranges":[{"path":"caller.rs","start_line":5,"end_line":5}],
-            "previous_findings":[{"path":"callee.rs","title":"Existing","reason":"Original issue"}]})).unwrap();
+            "previous_findings":[{"path":"callee.rs","title":"Existing","reason":"Original issue","current_location":{"path":"callee.rs","start_line":5,"end_line":5}}]})).unwrap();
         let file = |path: &str, line: &str| ChangedFile {path:path.into(),base_path:path.into(),kind:"modified".into(),
             unknown:false,edits:vec![crate::git::LineEdit{base_start:5,base_lines:1,target_start:5,target_lines:1}],
             hunk_text:format!("@@ -5 +5 @@\n-old();\n+{line}\n"),excerpt:String::new()};
@@ -632,9 +648,21 @@ mod resolution_tests {
         effect["change_evidence"] = json!({"path":"caller.rs","line":5,"quote":"call_unchecked();"});
         let mut unrelated = candidate("callee.rs","Unrelated");
         unrelated["change_evidence"] = json!({"path":"caller.rs","line":5,"quote":"unseen();"});
+        let mut other_site = candidate("callee.rs","Existing");
+        other_site["start_line"] = json!(15);
+        other_site["end_line"] = json!(15);
+        assert!(scope.covered_by(&diff));
+        assert!(!scope.covered_by(&DiffSummary { files:vec![file("callee.rs","process();")] }));
+        let mut job: crate::config::ReviewJob =
+            serde_json::from_str(include_str!("../examples/job.example.json")).unwrap();
+        job.followup = Some(scope.clone());
+        let prompt = crate::prompts::user_message_with_links("nonce","","",&diff.files,&diff.files[1..],&[],
+            &json!([]),&[],None,None,Some(&job));
+        let payload: serde_json::Value = serde_json::from_str(prompt.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(payload["followup"]["ranges"][0]["path"],"caller.rs");
         let mut raw = serde_json::from_value(json!({"summary":"Unrelated","decision":"needs_changes",
-            "findings":[candidate("caller.rs","Direct"),candidate("callee.rs","Existing"),effect,unrelated,candidate("callee.rs","Old code")]})).unwrap();
-        scope_followup(&mut raw,&scope,&diff,&[]);
+            "findings":[candidate("caller.rs","Direct"),candidate("callee.rs","Existing"),effect,unrelated,other_site,candidate("callee.rs","Old code")]})).unwrap();
+        scope_followup(&mut raw,&scope,&diff);
         assert_eq!(raw.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(),["Direct","Existing","Affected by caller"]);
         assert!(!raw.summary.contains("Unrelated"));
     }

@@ -258,6 +258,9 @@ pub struct FollowupScope {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviousDiagnosis {
+    /// Verified target location of the previously reported site, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_location: Option<crate::domain::Location>,
     pub path: String,
     pub title: String,
     pub reason: String,
@@ -265,8 +268,22 @@ pub struct PreviousDiagnosis {
 
 impl FollowupScope {
     pub fn valid(&self) -> bool {
-        valid_sha(&self.previous_head) && self.ranges.iter().all(|r|
+        valid_sha(&self.previous_head)
+            && self.ranges.len() <= 512 && self.previous_findings.len() <= 200
+            && self.previous_findings.iter().all(|f| !f.path.is_empty() && f.path.len() <= 1024
+                && f.title.len() + f.reason.len() <= 6144
+                && f.current_location.as_ref().is_none_or(|loc| loc.valid() && loc.path.len() <= 1024))
+            && serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= 32_768)
+            && self.ranges.iter().all(|r|
             !r.path.is_empty() && r.path.len() <= 1024 && r.start_line > 0 && r.end_line >= r.start_line)
+    }
+
+    // A previous-head edit may have restored a file to its PR base. If the
+    // cumulative diff cannot verify a witness, review the full permitted diff.
+    pub fn covered_by(&self, diff: &crate::git::DiffSummary) -> bool {
+        self.ranges.iter().all(|range| diff.files.iter().any(|file|
+            file.path == range.path && !file.unknown && crate::git::selected_lines(
+                &file.hunk_text, range.start_line, range.end_line).is_some()))
     }
 
     pub fn includes(&self, path: &str, line: u32) -> bool {
@@ -282,6 +299,11 @@ pub struct FindingFeedback {
     pub finding: DismissedFinding,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_location: Option<crate::domain::Location>,
+}
+
+pub fn valid_feedback(items: &[FindingFeedback]) -> bool {
+    items.len() <= 512 && items.iter().all(FindingFeedback::valid)
+        && serde_json::to_vec(items).is_ok_and(|bytes| bytes.len() <= 65_536)
 }
 
 impl FindingFeedback {
@@ -349,7 +371,7 @@ impl ReviewJob {
             return Err(err(Code::QueueInvalid, "invalid follow-up scope"));
         }
         if self.dismissed_findings.len() > 20 || self.dismissed_findings.iter().any(|f| !f.valid())
-            || self.finding_feedback.iter().any(|f| !f.valid()) {
+            || !valid_feedback(&self.finding_feedback) {
             return Err(err(Code::QueueInvalid, "invalid finding feedback"));
         }
         if self.workspace_knowledge.len() > 100 || self.workspace_knowledge.iter().any(|d| d.title.len() > 500)
