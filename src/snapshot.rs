@@ -65,6 +65,10 @@ pub struct Input {
     pub files: Vec<File>,
     pub tests: Vec<TestEvidence>,
     pub omissions: Vec<Omission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finding_feedback: Vec<crate::config::FindingFeedback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followup: Option<crate::config::FollowupScope>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -191,6 +195,9 @@ fn digest(files: &[File]) -> String {
 }
 impl Input {
     pub fn validate(&self) -> Result<()> {
+        if self.followup.as_ref().is_some_and(|scope| !scope.valid()) || self.finding_feedback.iter().any(|item| !item.valid()) {
+            return Err(invalid());
+        }
         if self.schema_version != 1
             || !bounded(&self.task.id, 128)
             || !bounded(&self.task.instructions, 16_000)
@@ -329,6 +336,9 @@ pub async fn run(host: &HostConfig, input: Input) -> Result<Output> {
         head_sha: input.snapshot_id.clone(),
         head_ref: String::new(),
         review_notes: vec![],
+        dismissed_findings: vec![],
+        finding_feedback: vec![],
+        followup: None,
         prior_findings: vec![],
         workspace_knowledge: vec![],
         knowledge_matches: Default::default(),
@@ -394,10 +404,13 @@ fn finish(
     run_id: &str,
     provider: &str,
     model: &str,
-    raw: Raw,
+    mut raw: Raw,
 ) -> Result<Output> {
     if raw.assessments.len() > 60 || raw.review.findings.len() > 200 {
         return Err(err(Code::Model, "oversized snapshot review"));
+    }
+    if let Some(scope) = &input.followup {
+        review::scope_followup(&mut raw.review,scope,diff,&[]);
     }
     let requested_evidence = raw.review.decision == "needs_evidence";
     let target = SourceRevision {
@@ -598,6 +611,8 @@ mod tests {
             files,
             tests: vec![],
             omissions: vec![],
+            finding_feedback: vec![],
+            followup: None,
         }
     }
     fn raw(reference: serde_json::Value) -> Raw {

@@ -114,6 +114,7 @@ pub async fn run(
             .await?;
     crate::telemetry::record(serde_json::json!({
         "kind":"review.scope", "head":job.head_sha, "base":job.base_sha,
+        "previous_review_head":job.followup.as_ref().map(|scope| &scope.previous_head),
         "excluded_files":excluded_files,
         "files":diff.files.iter().map(|f| serde_json::json!({"path":f.path,"base_path":f.base_path,
             "kind":f.kind,"limited":f.unknown,"edits":f.edits.iter().map(|e| serde_json::json!({
@@ -174,6 +175,10 @@ pub async fn run(
     }
 
     let mut review_job = job.clone();
+    if let Some(policy) = &policy {
+        review_job.finding_feedback.retain(|item| !policy.excluded(&item.finding.path)
+            && item.current_location.as_ref().is_none_or(|loc| !policy.excluded(&loc.path)));
+    }
     review_job.review_rules = crate::review_rules::Rules::load(&repo_dir, &job.base_sha, &token, &diff.files, policy.as_ref()).await?;
     review_job.knowledge_matches = crate::workspace_knowledge::retrieve(host, &diff.files, &mut review_job.workspace_knowledge).await?;
     let job = &review_job;

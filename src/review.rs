@@ -103,6 +103,33 @@ fn verified_replacement(
     matches_source.then_some(fix.replacement)
 }
 
+/// Keep historical PR code available as evidence without opening unrelated
+/// findings on it. A cross-file symptom needs a verifiable causal edit.
+pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
+                      diff: &DiffSummary, prior: &[crate::config::PriorFinding]) {
+    let count = raw.findings.len();
+    raw.findings.retain(|f| {
+        if scope.includes(&f.path, f.start_line) || scope.previous_findings.iter().any(|old|
+            old.path == f.path && old.title == f.title && old.reason == f.reason) || prior.iter().any(|old|
+            old.path == f.path && old.title == f.title && old.reason == f.reason) {
+            return true;
+        }
+        let Some(cause) = &f.change_evidence else { return false };
+        scope.includes(&cause.path, cause.line) && !cause.quote.trim().is_empty()
+            && diff.files.iter().any(|file| file.path == cause.path && !file.unknown
+                && crate::git::selected_lines(&file.hunk_text, cause.line, cause.line)
+                    .is_some_and(|lines| lines.first().copied() == Some(cause.quote.as_str())))
+    });
+    if raw.findings.len() != count {
+        // The model's prose and scores can otherwise repeat a rejected claim.
+        raw.summary = if raw.findings.is_empty() { raw.locale.labels().none.clone() }
+            else { raw.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>().join(". ") };
+        raw.scores = None;
+        raw.diagram = None;
+        raw.change_alignment = None;
+    }
+}
+
 /// Build the final report from the single model response.
 pub fn build_report(
     run_id: &str,
@@ -111,9 +138,12 @@ pub fn build_report(
     model_provider: &str,
     model_id: &str,
     diff: &DiffSummary,
-    raw: RawReview,
+    mut raw: RawReview,
     job: Option<&crate::config::ReviewJob>,
 ) -> Report {
+    if let Some((j,scope)) = job.and_then(|j| j.followup.as_ref().map(|scope| (j,scope))) {
+        scope_followup(&mut raw,scope,diff,&j.prior_findings);
+    }
     let labels = raw.locale.labels();
     let mut findings: Vec<Finding> = Vec::new();
     let mut discarded = 0usize;
@@ -127,6 +157,13 @@ pub fn build_report(
         };
         if !loc.valid() || !on_changed_line(diff, &loc.path, loc.start_line, loc.end_line) {
             discarded += 1;
+            continue;
+        }
+        if job.is_some_and(|j| j.dismissed_findings.iter().any(|old|
+            old.path == loc.path && old.start <= loc.end_line && loc.start_line <= old.end
+            && (rf.dismissed_thread.as_ref() == Some(&old.thread)
+                || (old.previous_code.is_none() && normalize_ws(&old.title) == normalize_ws(&rf.title)
+                    && normalize_ws(&old.reason) == normalize_ws(&rf.reason))))) {
             continue;
         }
         let id = finding_id(target, &loc, &rf.title, &rf.reason);
@@ -518,6 +555,89 @@ mod resolution_tests {
     use crate::config::PriorFinding;
     use crate::git::{ChangedFile, DiffSummary};
     use serde_json::json;
+
+    #[test]
+    fn dismissals_apply_only_to_the_verified_claim_and_current_range() {
+        let mut job: crate::config::ReviewJob = serde_json::from_str(include_str!("../examples/job.example.json")).unwrap();
+        let old = json!({"thread":"15","path":"app.rs","start":12,"end":12,"title":"Missing guard",
+            "reason":"The handler assumes a user.","feedback":"Die Middleware prüft das bereits."});
+        job.dismissed_findings.push(serde_json::from_value(old).unwrap());
+        let target = job.target_revision();
+        let diff = DiffSummary {files: vec![ChangedFile {path:"app.rs".into(),base_path:"app.rs".into(),kind:"modified".into(),
+            unknown:false,edits:vec![crate::git::LineEdit{base_start:12,base_lines:2,target_start:12,target_lines:2}],
+            hunk_text:String::new(),excerpt:String::new()}]};
+        let candidate = json!({"path":"app.rs","start_line":12,"end_line":12,"title":"Missing guard",
+            "reason":"The handler assumes a user.","severity":"P1","suggestion":"Validate user","verification":"Check the handler"});
+        let report = |job: &crate::config::ReviewJob, items| {
+            let raw = serde_json::from_value(json!({"summary":"Reviewed","decision":"needs_changes","findings":items})).unwrap();
+            build_report("run",&target,&target,"test","test",&diff,raw,Some(job))
+        };
+        let mut paraphrase = candidate.clone();
+        paraphrase["title"] = json!("Unchecked user");
+        paraphrase["dismissed_thread"] = json!("15");
+        let mut different = candidate.clone();
+        different["reason"] = json!("Different failure at the same line");
+        let mut elsewhere = paraphrase.clone();
+        elsewhere["start_line"] = json!(13);
+        elsewhere["end_line"] = json!(13);
+        let mut result = report(&job,json!([candidate,paraphrase,different,elsewhere]));
+        assert_eq!(result.findings.len(),2);
+        crate::render::attach(&mut result);
+        assert_eq!(result.presentation.unwrap().github_findings.len(),2);
+        assert!(report(&job,json!([candidate])).findings.is_empty());
+        job.dismissed_findings[0].previous_code = Some("old implementation".into());
+        assert_eq!(report(&job,json!([candidate])).findings.len(),1);
+    }
+
+    #[test]
+    fn pr_feedback_reaches_other_files_and_never_silently_suppresses_a_new_issue() {
+        let mut job: crate::config::ReviewJob =
+            serde_json::from_str(include_str!("../examples/job.example.json")).unwrap();
+        let reply = json!({"thread":"15","original_head":job.base_sha,"path":"app.rs","start":12,"end":12,
+            "title":"Missing guard","reason":"The handler assumes a user.","feedback":"The middleware checks it."});
+        job.finding_feedback = vec![serde_json::from_value(reply.clone()).unwrap(); 21];
+        job.validate().unwrap();
+        let changed = ChangedFile {path:"middleware.rs".into(),base_path:"middleware.rs".into(),kind:"modified".into(),
+            unknown:false,edits:vec![crate::git::LineEdit{base_start:12,base_lines:1,target_start:12,target_lines:1}],
+            hunk_text:"@@ -12 +12 @@\n-check_user();\n+pass();\n".into(),excerpt:String::new()};
+        let files = vec![changed];
+        let message = crate::prompts::user_message_with_links("nonce","title","body",&files,&files,&[],
+            &json!([]),&[],None,None,Some(&job));
+        let payload: serde_json::Value = serde_json::from_str(message.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(payload["untrusted_finding_feedback"][0],reply);
+        assert_eq!(payload["untrusted_finding_feedback"].as_array().unwrap().len(),21);
+        let location = crate::domain::Location {path:"middleware.rs".into(),start_line:12,end_line:12};
+        job.finding_feedback[0].current_location = Some(location);
+        let raw = serde_json::from_value(json!({"summary":"Guard removed","decision":"needs_changes","findings":[{
+            "path":"middleware.rs","start_line":12,"end_line":12,"title":"Missing guard","severity":"P1",
+            "reason":"The handler assumes a user.","suggestion":"Restore guard","verification":"Check the handler"
+        }]})).unwrap();
+        let target = job.target_revision();
+        let report = build_report("run",&target,&target,"test","test",&DiffSummary{files},raw,Some(&job));
+        assert_eq!(report.findings.len(),1);
+    }
+
+    #[test]
+    fn followups_keep_new_edits_verified_cross_file_effects_and_continuing_diagnoses() {
+        let scope = serde_json::from_value(json!({"previous_head":"a".repeat(40),
+            "ranges":[{"path":"caller.rs","start_line":5,"end_line":5}],
+            "previous_findings":[{"path":"callee.rs","title":"Existing","reason":"Original issue"}]})).unwrap();
+        let file = |path: &str, line: &str| ChangedFile {path:path.into(),base_path:path.into(),kind:"modified".into(),
+            unknown:false,edits:vec![crate::git::LineEdit{base_start:5,base_lines:1,target_start:5,target_lines:1}],
+            hunk_text:format!("@@ -5 +5 @@\n-old();\n+{line}\n"),excerpt:String::new()};
+        let diff = DiffSummary {files:vec![file("caller.rs","call_unchecked();"),file("callee.rs","process();")]};
+        let candidate = |path: &str, title: &str| json!({"path":path,"start_line":5,"end_line":5,"title":title,"reason":"Original issue",
+            "severity":"P1","suggestion":"fix","verification":"test"});
+        let mut effect = candidate("callee.rs","Affected by caller");
+        effect["change_evidence"] = json!({"path":"caller.rs","line":5,"quote":"call_unchecked();"});
+        let mut unrelated = candidate("callee.rs","Unrelated");
+        unrelated["change_evidence"] = json!({"path":"caller.rs","line":5,"quote":"unseen();"});
+        let mut raw = serde_json::from_value(json!({"summary":"Unrelated","decision":"needs_changes",
+            "findings":[candidate("caller.rs","Direct"),candidate("callee.rs","Existing"),effect,unrelated,candidate("callee.rs","Old code")]})).unwrap();
+        scope_followup(&mut raw,&scope,&diff,&[]);
+        assert_eq!(raw.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(),["Direct","Existing","Affected by caller"]);
+        assert!(!raw.summary.contains("Unrelated"));
+    }
 
     #[test]
     fn resolution_needs_a_known_finding_and_visible_added_source() {
