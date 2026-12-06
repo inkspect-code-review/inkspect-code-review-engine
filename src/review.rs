@@ -108,31 +108,24 @@ fn verified_replacement(
 pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
                       diff: &DiffSummary) {
     let count = raw.findings.len();
-    let mut rewritten = false;
-    raw.findings.retain_mut(|f| {
+    raw.findings.retain(|f| {
         if scope.includes(&f.path, f.start_line) { return true; }
-        let same_site = |old: &crate::config::PreviousDiagnosis| old.current_location.as_ref().is_some_and(|loc|
-            loc.path == f.path && loc.start_line <= f.start_line && f.start_line <= loc.end_line);
-        if let Some(old) = f.continuing_diagnosis.and_then(|id| id.checked_sub(1))
-            .and_then(|i| scope.previous_findings.get(i)).filter(|old| same_site(old)) {
-            // The reference confirms a published claim. Only that claim may
-            // use the exemption, even if the response supplied other prose.
-            rewritten |= f.title != old.title || f.reason != old.reason;
-            f.title.clone_from(&old.title);
-            f.reason.clone_from(&old.reason);
-            f.code_fix = None;
-            return true;
-        }
-        if scope.previous_findings.iter().any(|old| same_site(old) && old.title == f.title && old.reason == f.reason) {
-            return true;
-        }
-        let Some(cause) = &f.change_evidence else { return false };
-        scope.includes(&cause.path, cause.line) && !cause.quote.trim().is_empty()
+        if f.change_evidence.as_ref().is_some_and(|cause|
+            scope.includes(&cause.path, cause.line) && !cause.quote.trim().is_empty()
             && diff.files.iter().any(|file| file.path == cause.path && !file.unknown
                 && crate::git::selected_lines(&file.hunk_text, cause.line, cause.line)
-                    .is_some_and(|lines| lines.first().copied() == Some(cause.quote.as_str())))
+                    .is_some_and(|lines| lines.first().copied() == Some(cause.quote.as_str())))) {
+            return true;
+        }
+        let same_site = |old: &crate::config::PreviousDiagnosis| old.current_location.as_ref().is_some_and(|loc|
+            loc.path == f.path && loc.start_line <= f.start_line && f.start_line <= loc.end_line);
+        // A continuation identifies the published diagnosis and its mapped site.
+        // Keep the reassessed claim, recommendation and verification together.
+        f.continuing_diagnosis.and_then(|id| id.checked_sub(1))
+            .and_then(|i| scope.previous_findings.get(i)).is_some_and(&same_site)
+            || scope.previous_findings.iter().any(|old| same_site(old) && old.title == f.title && old.reason == f.reason)
     });
-    if rewritten || raw.findings.len() != count {
+    if raw.findings.len() != count {
         // The model's prose and scores can otherwise repeat a rejected claim.
         raw.summary = if raw.findings.is_empty() { raw.locale.labels().none.clone() }
             else { raw.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>().join(". ") };
@@ -651,6 +644,9 @@ mod resolution_tests {
         let candidate = |path: &str, title: &str| json!({"path":path,"start_line":5,"end_line":5,"title":title,"reason":"Original issue",
             "severity":"P1","suggestion":"fix","verification":"test"});
         let mut effect = candidate("callee.rs","Affected by caller");
+        effect["continuing_diagnosis"] = json!(1);
+        effect["reason"] = json!("New caller bypasses the guard");
+        effect["suggestion"] = json!("Restore caller validation");
         effect["change_evidence"] = json!({"path":"caller.rs","line":5,"quote":"call_unchecked();"});
         let mut unrelated = candidate("callee.rs","Unrelated");
         unrelated["change_evidence"] = json!({"path":"caller.rs","line":5,"quote":"unseen();"});
@@ -672,7 +668,9 @@ mod resolution_tests {
         let mut raw = serde_json::from_value(json!({"summary":"Unrelated","decision":"needs_changes",
             "findings":[candidate("caller.rs","Direct"),continued,effect,unrelated,other_site,candidate("callee.rs","Old code")]})).unwrap();
         scope_followup(&mut raw,&scope,&diff);
-        assert_eq!(raw.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(),["Direct","Existing","Affected by caller"]);
+        assert_eq!(raw.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(),["Direct","Reworded title","Affected by caller"]);
+        assert_eq!(raw.findings[2].reason,"New caller bypasses the guard");
+        assert_eq!(raw.findings[2].suggestion,"Restore caller validation");
         assert!(!raw.summary.contains("Unrelated"));
     }
 
