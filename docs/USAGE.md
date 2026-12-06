@@ -212,7 +212,10 @@ existing diagnosis. An initial review or a job without a reliable comparison
 uses the full PR scope. The same fallback applies when the cumulative diff
 cannot verify all supplied edit ranges, such as a file restored to its base
 version. To identify a continuing diagnosis, supply its verified target-side
-`current_location`. All batches receive the previous diagnoses and ranges.
+`current_location`. To confirm a reworded diagnosis by reference, also supply
+its `published` severity, suggestion and verification. A confirmation republishes
+the original claim and advice together. A verified new edit takes precedence.
+All batches receive the previous diagnoses and ranges.
 
 Serialized `finding_feedback` is limited to 65,536 bytes and 512 entries.
 Serialized `followup` is limited to 32,768 bytes, 512 ranges and 200 prior

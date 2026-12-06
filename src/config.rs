@@ -258,6 +258,9 @@ pub struct FollowupScope {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviousDiagnosis {
+    /// Complete original review advice for a historical-only confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<PublishedAdvice>,
     /// Verified target location of the previously reported site, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_location: Option<crate::domain::Location>,
@@ -266,12 +269,21 @@ pub struct PreviousDiagnosis {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishedAdvice {
+    pub severity: crate::domain::Severity,
+    pub suggestion: String,
+    pub verification: String,
+}
+
 impl FollowupScope {
     pub fn valid(&self) -> bool {
         valid_sha(&self.previous_head)
             && self.ranges.len() <= 512 && self.previous_findings.len() <= 200
             && self.previous_findings.iter().all(|f| !f.path.is_empty() && f.path.len() <= 1024
                 && f.title.len() + f.reason.len() <= 6144
+                && f.published.as_ref().is_none_or(|a| !a.suggestion.is_empty() && !a.verification.is_empty()
+                    && a.suggestion.len() + a.verification.len() <= 8192)
                 && f.current_location.as_ref().is_none_or(|loc| loc.valid() && loc.path.len() <= 1024))
             && serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= 32_768)
             && self.ranges.iter().all(|r|

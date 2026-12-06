@@ -108,7 +108,8 @@ fn verified_replacement(
 pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
                       diff: &DiffSummary) {
     let count = raw.findings.len();
-    raw.findings.retain(|f| {
+    let mut historical_confirmation = false;
+    raw.findings.retain_mut(|f| {
         if scope.includes(&f.path, f.start_line) { return true; }
         if f.change_evidence.as_ref().is_some_and(|cause|
             scope.includes(&cause.path, cause.line) && !cause.quote.trim().is_empty()
@@ -119,13 +120,27 @@ pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
         }
         let same_site = |old: &crate::config::PreviousDiagnosis| old.current_location.as_ref().is_some_and(|loc|
             loc.path == f.path && loc.start_line <= f.start_line && f.start_line <= loc.end_line);
-        // A continuation identifies the published diagnosis and its mapped site.
-        // Keep the reassessed claim, recommendation and verification together.
-        f.continuing_diagnosis.and_then(|id| id.checked_sub(1))
-            .and_then(|i| scope.previous_findings.get(i)).is_some_and(&same_site)
-            || scope.previous_findings.iter().any(|old| same_site(old) && old.title == f.title && old.reason == f.reason)
+        // A reference alone can only republish the original diagnosis and advice.
+        // Never attach an unrelated claim or replacement to its historical site.
+        if let Some((old,advice)) = f.continuing_diagnosis.and_then(|id| id.checked_sub(1))
+            .and_then(|i| scope.previous_findings.get(i)).filter(|old| same_site(old))
+            .and_then(|old| Some((old,old.published.as_ref()?))) {
+            let loc = old.current_location.as_ref().expect("same_site requires a mapped location");
+            f.start_line = loc.start_line;
+            f.end_line = loc.end_line;
+            f.title.clone_from(&old.title);
+            f.reason.clone_from(&old.reason);
+            f.severity = advice.severity;
+            f.suggestion.clone_from(&advice.suggestion);
+            f.verification.clone_from(&advice.verification);
+            f.rule_source = None;
+            f.code_fix = None;
+            historical_confirmation = true;
+            return true;
+        }
+        scope.previous_findings.iter().any(|old| same_site(old) && old.title == f.title && old.reason == f.reason)
     });
-    if raw.findings.len() != count {
+    if historical_confirmation || raw.findings.len() != count {
         // The model's prose and scores can otherwise repeat a rejected claim.
         raw.summary = if raw.findings.is_empty() { raw.locale.labels().none.clone() }
             else { raw.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>().join(". ") };
@@ -636,7 +651,7 @@ mod resolution_tests {
     fn followups_keep_new_edits_verified_cross_file_effects_and_continuing_diagnoses() {
         let scope: crate::config::FollowupScope = serde_json::from_value(json!({"previous_head":"a".repeat(40),
             "ranges":[{"path":"caller.rs","start_line":5,"end_line":5}],
-            "previous_findings":[{"path":"callee.rs","title":"Existing","reason":"Original issue","current_location":{"path":"callee.rs","start_line":5,"end_line":5}}]})).unwrap();
+            "previous_findings":[{"path":"callee.rs","title":"Existing","reason":"Original issue","published":{"severity":"P2","suggestion":"Original advice","verification":"Original check"},"current_location":{"path":"callee.rs","start_line":5,"end_line":5}}]})).unwrap();
         let file = |path: &str, line: &str| ChangedFile {path:path.into(),base_path:path.into(),kind:"modified".into(),
             unknown:false,edits:vec![crate::git::LineEdit{base_start:5,base_lines:1,target_start:5,target_lines:1}],
             hunk_text:format!("@@ -5 +5 @@\n-old();\n+{line}\n"),excerpt:String::new()};
@@ -668,7 +683,9 @@ mod resolution_tests {
         let mut raw = serde_json::from_value(json!({"summary":"Unrelated","decision":"needs_changes",
             "findings":[candidate("caller.rs","Direct"),continued,effect,unrelated,other_site,candidate("callee.rs","Old code")]})).unwrap();
         scope_followup(&mut raw,&scope,&diff);
-        assert_eq!(raw.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(),["Direct","Reworded title","Affected by caller"]);
+        assert_eq!(raw.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>(),["Direct","Existing","Affected by caller"]);
+        assert_eq!(raw.findings[1].suggestion,"Original advice");
+        assert_eq!(raw.findings[1].verification,"Original check");
         assert_eq!(raw.findings[2].reason,"New caller bypasses the guard");
         assert_eq!(raw.findings[2].suggestion,"Restore caller validation");
         assert!(!raw.summary.contains("Unrelated"));
