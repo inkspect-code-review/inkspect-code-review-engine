@@ -5,11 +5,9 @@ documentation, configuration, tests and repository automation. Add an entry in
 the same commit or pull request as the change. Use the actual change date and
 link related commits where available; do not invent released version numbers.
 
-This repository begins with a single clean public snapshot. The entries below
-summarize development before that snapshot; earlier private commit history is not
-included. The package's `0.1.0` version does not imply a published tagged release.
-
 ## Unreleased
+
+## [0.2.0](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.1.0...v0.2.0) — 2026-12-07
 
 - 2026-12-06 — Reassess legacy dismissals against current code, keep findings backed by a new edit with their current advice and historical confirmations (by reference or exact diagnosis) with their full published advice, verify reworded continuing diagnoses by their published reference and mapped site, bound historical review context, retain findings at distinct sites, share causal ranges across batches and use full review scope when a target range cannot be verified.
 
@@ -76,6 +74,8 @@ included. The package's `0.1.0` version does not imply a published tagged releas
 #### Fixed
 
 - Resume indexing from persisted chunks and retain prior snapshots for verified review context. Optional retrieval failures allow review of the pinned diff.
+
+## [0.1.0](https://github.com/inkspect-code-review/inkspect-code-review-engine/releases/tag/v0.1.0) — 2026-11-24
 
 ### 2026-11-23
 
