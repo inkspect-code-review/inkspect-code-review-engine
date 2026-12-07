@@ -128,22 +128,19 @@ pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
         let referenced = f.continuing_diagnosis.and_then(|id| id.checked_sub(1))
             .and_then(|i| scope.previous_findings.get(i)).filter(|old| same_site(old));
         let Some(old) = text_match.or(referenced) else { return false };
-        if let (Some(advice),Some(loc)) = (&old.published,&old.current_location) {
-            if !confirmed.insert((&loc.path,loc.start_line,loc.end_line,&old.title,&old.reason)) { return false; }
-            f.start_line = loc.start_line;
-            f.end_line = loc.end_line;
-            f.title.clone_from(&old.title);
-            f.reason.clone_from(&old.reason);
-            f.severity = advice.severity;
-            f.suggestion.clone_from(&advice.suggestion);
-            f.verification.clone_from(&advice.verification);
-            f.rule_source = None;
-            f.code_fix = None;
-            historical_confirmation = true;
-            return true;
-        }
+        let (Some(advice), Some(loc)) = (&old.published, &old.current_location) else { return false };
+        if !confirmed.insert((&loc.path,loc.start_line,loc.end_line,&old.title,&old.reason)) { return false; }
+        f.start_line = loc.start_line;
+        f.end_line = loc.end_line;
+        f.title.clone_from(&old.title);
+        f.reason.clone_from(&old.reason);
+        f.severity = advice.severity;
+        f.suggestion.clone_from(&advice.suggestion);
+        f.verification.clone_from(&advice.verification);
+        f.rule_source = None;
         f.code_fix = None;
-        text_match.is_some()
+        historical_confirmation = true;
+        true
     });
     if historical_confirmation || raw.findings.len() != count {
         // The model's prose and scores can otherwise repeat a rejected claim.
@@ -676,6 +673,14 @@ mod resolution_tests {
         let mut exact = candidate("callee.rs","Existing");
         exact["suggestion"] = json!("Unverified advice");
         exact["code_fix"] = json!({"original":["process();"],"replacement":[]});
+        let mut missing_advice = scope.clone();
+        missing_advice.previous_findings[0].published = None;
+        let mut legacy_review = serde_json::from_value(json!({"summary":"Exact","decision":"needs_changes",
+            "findings":[exact,continued,effect]})).unwrap();
+        scope_followup(&mut legacy_review,&missing_advice,&diff);
+        assert_eq!(legacy_review.findings.len(),1);
+        assert_eq!(legacy_review.findings[0].title,"Affected by caller");
+        assert_eq!(legacy_review.findings[0].suggestion,"Restore caller validation");
         let mut exact_review = serde_json::from_value(json!({"summary":"Exact","decision":"needs_changes","findings":[exact]})).unwrap();
         scope_followup(&mut exact_review,&scope,&diff);
         assert_eq!(exact_review.findings[0].suggestion,"Original advice");
