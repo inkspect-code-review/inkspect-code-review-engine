@@ -65,6 +65,10 @@ pub struct Input {
     pub files: Vec<File>,
     pub tests: Vec<TestEvidence>,
     pub omissions: Vec<Omission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finding_feedback: Vec<crate::config::FindingFeedback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followup: Option<crate::config::FollowupScope>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -191,6 +195,9 @@ fn digest(files: &[File]) -> String {
 }
 impl Input {
     pub fn validate(&self) -> Result<()> {
+        if self.followup.as_ref().is_some_and(|scope| !scope.valid()) || !crate::config::valid_feedback(&self.finding_feedback) {
+            return Err(invalid());
+        }
         if self.schema_version != 1
             || !bounded(&self.task.id, 128)
             || !bounded(&self.task.instructions, 16_000)
@@ -276,7 +283,7 @@ For this mode ONLY, wrap the review object from OUTPUT SCHEMA in a new object:
 Return one assessment per criterion, no extra fields. Source references must be exact, existing lines, at most 40 lines per reference. A satisfied source criterion requires after-side source evidence. Before-side evidence can explain a removal, never prove current implementation. Use unverified rather than inventing evidence. Test references do not establish source implementation. All prose must avoid quoting any secret values.
 "#;
 
-pub async fn run(host: &HostConfig, input: Input) -> Result<Output> {
+pub async fn run(host: &HostConfig, mut input: Input) -> Result<Output> {
     input.validate()?;
     let mut files = Vec::new();
     for f in &input.files {
@@ -292,6 +299,7 @@ pub async fn run(host: &HostConfig, input: Input) -> Result<Output> {
         }
     }
     let diff = DiffSummary { files };
+    input.followup = input.followup.filter(|scope| scope.covered_by(&diff));
     let nonce = prompts::new_nonce();
     let system = format!("{}\n{}", prompts::system_prompt(&nonce), SNAPSHOT_PROMPT);
     let changes:Vec<_>=diff.files.iter().map(|f|serde_json::json!({"kind":f.kind,"path":f.path,"base_path":f.base_path,"edits":f.edits.iter().map(|e|serde_json::json!({"base_start":e.base_start,"base_lines":e.base_lines,"target_start":e.target_start,"target_lines":e.target_lines})).collect::<Vec<_>>()})).collect();
@@ -329,6 +337,9 @@ pub async fn run(host: &HostConfig, input: Input) -> Result<Output> {
         head_sha: input.snapshot_id.clone(),
         head_ref: String::new(),
         review_notes: vec![],
+        dismissed_findings: vec![],
+        finding_feedback: vec![],
+        followup: None,
         prior_findings: vec![],
         workspace_knowledge: vec![],
         knowledge_matches: Default::default(),
@@ -394,10 +405,13 @@ fn finish(
     run_id: &str,
     provider: &str,
     model: &str,
-    raw: Raw,
+    mut raw: Raw,
 ) -> Result<Output> {
     if raw.assessments.len() > 60 || raw.review.findings.len() > 200 {
         return Err(err(Code::Model, "oversized snapshot review"));
+    }
+    if let Some(scope) = &input.followup {
+        review::scope_followup(&mut raw.review,scope,diff);
     }
     let requested_evidence = raw.review.decision == "needs_evidence";
     let target = SourceRevision {
@@ -598,6 +612,8 @@ mod tests {
             files,
             tests: vec![],
             omissions: vec![],
+            finding_feedback: vec![],
+            followup: None,
         }
     }
     fn raw(reference: serde_json::Value) -> Raw {

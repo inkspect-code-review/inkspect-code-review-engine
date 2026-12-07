@@ -163,6 +163,22 @@ engine reviews changes between that commit and the PR's current head.
 does not need to come from an Inkspect account. Keep it stable for the same
 workspace, and use separate labels for unrelated tenants.
 
+Hosts can pass active PR comments in `finding_feedback` on every review of the
+same pull request. Each entry identifies the original finding, its revision
+(`original_head`), its path and inclusive lines, the thread ID and the verbatim
+participant feedback. A host may also supply `current_location` and
+`previous_code` when it can map the anchor. The review model receives the
+history even if the anchor moved, disappeared or belongs to a different file
+from the current review batch. It evaluates the explanation against the current
+code. A historical comment alone cannot automatically suppress a new finding.
+
+Hosts can pass `dismissed_findings` for prior false positives on the same PR.
+Each entry carries a thread ID, path, inclusive current line range (`start` and
+`end`), original title and reason, and the participant's feedback. The host
+verifies the revision comparison and maps the range before supplying an entry.
+For an edited range, `previous_code` requests a fresh check against current
+source. The model checks whether the dismissal still applies. A finding it reports after reassessment remains eligible even when its wording matches the original.
+
 To add review focus, edit `review_notes`, for example:
 
 ```json
@@ -186,6 +202,24 @@ threshold. A missing model usage receipt stops additional passes. Existing
 request and operation limits still apply. Admission uses host-supplied cache
 rates in `focus_pricing` when available, or the configured input and output
 rates for the same model. A zero threshold disables the additional passes.
+
+For a follow-up, a host can attach `followup` with the previous reviewed
+head, the published diagnoses, and the verified target-side line ranges changed
+since that head. The PR diff stays available as context to check repairs. New
+findings must cite a causal edit, either at the finding itself or through
+`change_evidence` with an exact source line. The engine can also retain an
+existing diagnosis. An initial review or a job without a reliable comparison
+uses the full PR scope. The same fallback applies when the cumulative diff
+cannot verify all supplied edit ranges, such as a file restored to its base
+version. To confirm a historical diagnosis, supply its verified target-side
+`current_location` and its `published` severity, suggestion and verification,
+even when the title and reason match exactly. A confirmation republishes the
+original claim and advice together. A verified new edit takes precedence.
+All batches receive the previous diagnoses and ranges.
+
+Serialized `finding_feedback` is limited to 65,536 bytes and 512 entries.
+Serialized `followup` is limited to 32,768 bytes, 512 ranges and 200 prior
+diagnoses. Both job and snapshot validation reject oversized inputs explicitly.
 
 Generate a fresh job after new commits are pushed. The engine checks the PR again
 before reviewing and stops if the pinned commits no longer match.

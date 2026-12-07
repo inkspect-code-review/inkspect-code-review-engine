@@ -37,6 +37,21 @@ pub struct RawFinding {
     pub code_fix: Option<RawCodeFix>,
     #[serde(default, deserialize_with = "optional_field")]
     pub rule_source: Option<crate::review_rules::RuleCitation>,
+    #[serde(default, deserialize_with = "optional_field")]
+    #[serde(rename = "dismissed_thread")]
+    pub _dismissed_thread: Option<String>,
+    #[serde(default, deserialize_with = "optional_field")]
+    pub continuing_diagnosis: Option<usize>,
+    #[serde(default, deserialize_with = "optional_field")]
+    pub change_evidence: Option<ChangeEvidence>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeEvidence {
+    pub path: String,
+    pub line: u32,
+    pub quote: String,
 }
 
 #[derive(Debug, Deserialize)]

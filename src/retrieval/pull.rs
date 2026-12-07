@@ -155,6 +155,9 @@ fn collect(
             && complete
             && parts.len() > start
             && !job.prior_findings.iter().any(|p| p.path == file.path)
+            && !job.finding_feedback.iter().any(|item| {
+                item.current_location.as_ref().map_or(&item.finding.path, |loc| &loc.path) == &file.path
+            })
         {
             context.documents.insert(file.path.clone());
         }
@@ -460,7 +463,13 @@ mod tests {
             reason: String::new(),
             suggestion: String::new(),
         });
+        job.finding_feedback.push(serde_json::from_value(serde_json::json!({
+            "original_head":job.base_sha,"thread":"12","path":"docs/old.md","start":1,"end":1,
+            "title":"Example","reason":"Incorrect usage","feedback":"The example is supported",
+            "current_location":{"path":"docs/renamed.md","start_line":1,"end_line":1}
+        })).unwrap());
         let files = [
+            file("docs/renamed.md", "updated example"),
             file("docs/run.py", "print(1)"),
             file("docs/normal.md", "read this"),
             file("docs/prior.md", "prior"),

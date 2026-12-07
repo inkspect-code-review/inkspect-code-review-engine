@@ -265,7 +265,7 @@ pub async fn run_with_context(
         job,
     };
     let system = prompts::review_system_prompt(&prompt.nonce, host.review_language);
-    let summaries: BTreeMap<_, _> = if scoped.is_none() && job.prior_findings.is_empty() {
+    let summaries: BTreeMap<_, _> = if scoped.is_none() && job.prior_findings.is_empty() && job.dismissed_findings.is_empty() && job.finding_feedback.is_empty() && job.followup.is_none() {
         diff.files
             .iter()
             .filter_map(|file| {
@@ -276,7 +276,7 @@ pub async fn run_with_context(
         BTreeMap::new()
     };
     // The optional summary pass and subsequent raw parts share one admission.
-    let optional_calls = if host.focus_start_nano_usd > 0 { crate::review_focus::MAX_PASSES } else { 0 };
+    let optional_calls = if host.focus_start_nano_usd > 0 && job.followup.is_none() { crate::review_focus::MAX_PASSES } else { 0 };
     let maximum = diff
         .files
         .iter()
@@ -390,7 +390,7 @@ pub async fn run_with_context(
         }
         merged
     };
-    if host.focus_start_nano_usd > 0 {
+    if host.focus_start_nano_usd > 0 && job.followup.is_none() {
         let evidence = scoped.map(|ctx| ctx.select(&diff.files)).unwrap_or_default();
         add_focused_findings(model, host, &prompt, &system, diff, retrieved, &evidence, target, base, &mut limits, &mut report).await?;
     }

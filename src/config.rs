@@ -192,6 +192,12 @@ pub struct ReviewJob {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_findings: Vec<PriorFinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_findings: Vec<DismissedFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finding_feedback: Vec<FindingFeedback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followup: Option<FollowupScope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_knowledge: Vec<KnowledgePassage>,
     // Populated by the engine from verified Git objects, never from the job input.
     #[serde(skip)]
@@ -216,6 +222,108 @@ pub struct PriorFinding {
     pub title: String,
     pub reason: String,
     pub suggestion: String,
+}
+
+/// A prior dismissal verified by the host for this PR and mapped to this head.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DismissedFinding {
+    pub thread: String,
+    pub path: String,
+    pub start: u32,
+    pub end: u32,
+    pub title: String,
+    pub reason: String,
+    pub feedback: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_code: Option<String>,
+}
+
+impl DismissedFinding {
+    fn valid(&self) -> bool {
+        !self.thread.is_empty() && self.thread.len() <= 20 && self.thread.bytes().all(|b| b.is_ascii_digit())
+            && !self.path.is_empty() && self.path.len() <= 1024 && self.start > 0 && self.end >= self.start
+            && self.title.len() + self.reason.len() <= 6144 && self.feedback.len() <= 8192
+            && self.previous_code.as_ref().is_none_or(|s| s.len() <= 4000)
+    }
+}
+
+/// Target-side edits since the last complete review with the same PR base.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FollowupScope {
+    pub previous_head: String,
+    #[serde(default)]
+    pub previous_findings: Vec<PreviousDiagnosis>,
+    pub ranges: Vec<crate::domain::Location>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviousDiagnosis {
+    /// Complete original review advice for a historical-only confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<PublishedAdvice>,
+    /// Verified target location of the previously reported site, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_location: Option<crate::domain::Location>,
+    pub path: String,
+    pub title: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishedAdvice {
+    pub severity: crate::domain::Severity,
+    pub suggestion: String,
+    pub verification: String,
+}
+
+impl FollowupScope {
+    pub fn valid(&self) -> bool {
+        valid_sha(&self.previous_head)
+            && self.ranges.len() <= 512 && self.previous_findings.len() <= 200
+            && self.previous_findings.iter().all(|f| !f.path.is_empty() && f.path.len() <= 1024
+                && f.title.len() + f.reason.len() <= 6144
+                && f.published.as_ref().is_none_or(|a| !a.suggestion.is_empty() && !a.verification.is_empty()
+                    && a.suggestion.len() + a.verification.len() <= 8192)
+                && f.current_location.as_ref().is_none_or(|loc| loc.valid() && loc.path.len() <= 1024))
+            && serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= 32_768)
+            && self.ranges.iter().all(|r|
+            !r.path.is_empty() && r.path.len() <= 1024 && r.start_line > 0 && r.end_line >= r.start_line)
+    }
+
+    // A previous-head edit may have restored a file to its PR base. If the
+    // cumulative diff cannot verify a witness, review the full permitted diff.
+    pub fn covered_by(&self, diff: &crate::git::DiffSummary) -> bool {
+        self.ranges.iter().all(|range| diff.files.iter().any(|file|
+            file.path == range.path && !file.unknown && crate::git::selected_lines(
+                &file.hunk_text, range.start_line, range.end_line).is_some()))
+    }
+
+    pub fn includes(&self, path: &str, line: u32) -> bool {
+        self.ranges.iter().any(|r| r.path == path && r.start_line <= line && line <= r.end_line)
+    }
+}
+
+/// Participant feedback about an original revision. The current anchor is optional.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FindingFeedback {
+    pub original_head: String,
+    #[serde(flatten)]
+    pub finding: DismissedFinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_location: Option<crate::domain::Location>,
+}
+
+pub fn valid_feedback(items: &[FindingFeedback]) -> bool {
+    items.len() <= 512 && items.iter().all(FindingFeedback::valid)
+        && serde_json::to_vec(items).is_ok_and(|bytes| bytes.len() <= 65_536)
+}
+
+impl FindingFeedback {
+    pub fn valid(&self) -> bool {
+        valid_sha(&self.original_head) && self.finding.valid()
+            && self.current_location.as_ref().is_none_or(|loc| !loc.path.is_empty() && loc.path.len() <= 1024
+                && loc.start_line > 0 && loc.end_line >= loc.start_line)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +378,13 @@ impl ReviewJob {
             f.thread.is_empty() || f.thread.len() > 20 || !f.thread.bytes().all(|b| b.is_ascii_digit())
             || f.path.len() > 1024 || f.title.len() + f.reason.len() + f.suggestion.len() > 4096) {
             return Err(err(Code::QueueInvalid, "invalid prior findings"));
+        }
+        if self.followup.as_ref().is_some_and(|scope| !scope.valid()) {
+            return Err(err(Code::QueueInvalid, "invalid follow-up scope"));
+        }
+        if self.dismissed_findings.len() > 20 || self.dismissed_findings.iter().any(|f| !f.valid())
+            || !valid_feedback(&self.finding_feedback) {
+            return Err(err(Code::QueueInvalid, "invalid finding feedback"));
         }
         if self.workspace_knowledge.len() > 100 || self.workspace_knowledge.iter().any(|d| d.title.len() > 500)
             || self.workspace_knowledge.iter().map(|d| d.content.len()).sum::<usize>() > 96_000 {
