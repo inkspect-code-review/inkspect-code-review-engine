@@ -450,7 +450,7 @@ fn split_keep_newlines(content: &str) -> Vec<&str> {
 
 /// Blob identity comes from the pinned tree, including on force-pushes and
 /// non-linear merges. NUL delimiters preserve tabs and newlines in file names.
-async fn list_blobs(repo_dir: &Path, sha: &str, token: &str) -> Result<Vec<(String, String)>> {
+pub(crate) async fn list_blobs(repo_dir: &Path, sha: &str, token: &str) -> Result<Vec<(String, String)>> {
     let raw = crate::git::index_git(repo_dir, &["ls-tree", "-r", "-z", sha], token).await?;
     let mut entries = Vec::new();
     for record in raw.split(|b| *b == 0).filter(|r| !r.is_empty()) {

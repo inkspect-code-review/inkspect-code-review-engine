@@ -411,7 +411,7 @@ async fn add_focused_findings(
 - For each known finding, what assumption failed? Which other changed entry points rely on it? Check each independently. If repairing the known site would leave a different entry point broken, report that site separately with its own trigger and consequence.
 - What does each entry point acquire, start or persist, directly or through a helper? For normal completion, partial setup, failure, cancellation and retry, trace the owner responsible for releasing or reconciling each resource. Does its cleanup actually cover everything its callees created? Check any deliberate handoff or restart contract before reporting a leak.
 - Where one component acts on another's state, what happens if evidence is missing, stale or contradictory? Follow the producer, consumer and guards. Before reporting a user-visible failure, check whether a caller or UI guard makes the path unreachable.
-Use referenced_changes as supporting source only. Anchor findings in the primary changed files. A shared cause fixed in one place warrants one finding. Do not treat matching symptoms, an omitted helper or a known finding as proof. Return every independently supported additional defect; keep other mandatory fields brief.";
+When primary paths are grouped, review every group and its questions independently using the shared evidence. Use referenced_changes as supporting source only. Anchor findings in the primary changed files. A shared cause fixed in one place warrants one finding. Do not treat matching symptoms, an omitted helper or a known finding as proof. Return every independently supported additional defect; keep other mandatory fields brief.";
     let system = format!("{questions}\n{system}");
     limits.locale = Some(report.locale.clone());
     let supported = prompt.scoped.map(|ctx| ctx.supported_paths()).unwrap_or_default();
@@ -425,47 +425,34 @@ Use referenced_changes as supporting source only. Anchor findings in the primary
             )?;
             break;
         }
-        let mut primary = focus.primary;
-        let mut files: Vec<_> = primary.iter().map(|&i| diff.files[i].clone()).collect();
-        let mut companions = crate::review_focus::referenced_files(&diff.files, &files);
-        if let Some(f) = focus.lead.map(|i| &report.findings[i]) {
-            if !files
-                .iter()
-                .chain(companions.iter().copied())
-                .any(|p| p.path == f.location.path)
-            {
-                if let Some(source) = diff.files.iter().find(|p| p.path == f.location.path) {
-                    companions.insert(0, source);
+        let mut files: Vec<_> = focus.primary.iter().map(|&i| diff.files[i].clone()).collect();
+        let mut companions = focus_companions(diff, &files, &focus, report);
+        if let Some((other, group, user)) = paired_focus_request(
+            prompt, &focus, &files, &companions, &mut planner, baseline, &supported,
+            diff, retrieved, report, system.len(), host.model_max_request_bytes,
+        ) {
+            // Fall back to separate requests before dropping any group's evidence.
+            match infer_if_fits(model, prompt.job, &system, &user, limits).await {
+                Ok(Some(raw)) => {
+                    let part = verified_report(model, prompt.job, target, base, &DiffSummary { files: group }, raw);
+                    planner.finish(&focus.primary);
+                    planner.finish(&other.primary);
+                    let added = crate::review_focus::merge(report, part);
+                    crate::telemetry::record(json!({"kind":"review.focus_complete","groups":2,"added":added}))?;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) if e.code == Code::ReviewBudget => {}
+                Err(_) => {
+                    crate::telemetry::record(json!({"kind":"review.focus_stopped","reason":"optional_request_failed"}))?;
+                    return Ok(());
                 }
             }
         }
+        let mut primary = focus.primary.clone();
         loop {
-            let known: Vec<_> = report
-                .findings
-                .iter()
-                .enumerate()
-                .filter(|(i, f)| {
-                    Some(*i) == focus.lead
-                        || files
-                            .iter()
-                            .chain(companions.iter().copied())
-                            .any(|p| p.path == f.location.path)
-                })
-                .map(|(_, f)| json!({"title":f.title,"location":f.location,"reason":f.reason}))
-                .collect();
-            let references: Vec<_> = companions
-                .iter()
-                .map(|f| json!({"path":f.path,"hunk":f.hunk_text}))
-                .collect();
-            let mut links = json!({"known_findings":known,"referenced_changes":references});
-            if let Some(evidence) = &focus.evidence {
-                links["source_connection"] = evidence.clone();
-            }
-            if let Some(lead) = focus.lead.filter(|_| focus.evidence.is_some()) {
-                let f = &report.findings[lead];
-                links["follow_up_finding"] =
-                    json!({"title":f.title,"location":f.location,"reason":f.reason});
-            }
+            let mut links = focus_question(&focus, &files, &companions, report);
+            links["referenced_changes"] = json!(companions.iter().map(|f| json!({"path":f.path,"hunk":f.hunk_text})).collect::<Vec<_>>());
             match attempt(model, prompt, &system, &files, retrieved, Some(&links), limits).await {
                 Ok(Some(raw)) => {
                     let part = verified_report(
@@ -504,6 +491,111 @@ Use referenced_changes as supporting source only. Anchor findings in the primary
         }
     }
     Ok(())
+}
+
+fn paired_focus_request(
+    prompt: &Prompt<'_>,
+    focus: &crate::review_focus::Focus,
+    files: &[ChangedFile],
+    companions: &[&ChangedFile],
+    planner: &mut crate::review_focus::Planner<'_>,
+    baseline: usize,
+    supported: &std::collections::HashSet<&str>,
+    diff: &DiffSummary,
+    retrieved: &[Retrieved],
+    report: &Report,
+    system_bytes: usize,
+    max_bytes: usize,
+) -> Option<(crate::review_focus::Focus, Vec<ChangedFile>, String)> {
+    let ctx = prompt.scoped?;
+    let keys = ctx.select_keys(files);
+    if keys.is_empty() {
+        return None;
+    }
+    for other in planner.following(focus, &report.findings, baseline, supported) {
+        let extra: Vec<_> = other
+            .primary
+            .iter()
+            .map(|&i| diff.files[i].clone())
+            .collect();
+        let Some(shared) = ctx.paired_evidence(&keys, &ctx.select_keys(&extra)) else {
+            continue;
+        };
+        let other_companions = focus_companions(diff, &extra, &other, report);
+        let group: Vec<_> = files.iter().chain(&extra).cloned().collect();
+        let primary_paths: std::collections::HashSet<_> = group.iter().map(|f| &f.path).collect();
+        let references: BTreeMap<_, _> = companions
+            .iter()
+            .chain(&other_companions)
+            .filter(|f| !primary_paths.contains(&f.path))
+            .map(|f| (&f.path, &f.hunk_text))
+            .collect();
+        let links = json!({
+            "focus_groups": [
+                focus_question(focus, files, companions, report),
+                focus_question(&other, &extra, &other_companions, report)
+            ],
+            "referenced_changes":references.into_iter().map(|(path,hunk)|json!({"path":path,"hunk":hunk})).collect::<Vec<_>>(),
+            "matching_evidence":shared
+        });
+        let user = prompt.message(&group, retrieved, Some(&links), None);
+        if max_bytes == 0 || system_bytes + user.len() + 4096 <= max_bytes {
+            return Some((other, group, user));
+        }
+    }
+    None
+}
+
+fn focus_companions<'a>(
+    diff: &'a DiffSummary,
+    files: &[ChangedFile],
+    focus: &crate::review_focus::Focus,
+    report: &Report,
+) -> Vec<&'a ChangedFile> {
+    let mut companions = crate::review_focus::referenced_files(&diff.files, files);
+    if let Some(lead) = focus.lead {
+        let path = &report.findings[lead].location.path;
+        if !files
+            .iter()
+            .chain(companions.iter().copied())
+            .any(|f| &f.path == path)
+        {
+            if let Some(source) = diff.files.iter().find(|f| &f.path == path) {
+                companions.insert(0, source);
+            }
+        }
+    }
+    companions
+}
+
+fn focus_question(
+    focus: &crate::review_focus::Focus,
+    files: &[ChangedFile],
+    companions: &[&ChangedFile],
+    report: &Report,
+) -> Value {
+    let describe = |f: &crate::domain::Finding| json!({"title":f.title,"location":f.location,"reason":f.reason});
+    let known: Vec<_> = report
+        .findings
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| {
+            Some(*i) == focus.lead
+                || files
+                    .iter()
+                    .chain(companions.iter().copied())
+                    .any(|p| p.path == f.location.path)
+        })
+        .map(|(_, f)| describe(f))
+        .collect();
+    let mut question = json!({"primary_paths":files.iter().map(|p| &p.path).collect::<Vec<_>>(),"known_findings":known});
+    if let Some(evidence) = &focus.evidence {
+        question["source_connection"] = evidence.clone();
+        if let Some(lead) = focus.lead {
+            question["follow_up_finding"] = describe(&report.findings[lead]);
+        }
+    }
+    question
 }
 
 // Full PR diffs flag binary content with `unknown`. Its presence describes
@@ -894,6 +986,110 @@ mod tests {
         reader.read_exact(&mut bytes).unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         (request, body)
+    }
+
+    #[tokio::test]
+    async fn unresolved_premise_only_triggers_inference_with_new_matching_lines() {
+        for (literal, expected_calls) in [("LIMIT_MISSING", 2), ("ABSENT_VALUE", 1)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let (done, stop) = std::sync::mpsc::channel::<()>();
+            let server = std::thread::spawn(move || {
+                let mut i = 0;
+                loop {
+                    let mut stream = match listener.accept() {
+                        Ok((s, _)) => s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if stop.recv_timeout(std::time::Duration::from_millis(5))
+                                != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(e) => panic!("{e}"),
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let (_, body) = read_request(&stream);
+                    let input: Value = serde_json::from_str(
+                        body["messages"][0]["content"][0]["text"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    let verdict = if i == 0 {
+                        assert!(input["sources"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .all(|s| s["path"] != "guard.rb"));
+                        json!({"status":"insufficient","external_contract":true,"premise":"Missing guard","missing_fact":"Which case fails?",
+                            "missing_terms":[literal],"evidence":[]})
+                    } else {
+                        assert_eq!(input["evidence_sought"]["literals"], json!([literal]));
+                        assert_eq!(input["sources"][1]["path"], "guard.rb");
+                        json!({"status":"confirmed","external_contract":true,"premise":"The guard rejects this call",
+                            "evidence":[{"source":0,"quote":"submit(0)","role":"trigger"},{"source":1,"quote":"raise LIMIT_MISSING","role":"premise"}]})
+                    };
+                    let response = json!({"output":{"message":{"role":"assistant","content":[{"text":verdict.to_string()}]}},
+                        "stopReason":"end_turn","usage":{"inputTokens":50,"outputTokens":10,"totalTokens":60},"metrics":{"latencyMs":1}}).to_string();
+                    write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
+                    i += 1;
+                }
+                i
+            });
+            let client = Client::from_conf(
+                Config::builder()
+                    .behavior_version_latest()
+                    .region(Region::new("us-east-1"))
+                    .retry_config(aws_config::retry::RetryConfig::disabled())
+                    .credentials_provider(Credentials::new("fixture", "fixture", None, None, "test"))
+                    .endpoint_url(format!("http://{address}"))
+                    .build(),
+            );
+            let model = ReviewModel::with_test_client(client);
+            let job: ReviewJob =
+                serde_json::from_str(include_str!("../examples/job.example.json")).unwrap();
+            let diff = DiffSummary {
+                files: vec![file("caller.js", "submit(0)")],
+            };
+            let raw = crate::model::parse_review(&json!({"summary":"Finding","decision":"needs_changes","findings":[{
+                "severity":"P2","title":"Submission fails","reason":"Zero is rejected","suggestion":"Check the value","verification":"Trace the call",
+                "path":"caller.js","start_line":1,"end_line":1}]}).to_string()).unwrap();
+            let target = job.target_revision();
+            let mut report = verified_report(&model, &job, &target, &target, &diff, raw);
+            assert_eq!(report.findings.len(), 1);
+            let source = Retrieved {
+                path: "guard.rb".into(),
+                start_line: 4,
+                end_line: 4,
+                content: "raise LIMIT_MISSING".into(),
+            };
+            let mut host = host();
+            host.retrieval.content_bytes = 8192;
+            host.retrieval.max_files = 4;
+            let mut limits = RequestLimits::new(None, &host);
+            priority::apply(
+                &model,
+                &host,
+                &job,
+                &mut report,
+                &diff,
+                &[source],
+                None,
+                &mut limits,
+                None,
+            )
+            .await
+            .unwrap();
+            drop(done);
+            assert_eq!(server.join().unwrap(), expected_calls);
+            if expected_calls == 2 {
+                assert_eq!(report.findings[0].evidence_ids.len(), 2);
+            } else {
+                assert!(report.findings.is_empty());
+                assert!(!report.run.coverage_complete);
+            }
+        }
     }
 
     // Exercise the actual CountTokens and Converse wire formats through a local

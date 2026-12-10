@@ -271,25 +271,27 @@ impl ReviewModel {
     }
 
     pub async fn complete(&self, system: &str, user: &str, job: &crate::config::ReviewJob) -> Result<String> {
-        self.complete_captured(system, user, job, None, "generation").await
+        self.complete_captured(system, user, job, None, "generation", None).await
     }
 
-    pub async fn verify_finding(&self, system: &str, user: &str, job: &crate::config::ReviewJob) -> Result<String> {
+    pub async fn verify_finding(&self, system: &str, user: &str, job: &crate::config::ReviewJob, finding_id: &str) -> Result<String> {
         // Keep the receipt phase compatible with workers settling earlier reviews.
-        self.complete_captured(system, user, job, None, "priority_verification").await
+        self.complete_captured(system, user, job, None, "priority_verification", Some(finding_id)).await
     }
 
     // A fresh, stateless call: no generator conversation or claimed verdict is
     // forwarded. Reuse only the authenticated transport (including BYOK).
     pub async fn complete_fix(&self, system: &str, user: &str, job: &crate::config::ReviewJob, attempt: usize, verification: bool) -> Result<String> {
-        self.complete_captured(system, user, job, Some(attempt), if verification { "fix_verification" } else { "generation" }).await
+        self.complete_captured(system, user, job, Some(attempt), if verification { "fix_verification" } else { "generation" }, None).await
     }
 
-    async fn complete_captured(&self, system: &str, user: &str, job: &crate::config::ReviewJob, attempt: Option<usize>, phase: &'static str) -> Result<String> {
+    async fn complete_captured(&self, system: &str, user: &str, job: &crate::config::ReviewJob, attempt: Option<usize>, phase: &'static str, finding_id: Option<&str>) -> Result<String> {
         if let Some(attempt) = attempt { crate::audit::capture_fix_call(job, &self.model_id, &self.region, self.max_output_tokens, system, user, attempt, phase == "fix_verification")?; }
         else { let part = self.review_calls.get() + 1; self.review_calls.set(part); crate::audit::capture(part, job, &self.model_id, &self.region, self.max_output_tokens, system, user)?; }
         let receipt = crate::telemetry::next_id();
-        crate::telemetry::record(serde_json::json!({"kind":"model.started", "id":receipt, "attempt":attempt, "phase":phase}))?;
+        let mut event = serde_json::json!({"kind":"model.started", "id":receipt, "attempt":attempt, "phase":phase});
+        if let Some(id) = finding_id { event["finding_id"] = serde_json::json!(id); }
+        crate::telemetry::record(event)?;
         if let Some(provider) = &self.byok { return provider.complete(system,user,self.max_output_tokens,receipt).await; }
         let out = self
             .client.as_ref().ok_or_else(||err(Code::Model,"model client unavailable"))?

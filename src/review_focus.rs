@@ -180,6 +180,32 @@ impl<'a> Planner<'a> {
         Some(Focus { primary: vec![seed], lead: None, evidence: None })
     }
 
+    /// Preview pending questions without claiming coverage. The caller commits
+    /// only the primary files actually reviewed after a successful response.
+    pub fn following(
+        &mut self,
+        first: &Focus,
+        findings: &[Finding],
+        baseline: usize,
+        supported: &HashSet<&str>,
+    ) -> Vec<Focus> {
+        let saved = self.available.clone();
+        self.finish(&first.primary);
+        let mut proposals = Vec::new();
+        while proposals.len() < 6 {
+            let Some(focus) = self
+                .next(findings, baseline)
+                .or_else(|| self.next_supported(supported))
+            else {
+                break;
+            };
+            self.finish(&focus.primary);
+            proposals.push(focus);
+        }
+        self.available = saved;
+        proposals
+    }
+
     fn neighbors(&self, seed: usize, reserved: &BTreeSet<usize>) -> Vec<usize> {
         let mut peers: Vec<_> = self.edges[seed]
             .iter()
@@ -383,6 +409,29 @@ mod tests {
             hunk_text: format!("@@ -1 +1 @@\n+{code}"),
             excerpt: String::new(),
         }
+    }
+
+    #[test]
+    fn preview_does_not_consume_deferred_questions() {
+        let files = ["alpha.py", "beta.rb", "gamma.c"].map(|p| file(p, "work()"));
+        let supported = files.iter().map(|f| f.path.as_str()).collect();
+        let mut planner = Planner::new(&files);
+        let first = planner.next_supported(&supported).unwrap();
+        let later = planner.following(&first, &[], 0, &supported);
+        assert_eq!(
+            later.iter().map(|f| &f.primary).collect::<Vec<_>>(),
+            [&vec![1], &vec![2]]
+        );
+        assert_eq!(
+            planner.next_supported(&supported).unwrap().primary,
+            first.primary
+        );
+        planner.finish(&first.primary);
+        planner.finish(&later[1].primary);
+        assert_eq!(
+            planner.next_supported(&supported).unwrap().primary,
+            later[0].primary
+        );
     }
 
     #[test]

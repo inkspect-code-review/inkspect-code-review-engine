@@ -111,10 +111,15 @@ where
     if verb == Some(OsStr::new("--literal-pathspecs")) { verb = verbs.next(); }
     let operation = match verb.and_then(OsStr::to_str) {
         Some("diff") => "source.git_diff",
+        Some("grep") => "source.git_grep",
         Some("ls-tree") => "source.git_ls_tree",
         Some("cat-file") => "source.git_cat_file",
         _ => "source.git_read",
     };
+    if operation == "source.git_grep" {
+        // An optional verification lookup must not fetch a whole partial clone.
+        cmd.env("GIT_NO_LAZY_FETCH", "1");
+    }
     cmd.stdout(std::process::Stdio::piped());
     crate::git_process::run(cmd, operation, remaining).await
 }

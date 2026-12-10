@@ -86,6 +86,37 @@ impl Context {
     /// Round robin over code fragments so one long implementation cannot fill
     /// the whole batch with its first hit list.
     pub fn select(&self, files: &[ChangedFile]) -> Vec<&Value> {
+        self.select_keys(files)
+            .into_iter()
+            .map(|key| &self.evidence[key])
+            .collect()
+    }
+
+    /// Pair only requests sharing at least half of the smaller evidence payload.
+    /// Preserve every excerpt each focus would receive on its own.
+    pub(crate) fn paired_evidence(&self, left: &[&str], right: &[&str]) -> Option<Vec<&Value>> {
+        let left_keys: HashSet<_> = left.iter().copied().collect();
+        let size = |key: &str| serde_json::to_vec(&self.evidence[key]).unwrap().len() + 1;
+        let common: usize = right
+            .iter()
+            .filter(|k| left_keys.contains(**k))
+            .map(|k| size(k))
+            .sum();
+        let left_bytes: usize = left.iter().map(|k| size(k)).sum();
+        let right_bytes: usize = right.iter().map(|k| size(k)).sum();
+        if common == 0 || common * 2 < left_bytes.min(right_bytes) {
+            return None;
+        }
+        let union: Vec<_> = left
+            .iter()
+            .chain(right.iter().filter(|k| !left_keys.contains(**k)))
+            .map(|k| &self.evidence[*k])
+            .collect();
+        (union.len() <= self.limit && 1 + left_bytes + right_bytes - common <= self.bytes)
+            .then_some(union)
+    }
+
+    pub(crate) fn select_keys(&self, files: &[ChangedFile]) -> Vec<&str> {
         let mut ranges = HashMap::<&str, Vec<&LineEdit>>::new();
         for f in files {
             ranges.entry(&f.path).or_default().extend(&f.edits);
@@ -113,7 +144,7 @@ impl Context {
                 let v = &self.evidence[key];
                 let size = serde_json::to_vec(v).unwrap().len() + usize::from(!out.is_empty());
                 if bytes + size <= self.bytes && out.len() < self.limit {
-                    out.push(v);
+                    out.push(key.as_str());
                     bytes += size;
                     if out.len() == self.limit { return out; }
                 }
@@ -481,6 +512,24 @@ mod tests {
             }],
         }
     }
+    #[test]
+    fn paired_focus_keeps_unique_evidence_or_leaves_requests_separate() {
+        let mut ctx = Context { limit: 3,bytes:1000,..Default::default() };
+        for (key, content) in [("shared","a long shared implementation window"),("a","one"),("b","two")] {
+            ctx.evidence.insert(key.into(), json!({"content":content}));
+        }
+        let left = ["shared", "a"];
+        let right = ["shared", "b"];
+        let union = ctx.paired_evidence(&left, &right).unwrap();
+        assert_eq!(union, [&ctx.evidence["shared"], &ctx.evidence["a"], &ctx.evidence["b"]]);
+        assert!(ctx.paired_evidence(&["a"], &["b"]).is_none());
+        ctx.limit = 2;
+        assert!(ctx.paired_evidence(&left, &right).is_none());
+        ctx.limit = 3;
+        ctx.bytes = 16;
+        assert!(ctx.paired_evidence(&left, &right).is_none());
+    }
+
     #[test]
     fn full_and_focused_requests_select_their_own_verified_consumers() {
         let migration = file("migrations/update.sql", "UPDATE inventory SET state = 'active'");

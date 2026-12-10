@@ -16,6 +16,7 @@ name = "inkspect-engine"
 path = "src/main.rs"
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "process", "fs", "time", "io-util", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
 serde = { version = "1.0", features = ["derive"] }

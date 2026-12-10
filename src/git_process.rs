@@ -136,7 +136,7 @@ pub async fn run(mut cmd: Command, operation: &'static str, limit: Option<u64>) 
                 .map_err(|e| io_error(operation, "wait", e))
         },
     )?;
-    if status.success() {
+    if status.success() || (operation == "source.git_grep" && status.code() == Some(1) && stderr.is_empty() && bytes.is_empty()) {
         return Ok(bytes);
     }
 
