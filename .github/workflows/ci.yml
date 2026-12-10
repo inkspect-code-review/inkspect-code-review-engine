@@ -8,7 +8,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: true
 jobs:
   test:
@@ -34,12 +34,21 @@ jobs:
           key: ${{ runner.os }}-rust-1.94.1-${{ hashFiles('Cargo.lock') }}
       - run: cargo +1.94.1 test --locked
       - run: cargo +1.94.1 build --locked
+      - name: Build the release binary and verify its version
+        if: github.ref == 'refs/heads/main' && runner.os == 'Linux'
+        run: |
+          cargo +1.94.1 build --locked --release
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          test "$(./target/release/inkspect-engine --version)" = "inkspect-engine $version"
       - run: ./target/debug/inkspect-engine --help
       - run: ./target/debug/inkspect-engine local --help
       - run: ./target/debug/inkspect-engine setup --help
       - run: ./target/debug/inkspect-engine with-provider --help
       - run: ./target/debug/inkspect-engine prepare-job --help
       - run: sh -n scripts/ai-setup.sh
+      - name: Test release creation and retries
+        if: runner.os == 'Linux'
+        run: bash scripts/test-release.sh
       - name: Validate Compose
         if: runner.os == 'Linux'
         run: docker compose --profile review --profile context config --quiet
@@ -59,3 +68,18 @@ jobs:
             printf '%s\n' 'Use type(scope): short imperative description (max 72 characters).' >&2
             exit 1
           fi
+  release:
+    name: Publish engine release
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Publish the tested revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-release.sh

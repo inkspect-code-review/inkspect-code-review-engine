@@ -7,6 +7,12 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.2.1](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.2.0...v0.2.1) — 2026-12-10
+
+- 2026-12-10 — Show findings or a no-findings result in completed PR comments along with available intent alignment, scores and diagrams. Keep verification gaps and coverage notices in the full report.
+
+- Use the Cargo package version in the CLI and review reports. Publish versioned builds from main as GitHub Releases.
+
 - 2026-12-10 — Plan follow-up retrieval and review calls from the verified previous revision’s diff and the source needed to recheck earlier findings.
 
 - 2026-12-10 — Show the rerun command only on the last inline finding published in each GitHub review.

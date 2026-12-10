@@ -11,10 +11,7 @@ use crate::domain::{Decision, Finding, Presentation, Report, Severity};
 use crate::review::{mermaid, sanitize_text};
 
 /// Engine version shown in the footer. Tracks the crate version.
-pub const ENGINE_VERSION: &str = match option_env!("INKSPECT_ENGINE_VERSION") {
-    Some(version) if !version.is_empty() => version,
-    _ => env!("CARGO_PKG_VERSION"),
-};
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn attach_with_direction(report: &mut Report, direction: crate::domain::DiagramDirection) {
     if let Some(diagram) = &mut report.diagram {
@@ -39,13 +36,20 @@ pub fn attach_saved(report: &mut Report) -> crate::error::Result<()> {
 pub fn attach(report: &mut Report) {
     let labels = report.locale.labels();
     let full = markdown(report);
-    let mut summary = full.clone();
+    let findings_only = report.run.status == "completed" && report.run.target.provider != "local"
+        && (report.decision == Decision::NeedsEvidence || !report.verification_gaps.is_empty()
+            || !report.run.coverage_complete);
+    let mut summary = if findings_only {
+        render_markdown(report, false, true)
+    } else {
+        full.clone()
+    };
     if summary.len() > 58_000 {
         let mut shortened = report.clone();
         shortened.presentation = None;
         while summary.len() > 58_000 && !shortened.findings.is_empty() {
             shortened.findings.pop();
-            summary = render_markdown(&shortened, true);
+            summary = render_markdown(&shortened, true, findings_only);
         }
     }
     let finding_prompts: std::collections::BTreeMap<_, _> = report.findings.iter().map(|f| (
@@ -133,10 +137,10 @@ fn report_link(report: &Report) -> String {
 
 /// Render the report as a Markdown document for the PR comment / CLI.
 pub fn markdown(report: &Report) -> String {
-    render_markdown(report, false)
+    render_markdown(report, false, false)
 }
 
-fn render_markdown(report: &Report, omitted_findings: bool) -> String {
+fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool) -> String {
     let labels = report.locale.labels();
     let mut b = String::new();
     if report.locale.scope_only() {
@@ -153,10 +157,20 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
         }
     }
 
-    b.push_str(&format!("## {}\n\n", headline(report.decision, &report.locale)));
+    let no_findings_title = findings_only && report.findings.is_empty() && !omitted_findings;
+    let title = if no_findings_title {
+        labels.none.clone()
+    } else if findings_only && report.decision == Decision::NeedsEvidence {
+        labels.findings.clone()
+    } else {
+        headline(report.decision, &report.locale)
+    };
+    b.push_str(&format!("## {title}\n\n"));
     b.push_str(&format!("{}: {}\n\n", if report.run.target.provider == "local" {&labels.snapshot} else {&labels.commit}, md(&report.run.target.revision_id)));
-    b.push_str(&md(&report.summary));
-    b.push_str("\n\n");
+    if !findings_only || (report.summary.trim() != title && report.summary.trim() != labels.needs_evidence) {
+        b.push_str(&md(&report.summary));
+        b.push_str("\n\n");
+    }
 
     if !report.run.review_notes.is_empty() {
         b.push_str(&format!("**{}**\n\n", labels.requests));
@@ -201,7 +215,7 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
         }
     }
 
-    if !report.run.coverage_complete || report.run.status != "completed" {
+    if !findings_only && (!report.run.coverage_complete || report.run.status != "completed") {
         b.push_str(&format!("> {}\n\n", labels.incomplete));
     }
 
@@ -215,10 +229,10 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
         ));
     }
 
-    if report.findings.is_empty() && omitted_findings {
-        // A shortened comment must never claim that the review had no findings.
-    } else if report.findings.is_empty() {
-        b.push_str(&format!("{}\n\n", labels.none));
+    if report.findings.is_empty() {
+        if !omitted_findings && !no_findings_title {
+            b.push_str(&format!("{}\n\n", labels.none));
+        }
     } else {
         b.push_str(&format!("### {}\n\n", labels.findings));
         for f in &report.findings {
@@ -243,8 +257,10 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
         }
     }
 
-    for gap in &report.verification_gaps {
-        b.push_str(&format!("> {}: {}\n\n", labels.gap, md(&gap.reason)));
+    if !findings_only {
+        for gap in &report.verification_gaps {
+            b.push_str(&format!("> {}: {}\n\n", labels.gap, md(&gap.reason)));
+        }
     }
 
     // Trusted scope metadata (a count and a commit id), not model text.
@@ -252,13 +268,21 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
         b.push_str(&format!("> {}\n\n", md(&e.localized_note(&report.locale))));
     }
 
-    for note in &report.presentation_notes {
-        b.push_str(&format!("> {}\n\n", md(note)));
+    if !no_findings_title {
+        for note in &report.presentation_notes {
+            b.push_str(&format!("> {}\n\n", md(note)));
+        }
     }
     if omitted_findings {
         b.push_str(&format!("> {}\n\n", labels.omitted));
     }
 
+    append_report_footer(&mut b, report);
+    b
+}
+
+fn append_report_footer(b: &mut String, report: &Report) {
+    let labels = report.locale.labels();
     if report.run.target.provider != "local" {
         b.push_str(&format!("[{}]({})\n\n", labels.full_report, report_link(report)));
     }
@@ -267,8 +291,6 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
     b.push_str(&format!(
         "---\n\n{}\n", fill(&labels.footer, &[("brand", "[Inkspect](https://inkspect.si)"), ("version", ENGINE_VERSION)]),
     ));
-
-    b
 }
 
 /// A 5-point score as filled/empty blocks plus the numeric value.
@@ -570,10 +592,11 @@ mod tests {
         attach(&mut report);
         let stored: Report = serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
         let presentation = stored.presentation.as_ref().unwrap();
-        assert_eq!(markdown(&stored), presentation.github_summary);
+        assert!(markdown(&stored).contains("İnceleme kapsamı eksik"));
+        assert!(!presentation.github_summary.contains("İnceleme kapsamı eksik"));
         let body = &presentation.github_summary;
         for label in ["## ⛔ Değişiklik gerekiyor", "PR amacıyla uyumu", "### Puanlar", "Kod&nbsp;kalitesi",
-                      "Bağlam:", "Görev:", "İnceleme kapsamı eksik", "### Bulgular", "Konum:",
+                      "Bağlam:", "Görev:", "### Bulgular", "Konum:",
                       "**Düzeltme önerisi:**", "**Doğrulama:**", "Raporun tamamını", "İnceleyen:"] {
             assert!(body.contains(label), "{label}");
         }
@@ -609,6 +632,34 @@ mod tests {
         assert!(body.starts_with("## Belge güncellemesi") && body.contains("3/3") && body.contains(".inkspectignore"));
         assert!(!body.contains("No findings") && !body.contains("Reviewed by"));
         assert_eq!(report.locale.publication_labels()["check_clean"], "∅");
+    }
+
+    #[test]
+    fn completed_partial_review_without_findings_keeps_verification_in_the_full_report() {
+        let mut report = sample_report();
+        report.run.target.provider = "github".into();
+        report.run.coverage_complete = false;
+        report.decision = Decision::NeedsEvidence;
+        report.summary = "Needs verification".into();
+        report.diagram = Some(serde_json::from_value(serde_json::json!({
+            "title":"Request flow", "view":"current", "nodes":[{"id":"run","label":"Run"}], "edges":[]
+        })).unwrap());
+        report.verification_gaps.push(crate::domain::VerificationGap {
+            reason: "Needs verification · examples/Dockerfile:12".into(), blocking: true,
+        });
+        attach(&mut report);
+        let p = report.presentation.as_ref().unwrap();
+        let labels = report.locale.labels();
+        assert!(p.github_summary.starts_with(&format!("## {}", labels.none)));
+        assert_eq!(p.github_summary.matches(&labels.none).count(), 1);
+        for section in ["Matches the PR goal.", "Tests do not cover the new path.", "No new external input.", "### Request flow", "```mermaid"] {
+            assert!(p.github_summary.contains(section), "{section}");
+        }
+        assert!(!p.github_summary.contains(&labels.incomplete));
+        assert!(p.github_summary.contains(&labels.full_report));
+        assert!(!p.github_summary.contains("Needs verification"));
+        assert!(p.markdown.contains("examples/Dockerfile:12"));
+        assert!(!report.run.coverage_complete);
     }
 
     #[test]
