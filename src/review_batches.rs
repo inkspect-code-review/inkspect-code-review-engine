@@ -1,6 +1,7 @@
 //! Token-aware review of a pinned PR. One result is published after all parts succeed.
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub(crate) mod priority;
 use crate::config::{HostConfig, ReviewJob};
 use crate::domain::{Decision, Report, SourceRevision, VerificationGap};
 use crate::error::{err, Code, Result};
@@ -154,12 +155,6 @@ impl Prompt<'_> {
         links: Option<&Value>,
         summaries: Option<&BTreeMap<&str, Value>>,
     ) -> String {
-        let mut linked;
-        let links = if let Some(scoped) = self.scoped {
-            linked = links.cloned().unwrap_or_else(|| json!({}));
-            linked["matching_evidence"] = json!(scoped.select(files));
-            Some(&linked)
-        } else { links };
         prompts::user_message_with_links(
             &self.nonce,
             self.title,
@@ -240,7 +235,7 @@ pub async fn run(
     target: &SourceRevision,
     base: &SourceRevision,
 ) -> Result<Report> {
-    run_with_context(model,host,job,title,body,diff,retrieved,target,base,None).await
+    run_with_context(model,host,job,title,body,diff,retrieved,target,base,None,None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -255,6 +250,7 @@ pub async fn run_with_context(
     target: &SourceRevision,
     base: &SourceRevision,
     scoped: Option<&crate::retrieval::pull::Context>,
+    head: Option<&priority::PinnedHead<'_>>,
 ) -> Result<Report> {
     let prompt = Prompt {
         scoped,
@@ -276,7 +272,7 @@ pub async fn run_with_context(
         BTreeMap::new()
     };
     // The optional summary pass and subsequent raw parts share one admission.
-    let optional_calls = if host.focus_start_nano_usd > 0 && job.followup.is_none() { crate::review_focus::MAX_PASSES } else { 0 };
+    let optional_calls = if host.focus_start_nano_usd > 0 && job.followup.is_none() { diff.files.len() } else { 0 };
     let maximum = diff
         .files
         .iter()
@@ -391,9 +387,9 @@ pub async fn run_with_context(
         merged
     };
     if host.focus_start_nano_usd > 0 && job.followup.is_none() {
-        let evidence = scoped.map(|ctx| ctx.select(&diff.files)).unwrap_or_default();
-        add_focused_findings(model, host, &prompt, &system, diff, retrieved, &evidence, target, base, &mut limits, &mut report).await?;
+        add_focused_findings(model, host, &prompt, &system, diff, retrieved, target, base, &mut limits, &mut report).await?;
     }
+    priority::apply(model, host, job, &mut report, diff, retrieved, scoped, &mut limits, head).await?;
     note_binary_files(&mut report, diff);
     Ok(report)
 }
@@ -406,7 +402,6 @@ async fn add_focused_findings(
     system: &str,
     diff: &DiffSummary,
     retrieved: &[Retrieved],
-    evidence: &[&Value],
     target: &SourceRevision,
     base: &SourceRevision,
     limits: &mut RequestLimits<'_>,
@@ -419,24 +414,10 @@ async fn add_focused_findings(
 Use referenced_changes as supporting source only. Anchor findings in the primary changed files. A shared cause fixed in one place warrants one finding. Do not treat matching symptoms, an omitted helper or a known finding as proof. Return every independently supported additional defect; keep other mandatory fields brief.";
     let system = format!("{questions}\n{system}");
     limits.locale = Some(report.locale.clone());
-    // The full changed hunks are already in the request. Reuse the primary
-    // retrieval's bounded head excerpts to check guards outside the changed set.
-    let head_evidence: Vec<_> = evidence
-        .iter()
-        .filter(|v| v["source"] == "repository_head")
-        .collect();
-    let focused = Prompt {
-        scoped: None,
-        nonce: prompt.nonce.clone(),
-        notes: prompt.notes.clone(),
-        ..*prompt
-    };
+    let supported = prompt.scoped.map(|ctx| ctx.supported_paths()).unwrap_or_default();
     let baseline = report.findings.len();
     let mut planner = crate::review_focus::Planner::new(&diff.files);
-    for _ in 0..crate::review_focus::MAX_PASSES {
-        let Some(focus) = planner.next(&report.findings, baseline) else {
-            break;
-        };
+    while let Some(focus) = planner.next(&report.findings, baseline).or_else(|| planner.next_supported(&supported)) {
         let spend = crate::review_focus::spent(host, model.model_id());
         if !crate::review_focus::can_start(spend, host.focus_start_nano_usd) {
             crate::telemetry::record(
@@ -476,7 +457,7 @@ Use referenced_changes as supporting source only. Anchor findings in the primary
                 .iter()
                 .map(|f| json!({"path":f.path,"hunk":f.hunk_text}))
                 .collect();
-            let mut links = json!({"known_findings":known,"matching_evidence":head_evidence,"referenced_changes":references});
+            let mut links = json!({"known_findings":known,"referenced_changes":references});
             if let Some(evidence) = &focus.evidence {
                 links["source_connection"] = evidence.clone();
             }
@@ -485,8 +466,7 @@ Use referenced_changes as supporting source only. Anchor findings in the primary
                 links["follow_up_finding"] =
                     json!({"title":f.title,"location":f.location,"reason":f.reason});
             }
-            let user = focused.message(&files, retrieved, Some(&links), None);
-            match infer_if_fits(model, prompt.job, &system, &user, limits).await {
+            match attempt(model, prompt, &system, &files, retrieved, Some(&links), limits).await {
                 Ok(Some(raw)) => {
                     let part = verified_report(
                         model,
@@ -637,15 +617,27 @@ async fn attempt(
     related: Option<&Value>,
     limits: &mut RequestLimits<'_>,
 ) -> Result<Option<crate::model::RawReview>> {
+    let mut links = related.cloned();
+    if let Some(scoped) = prompt.scoped {
+        links.get_or_insert_with(|| json!({}))["matching_evidence"] = json!(scoped.select(files));
+    }
     loop {
-        let user = prompt.message(files, retrieved, related, None);
+        let user = prompt.message(files, retrieved, links.as_ref(), None);
         if let Some(raw) = infer_if_fits(model, prompt.job, system, &user, limits).await? {
             return Ok(Some(raw));
         }
-        if retrieved.is_empty() {
-            return Ok(None);
+        if !retrieved.is_empty() {
+            retrieved = &[];
+            continue;
         }
-        retrieved = &[];
+        // Retain the highest-ranked supporting excerpts before splitting changed source.
+        if let Some(evidence) = links.as_mut().and_then(|v| v["matching_evidence"].as_array_mut()) {
+            if evidence.len() > 1 {
+                evidence.truncate(evidence.len().div_ceil(2));
+                continue;
+            }
+        }
+        return Ok(None);
     }
 }
 
@@ -914,6 +906,7 @@ mod tests {
         let description = "Kart doğrulaması başarısız olduğunda hatayı göster.";
         let server = std::thread::spawn(move || {
             let mut reviewed = Vec::new();
+            let mut verified = 0;
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let (request, body) = read_request(&stream);
@@ -924,6 +917,22 @@ mod tests {
                     &body
                 };
                 let prompt = conv["messages"][0]["content"][0]["text"].as_str().unwrap();
+                if prompt.starts_with('{') {
+                    let v:Value=serde_json::from_str(prompt).unwrap();
+                    let source=&v["sources"][0];
+                    assert_eq!(source["path"],v["candidate"]["location"]["path"]);
+                    let quote=source["content"].as_str().unwrap().lines().next().unwrap();
+                    let verdict=json!({"status":"confirmed","external_contract":false,"premise":"Synthetic mismatch",
+                        "evidence":[{"source":0,"role":"trigger","quote":quote},{"source":0,"role":"premise","quote":quote}]});
+                    let response=if counting {json!({"inputTokens":1000})} else {
+                        verified+=1;
+                        json!({"output":{"message":{"role":"assistant","content":[{"text":verdict.to_string()}]}},
+                            "stopReason":"end_turn","usage":{"inputTokens":50,"outputTokens":10,"totalTokens":60},"metrics":{"latencyMs":1}})
+                    }.to_string();
+                    write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
+                    if verified == if split {2} else {1} {break;}
+                    continue;
+                }
                 let payload: Value = serde_json::from_str(prompt.lines().nth(1).unwrap()).unwrap();
                 let system = conv["system"][0]["text"].as_str().unwrap();
                 assert!(system.contains(if split { "language of the author's own prose" } else { "Write the review in English." }));
@@ -954,7 +963,8 @@ mod tests {
                         assert_eq!(related[0]["path"],peer);
                         assert!(related[0]["hunk_lines"].to_string().contains("OrderContract"));
                     }
-                    let finding=json!({"severity":"P2","title":"Contract mismatch","reason":"Synthetic mismatch",
+                    let severity = if !split {"P2"} else if reviewed.is_empty() {"P0"} else {"P3"};
+                    let finding=json!({"severity":severity,"title":"Contract mismatch","reason":"Synthetic mismatch",
                         "suggestion":"Update caller","verification":"Check both ends","path":paths[0],"start_line":1,"end_line":1});
                     let mut review = json!({"summary":"Review complete","decision":"needs_changes","findings":[finding]});
                     if split && reviewed.is_empty() {
@@ -969,7 +979,7 @@ mod tests {
                         "stopReason":"end_turn","usage":{"inputTokens":50,"outputTokens":10,"totalTokens":60},"metrics":{"latencyMs":1}})}
                 }.to_string();
                 write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
-                if reviewed.len() == file_count {
+                if fail_second && reviewed.len() == file_count {
                     break;
                 }
             }
@@ -1027,6 +1037,12 @@ mod tests {
             }
             assert_eq!(report.findings.len(), if split { 2 } else { 1 });
             assert_eq!(report.decision, Decision::NeedsChanges);
+            for f in &report.findings {
+                assert_eq!(f.evidence_ids.len(),1);
+                let proof=report.evidence.iter().find(|e|e.id==f.evidence_ids[0]).unwrap();
+                assert_eq!(proof.location.as_ref(),Some(&f.location));
+                assert_eq!(proof.revision,report.run.target);
+            }
         }
         assert_eq!(
             server.join().unwrap(),
@@ -1035,6 +1051,52 @@ mod tests {
                 .map(|f| f.path.clone())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn small_window_preserves_changed_files_and_top_supporting_implementation() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut counts = Vec::new();
+            for connection in listener.incoming() {
+                let mut stream = connection.unwrap();
+                let (request, body) = read_request(&stream);
+                let counting = request.contains("/count-tokens ");
+                let conversation = if counting { &body["input"]["converse"] } else { &body };
+                let message = conversation["messages"][0]["content"][0]["text"].as_str().unwrap();
+                let payload: Value = serde_json::from_str(message.lines().nth(1).unwrap()).unwrap();
+                let evidence = payload["untrusted_cross_batch_context"]["matching_evidence"].as_array().unwrap();
+                assert_eq!(payload["untrusted_changed_source"].as_array().unwrap().len(), 2);
+                assert_eq!(evidence[0]["path"], "src/validate.rs");
+                let response = if counting {
+                    counts.push(evidence.len());
+                    json!({"inputTokens":evidence.len() * 100})
+                } else {
+                    assert_eq!(evidence.len(), 1);
+                    let review = json!({"summary":"Checked","decision":"ready","findings":[]});
+                    json!({"output":{"message":{"role":"assistant","content":[{"text":review.to_string()}]}},
+                        "stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"totalTokens":110}})
+                }.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+                if !counting { break; }
+            }
+            counts
+        });
+        let client = Client::from_conf(Config::builder().behavior_version_latest()
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("fixture", "fixture", None, None, "test"))
+            .endpoint_url(format!("http://{address}")).build());
+        let model = ReviewModel::with_test_client(client);
+        let job: ReviewJob = serde_json::from_str(include_str!("../examples/job.example.json")).unwrap();
+        let prompt = Prompt { scoped: None, nonce: "marker".into(), title: "", body: "", notes: json!([]), job: &job };
+        let mut settings = host();
+        settings.budget_nano_usd = 0;
+        let mut limits = RequestLimits::new(Some(100), &settings);
+        let files = [file("route.rs", "validate(input)"), file("storage.rs", "save(input)")];
+        let related = json!({"matching_evidence":[{"path":"src/validate.rs"},{"path":"docs/spec.md"},{"path":"docs/history.md"}]});
+        assert!(attempt(&model, &prompt, "system", &files, &[], Some(&related), &mut limits).await.unwrap().is_some());
+        assert_eq!(server.join().unwrap(), [3, 2, 1]);
     }
 
     // The synthetic token counter accepts at most one line. Record every
@@ -1162,6 +1224,7 @@ mod tests {
             ("candidate", 5096, 1),
             ("split", 10192, 2),
             ("confirmed", 10192, 2),
+            ("confirmed", 15288, 3),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
@@ -1175,29 +1238,36 @@ mod tests {
                     let (request, body) = read_request(&stream);
                     let response = if request.contains("/count-tokens ") {
                         let msg=body["input"]["converse"]["messages"][0]["content"][0]["text"].as_str().unwrap();
-                        let payload:Value=serde_json::from_str(msg.lines().nth(1).unwrap()).unwrap();
-                        let split=preliminary=="split" && payload["changes"].as_array().unwrap().len()>1;
+                        let payload:Value=serde_json::from_str(msg.lines().nth(1).unwrap_or(msg)).unwrap();
+                        let split=preliminary=="split" && payload["changes"].as_array().is_some_and(|c| c.len()>1);
                         json!({"inputTokens": if split {923000} else {1000}})
                     } else {
                         calls += 1;
                         let user = body["messages"][0]["content"][0]["text"].as_str().unwrap();
-                        let payload: Value = serde_json::from_str(user.lines().nth(1).unwrap()).unwrap();
-                        let source = &payload["untrusted_changed_source"][0];
-                        assert_eq!(payload["untrusted_retrieved_context"][0]["content"],"same source");
-                        let raw = if calls == 1 || preliminary == "split" {
-                            assert_eq!(source["validation_summary"]["passed_true"], 900);
-                            assert!(source.get("hunk").is_none());
-                            let findings = if matches!(preliminary, "candidate" | "confirmed") {
-                                json!([{"severity":"P1","title":"Unconfirmed","reason":"Unconfirmed","suggestion":"Check","verification":"Check","path":"docs/validation/results.json","start_line":1,"end_line":1}])
-                            } else {json!([])};
-                            json!({"summary":"Sampled","decision":if preliminary=="split" {"ready"} else {preliminary},"findings":findings})
+                        let payload: Value = serde_json::from_str(user.lines().nth(1).unwrap_or(user)).unwrap();
+                        let raw = if let Some(sources) = payload["sources"].as_array() {
+                            assert_eq!(calls, 3);
+                            let quote = sources[0]["content"].as_str().unwrap().lines().take(3).collect::<Vec<_>>().join("\n");
+                            json!({"status":"confirmed","premise":"Raw source checked","external_contract":false,"evidence":[
+                                {"source":0,"quote":quote,"role":"trigger"},{"source":0,"quote":quote,"role":"premise"}]})
                         } else {
-                            assert!(source["hunk"].as_str().unwrap().contains("+    \"passed\": true"));
-                            assert!(source.get("validation_summary").is_none());
-                            let findings = if preliminary=="confirmed" {
-                                json!([{"severity":"P1","title":"Raw source finding","reason":"Original rows checked","suggestion":"Check","verification":"Check","path":"docs/validation/results.json","start_line":3,"end_line":3}])
-                            } else {json!([])};
-                            json!({"summary":"Reviewed original source","decision":"ready","findings":findings})
+                            let source = &payload["untrusted_changed_source"][0];
+                            assert_eq!(payload["untrusted_retrieved_context"][0]["content"],"same source");
+                            if calls == 1 || preliminary == "split" {
+                                assert_eq!(source["validation_summary"]["passed_true"], 900);
+                                assert!(source.get("hunk").is_none());
+                                let findings = if matches!(preliminary, "candidate" | "confirmed") {
+                                    json!([{"severity":"P1","title":"Unconfirmed","reason":"Unconfirmed","suggestion":"Check","verification":"Check","path":"docs/validation/results.json","start_line":1,"end_line":1}])
+                                } else {json!([])};
+                                json!({"summary":"Sampled","decision":if preliminary=="split" {"ready"} else {preliminary},"findings":findings})
+                            } else {
+                                assert!(source["hunk"].as_str().unwrap().contains("+    \"passed\": true"));
+                                assert!(source.get("validation_summary").is_none());
+                                let findings = if preliminary=="confirmed" {
+                                    json!([{"severity":"P1","title":"Raw source finding","reason":"Original rows checked","suggestion":"Check","verification":"Check","path":"docs/validation/results.json","start_line":3,"end_line":3}])
+                                } else {json!([])};
+                                json!({"summary":"Reviewed original source","decision":"ready","findings":findings})
+                            }
                         };
                         json!({"output":{"message":{"role":"assistant","content":[{"text":raw.to_string()}]}},
                           "stopReason":"end_turn","usage":{"inputTokens":1000,"outputTokens":10,"totalTokens":1010},"metrics":{"latencyMs":1}})
@@ -1257,13 +1327,19 @@ mod tests {
                 assert_eq!(result.unwrap_err().code.as_str(), "review.budget_limit");
             } else {
                 let report = result.unwrap();
+                if preliminary == "confirmed" && expected_calls == 2 {
+                    assert!(report.findings.is_empty());
+                    assert!(report.verification_gaps.iter().any(|g| g.blocking));
+                    assert_eq!(report.decision, Decision::NeedsEvidence);
+                    continue;
+                }
                 if preliminary == "confirmed" {
                     assert_eq!(report.findings.len(), 1);
                     assert_eq!(report.findings[0].title, "Raw source finding");
                 } else {
                     assert!(report.findings.is_empty());
                 }
-                if expected_calls == 2 && preliminary != "split" {
+                if expected_calls >= 2 && preliminary != "split" {
                     assert_eq!(report.summary, "Reviewed original source");
                 } else {
                     assert!(report

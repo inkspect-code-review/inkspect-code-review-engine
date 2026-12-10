@@ -211,7 +211,7 @@ pub async fn run(
             diff.files.retain(|f| !c.documents.contains(&f.path));
             crate::telemetry::record(serde_json::json!({"kind":"review.pr_index","document_paths":contextual_documents,"primary_paths":diff.files.len()}))?;
         }
-        let mut report = crate::review_batches::run_with_context(&model, host, job, &snapshot.title, &snapshot.body, &diff, &retrieved, &target, &base, scoped.as_ref()).await?;
+        let mut report = crate::review_batches::run_with_context(&model, host, job, &snapshot.title, &snapshot.body, &diff, &retrieved, &target, &base, scoped.as_ref(), Some(&crate::review_batches::priority::PinnedHead {dir:&repo_dir,token:&token,policy:policy.as_ref()})).await?;
         if contextual_documents > 0 {
             report.presentation_notes.push(crate::review_locale::fill(&report.locale.labels().documents, &[("count", &contextual_documents.to_string())]));
         }
@@ -314,6 +314,7 @@ pub async fn run(
         }
         report.presentation_notes.push(crate::review_locale::fill(&report.locale.labels().limited, &[("reviewed", &diff.files.len().to_string()), ("total", &original_files.to_string())]));
     }
+    crate::review_batches::priority::verify_single(&model, host, job, &mut report, &diff, &retrieved, reserved, Some(&crate::review_batches::priority::PinnedHead {dir:&repo_dir,token:&token,policy:policy.as_ref()})).await?;
     report.resolved_findings = resolutions;
     report.run.review_notes = job.review_notes.clone();
     crate::render::attach_with_direction(&mut report, host.diagram_direction);

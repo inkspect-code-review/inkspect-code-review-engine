@@ -58,13 +58,13 @@ pub fn attach(report: &mut Report) {
         version: 1,
         markdown: full,
         github_summary: summary,
-        github_findings: report.findings.iter().map(|f| (f.id.clone(), finding_comment(f, labels))).collect(),
+        github_findings: report.findings.iter().map(|f| (f.id.clone(), finding_comment(f, labels, &report.evidence))).collect(),
         finding_prompts,
         fix_prompt: fix_parts.join("\n\n"),
     });
 }
 
-fn finding_comment(f: &Finding, labels: &Labels) -> String {
+fn finding_comment(f: &Finding, labels: &Labels, evidence: &[crate::domain::SourceEvidence]) -> String {
     let login = app_login(&std::env::var("INKSPECT_GITHUB_APP_SLUG").unwrap_or_default());
     let mut body = format!("**{} · {}**\n\n{}\n\n**{}**\n{}",
         severity_label(f.severity), md(&sanitize_text(&f.title, 500)), md(&sanitize_text(&f.reason, 3000)),
@@ -72,6 +72,7 @@ fn finding_comment(f: &Finding, labels: &Labels) -> String {
     if let Some(link) = rule_link(f) {
         body.push_str(&format!("\n\n{link}"));
     }
+    if let Some(proof) = source_references(f, labels, evidence) { body.push_str(&format!("\n\n{proof}")); }
     let command = format!("`@{login} review again`");
     let footer = format!("\n\n**{}**\n{}\n\n{}", labels.verification,
         md(&sanitize_text(&f.verification, 3000)), fill(&labels.rerun, &[("command", &command)]));
@@ -86,6 +87,17 @@ fn finding_comment(f: &Finding, labels: &Labels) -> String {
     }
     body.push_str(&footer);
     body
+}
+
+fn source_references(finding: &Finding, labels: &Labels, evidence: &[crate::domain::SourceEvidence]) -> Option<String> {
+    if finding.evidence_ids.is_empty() { return None; }
+    let revision: String = finding.revision.revision_id.chars().take(12).collect();
+    let mut text = fill(&labels.verified, &[("revision", &md(&revision))]);
+    for record in evidence.iter().filter(|e| finding.evidence_ids.contains(&e.id)) {
+        let Some(loc) = &record.location else {continue};
+        text.push_str(&format!("\n- {}:{}–{}", md(&loc.path), loc.start_line, loc.end_line));
+    }
+    Some(text)
 }
 
 fn rule_link(finding: &Finding) -> Option<String> {
@@ -225,6 +237,7 @@ fn render_markdown(report: &Report, omitted_findings: bool) -> String {
                 b.push_str(&format!("{link}\n\n"));
             }
             b.push_str(&format!("**{}:** {}\n\n", labels.reason, md(&f.reason)));
+            if let Some(proof) = source_references(f, labels, &report.evidence) { b.push_str(&format!("{proof}\n\n")); }
             b.push_str(&format!("**{}:** {}\n\n", labels.fix, md(&f.suggestion)));
             b.push_str(&format!("**{}:** {}\n\n", labels.verification, md(&f.verification)));
         }
@@ -407,6 +420,7 @@ mod tests {
                 },
             }),
             findings: Vec::new(),
+            evidence: Vec::new(),
             verification_gaps: Vec::new(),
             diagram: None,
             presentation_notes: Vec::new(),
@@ -493,7 +507,7 @@ mod tests {
         assert!(p.markdown.contains("Focus on validation"));
         assert!(!p.markdown.contains("<script>") && !p.markdown.contains("@everyone"));
         assert!(!p.markdown.contains("injected-id") && !p.markdown.contains("--> evil"));
-        assert_eq!(p.github_findings["F-1"], finding_comment(&report.findings[0], report.locale.labels()));
+        assert_eq!(p.github_findings["F-1"], finding_comment(&report.findings[0], report.locale.labels(), &report.evidence));
         assert!(!p.github_findings["F-1"].contains("@user"));
         assert!(p.github_findings["F-1"].contains(" review again`"));
         assert!(!p.github_findings["F-1"].contains("Reply “fixed”"));

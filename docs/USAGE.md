@@ -189,11 +189,14 @@ For token-planned PR reviews, the host may also set `focus_start_nano_usd`.
 The engine groups changed files by shared identifiers, starting with files cited
 by the main review. Each distinct main finding file is reserved as a primary
 focus, in severity order within the available call budget. Several findings
-in one primary file are reviewed together. After these passes, a follow-up
-requires a changed-line call matching a unique visible definition or an explicit
-source file reference. Its request records both ends of that link. With a clean
-main report, an explicit link can seed a pair of files. Up to three groups receive a pass
-before the engine renders the report. A focused pass follows ownership and
+in one primary file are reviewed together. Subsequent passes follow changed-line calls
+to unique visible definitions and explicit source file references. With a clean
+main report, an explicit link can seed a pair of files. A remaining changed file
+can also receive a pass when retrieval supplies matching implementation code
+from the pinned repository. Each pass selects evidence for its own files within
+`retrieval.content_bytes`, `retrieval.max_files` and the model's input limits.
+Passes end when all eligible files have been visited or admission stops them.
+A focused pass follows ownership and
 failure paths across its primary files. A literal file reference can bring a
 changed helper into the request as supporting evidence when its path is
 unambiguous. Findings must cite a changed line in a primary file.

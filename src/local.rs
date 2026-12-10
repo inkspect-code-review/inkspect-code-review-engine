@@ -510,7 +510,7 @@ pub async fn run(host: &HostConfig, path: &Path, base: Option<&str>) -> Result<R
         )
         .await?;
         let raw = model.review(&system, &user, &job, crate::config::ReviewLanguage::English, None).await?;
-        review::build_report(
+        let mut report = review::build_report(
             &run_id,
             &snapshot.target,
             &snapshot.base,
@@ -519,7 +519,9 @@ pub async fn run(host: &HostConfig, path: &Path, base: Option<&str>) -> Result<R
             &snapshot.diff,
             raw,
             None,
-        )
+        );
+        crate::review_batches::priority::verify_single(&model, host, &job, &mut report, &snapshot.diff, &[], reserved,None).await?;
+        report
     };
     report.change_alignment = None;
     report.presentation_notes.push("Local snapshot review. No GitHub access, repository commands, or tests were performed beyond read-only Git inspection. Repository indexing is not used in local mode.".into());

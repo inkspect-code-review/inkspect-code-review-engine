@@ -17,8 +17,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 const FRAGMENT_BYTES: usize = 4800;
-const CONTEXT_BYTES: usize = 32 * 1024;
-const PER_QUERY: usize = 6;
+const RERANK_DOCUMENT_LIMIT: usize = 50;
 
 fn documentation(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
@@ -34,6 +33,18 @@ struct Match {
     evidence: Vec<String>,
 }
 
+fn verified_implementation(value: &Value) -> bool {
+    value["source"] == "repository_head" && value["path"].as_str().is_some_and(chat::implementation)
+}
+
+impl Match {
+    fn prioritize_implementation(&mut self, sources: &HashMap<String, Value>) {
+        if let Some(i) = self.evidence.iter().position(|key| verified_implementation(&sources[key])) {
+            self.evidence[..=i].rotate_right(1);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Context {
     pub documents: HashSet<String>,
@@ -44,6 +55,28 @@ pub struct Context {
 }
 
 impl Context {
+    fn new(config: &crate::config::RetrievalConfig) -> Self {
+        Self { bytes: config.content_bytes, limit: config.max_files, ..Default::default() }
+    }
+
+    pub fn supported_paths(&self) -> HashSet<&str> {
+        self.matches.iter()
+            .filter(|m| self.limit > 0 && m.evidence.iter().any(|key| {
+                let source = &self.evidence[key];
+                verified_implementation(source) && 2 + serde_json::to_vec(source).unwrap().len() <= self.bytes
+            }))
+            .map(|m| m.path.as_str())
+            .collect()
+    }
+
+    /// Reuse only excerpts already compared byte-for-byte with this job's pinned head.
+    pub(crate) fn verified_head(&self) -> impl Iterator<Item = super::Retrieved> + '_ {
+        self.evidence.values().filter(|v| v["source"] == "repository_head").filter_map(|v| {
+            Some(super::Retrieved { path: v["path"].as_str()?.into(), start_line: v["start_line"].as_u64()?.try_into().ok()?,
+                end_line: v["end_line"].as_u64()?.try_into().ok()?, content: v["content"].as_str()?.into() })
+        })
+    }
+
     pub fn source_ranges(&self) -> Vec<Value> {
         let mut ranges: Vec<_> = self.evidence.iter().collect();
         ranges.sort_by_key(|(id, _)| *id);
@@ -82,6 +115,7 @@ impl Context {
                 if bytes + size <= self.bytes && out.len() < self.limit {
                     out.push(v);
                     bytes += size;
+                    if out.len() == self.limit { return out; }
                 }
             }
         }
@@ -201,11 +235,7 @@ pub async fn retrieve(
         GoJson::s(&job.head_sha),
         GoJson::s(rand::random::<u128>().to_string()),
     ]));
-    let mut context = Context {
-        bytes: p.config.content_bytes.min(CONTEXT_BYTES),
-        limit: p.config.max_files,
-        ..Default::default()
-    };
+    let mut context = Context::new(p.config);
     let parts = collect(files, &scope, &mut context, job, limit)?;
     if !parts.iter().any(|v| chat::implementation(&v.file.path)) {
         return Ok(None);
@@ -298,7 +328,7 @@ async fn match_parts(
         let rerank = (n + 1) * query_limit / code_count > n * query_limit / code_count;
         let query = super::bounded(
             &format!(
-                "{focus}\nFind related documentation, contracts and callers for this change.\n{}",
+                "{focus}\nFind implementation evidence: callers, helper bodies, validators and existing consumers of changed data. Include relevant contracts and documentation.\n{}",
                 part.input
             ),
             6000,
@@ -319,10 +349,13 @@ async fn match_parts(
             let response=p.qdrant.post(&format!("{route}/points/query"),&json!({"query":vector,
                     "limit":p.config.candidates.min(12),"filter":{"must":must,"must_not":[{"has_id":[part.id]}]},
                     "with_payload":false,"with_vector":false})).await?;
-            for hit in response["points"]
+            let hits = response["points"]
                 .as_array()
-                .ok_or_else(|| err(Code::Retrieval, "invalid PR search response"))?
-            {
+                .ok_or_else(|| err(Code::Retrieval, "invalid PR search response"))?;
+            if hits.len() > p.config.candidates.min(12) {
+                return Err(err(Code::Retrieval, "PR search returned too many candidates"));
+            }
+            for hit in hits {
                 let key = hit["id"].as_str().unwrap_or("");
                 let v = by_id
                     .get(key)
@@ -340,18 +373,23 @@ async fn match_parts(
             }
         }
         if let Some(main) = manifest {
+            // Use the rest of the rerank request for helpers and consumers from the pinned tree.
+            let head_limit = p.config.candidates.min(RERANK_DOCUMENT_LIMIT - candidates.len());
             for (c, score) in p.qdrant.query_inner(
                 ns,
                 &p.schema,
                 main,
                 &vector,
-                p.config.candidates.min(12),
+                head_limit,
                 true,
             )? {
                 if c.key != c.computed_key() {
                     return Err(err(Code::Retrieval, "repository candidate key mismatch"));
                 }
-                if c.path == part.file.path
+                let edit = &part.file.edits[0];
+                let already_in_hunk = c.path == part.file.path && c.start_line >= edit.target_start
+                    && c.end_line < edit.target_start.saturating_add(edit.target_lines);
+                if already_in_hunk
                     || p.ignore.is_some_and(|i| i.excluded(&c.path))
                     || !indexer::eligible(&c.path)
                     || !seen.insert(c.key.clone())
@@ -411,15 +449,14 @@ async fn match_parts(
                 .entry(key.clone())
                 .or_insert_with(|| value.clone());
             evidence.push(key.clone());
-            if evidence.len() == PER_QUERY {
-                break;
-            }
         }
-        context.matches.push(Match {
+        let mut matched = Match {
             path: part.file.path.clone(),
             edit: part.file.edits[0].clone(),
             evidence,
-        });
+        };
+        matched.prioritize_implementation(&context.evidence);
+        context.matches.push(matched);
     }
     Ok(())
 }
@@ -444,6 +481,35 @@ mod tests {
             }],
         }
     }
+    #[test]
+    fn full_and_focused_requests_select_their_own_verified_consumers() {
+        let migration = file("migrations/update.sql", "UPDATE inventory SET state = 'active'");
+        let editor = file("src/editor.ts", "available(item)");
+        let mut context = Context::new(&crate::config::RetrievalConfig {
+            content_bytes: 90_000, max_files: 3, ..Default::default()
+        });
+        for (primary, helper) in [(&migration, "src/pending.ts"), (&editor, "src/capacity.ts")] {
+            let doc = "docs/spec.md";
+            for path in [doc, helper] {
+                context.evidence.insert(path.into(), json!({
+                    "path":path, "source":"repository_head", "content":"x".repeat(34_000)
+                }));
+            }
+            let mut matched = Match {
+                path: primary.path.clone(), edit: primary.edits[0].clone(),
+                evidence: vec![doc.into(), helper.into()],
+            };
+            matched.prioritize_implementation(&context.evidence);
+            context.matches.push(matched);
+        }
+        assert_eq!(context.supported_paths(), HashSet::from(["migrations/update.sql", "src/editor.ts"]));
+        let main = context.select(&[migration, editor.clone()]);
+        assert_eq!(main.iter().map(|v| v["path"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["src/pending.ts", "src/capacity.ts"]);
+        context.limit = 1;
+        assert_eq!(context.select(&[editor])[0]["path"], "src/capacity.ts");
+    }
+
     #[test]
     fn indexes_over_thirty_thousand_pr_fragments() {
         let job = serde_json::from_str(include_str!("../../examples/job.example.json")).unwrap();

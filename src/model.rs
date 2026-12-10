@@ -271,20 +271,25 @@ impl ReviewModel {
     }
 
     pub async fn complete(&self, system: &str, user: &str, job: &crate::config::ReviewJob) -> Result<String> {
-        self.complete_captured(system, user, job, None, false).await
+        self.complete_captured(system, user, job, None, "generation").await
+    }
+
+    pub async fn verify_finding(&self, system: &str, user: &str, job: &crate::config::ReviewJob) -> Result<String> {
+        // Keep the receipt phase compatible with workers settling earlier reviews.
+        self.complete_captured(system, user, job, None, "priority_verification").await
     }
 
     // A fresh, stateless call: no generator conversation or claimed verdict is
     // forwarded. Reuse only the authenticated transport (including BYOK).
     pub async fn complete_fix(&self, system: &str, user: &str, job: &crate::config::ReviewJob, attempt: usize, verification: bool) -> Result<String> {
-        self.complete_captured(system, user, job, Some(attempt), verification).await
+        self.complete_captured(system, user, job, Some(attempt), if verification { "fix_verification" } else { "generation" }).await
     }
 
-    async fn complete_captured(&self, system: &str, user: &str, job: &crate::config::ReviewJob, attempt: Option<usize>, verification: bool) -> Result<String> {
-        if let Some(attempt) = attempt { crate::audit::capture_fix_call(job, &self.model_id, &self.region, self.max_output_tokens, system, user, attempt, verification)?; }
+    async fn complete_captured(&self, system: &str, user: &str, job: &crate::config::ReviewJob, attempt: Option<usize>, phase: &'static str) -> Result<String> {
+        if let Some(attempt) = attempt { crate::audit::capture_fix_call(job, &self.model_id, &self.region, self.max_output_tokens, system, user, attempt, phase == "fix_verification")?; }
         else { let part = self.review_calls.get() + 1; self.review_calls.set(part); crate::audit::capture(part, job, &self.model_id, &self.region, self.max_output_tokens, system, user)?; }
         let receipt = crate::telemetry::next_id();
-        crate::telemetry::record(serde_json::json!({"kind":"model.started", "id":receipt, "attempt":attempt, "phase":if verification {"fix_verification"} else {"generation"}}))?;
+        crate::telemetry::record(serde_json::json!({"kind":"model.started", "id":receipt, "attempt":attempt, "phase":phase}))?;
         if let Some(provider) = &self.byok { return provider.complete(system,user,self.max_output_tokens,receipt).await; }
         let out = self
             .client.as_ref().ok_or_else(||err(Code::Model,"model client unavailable"))?
@@ -310,7 +315,7 @@ impl ReviewModel {
             .await
             .map_err(|e| {
                 let _ = crate::audit::capture_model_receipt(receipt, &serde_json::json!({
-                    "provider":"bedrock", "attempt":attempt, "phase":if verification {"fix_verification"} else {"generation"},
+                    "provider":"bedrock", "attempt":attempt, "phase":phase,
                     "outcome":"request_failed", "http_status":e.raw_response().map(|r| r.status().as_u16()),
                     "provider_error_code":e.as_service_error().and_then(|s|s.code())
                 }));
@@ -345,12 +350,12 @@ impl ReviewModel {
             }
         }
         crate::audit::capture_model_receipt(receipt, &serde_json::json!({
-            "provider":"bedrock", "attempt":attempt, "phase":if verification {"fix_verification"} else {"generation"},
+            "provider":"bedrock", "attempt":attempt, "phase":phase,
             "request_id":out.request_id(), "stop_reason":out.stop_reason().as_str(),
             "output_role":message.map(|m|m.role().as_str()),"response":text,"capture_truncated":oversized,
             "usage":out.usage().map(|u|serde_json::json!({"input_tokens":u.input_tokens(),"output_tokens":u.output_tokens()}))
         }))?;
-        if let Some(attempt) = attempt { crate::audit::capture_fix_stop(attempt, verification, out.stop_reason().as_str())?; }
+        if let Some(attempt) = attempt { crate::audit::capture_fix_stop(attempt, phase == "fix_verification", out.stop_reason().as_str())?; }
         if out.stop_reason() != &StopReason::EndTurn { return Err(err(Code::Model, "model response was truncated or refused")); }
         let message = message.ok_or_else(||err(Code::Model,"malformed model output"))?;
         if message.role() != &ConversationRole::Assistant { return Err(err(Code::Model,"unexpected response role")); }

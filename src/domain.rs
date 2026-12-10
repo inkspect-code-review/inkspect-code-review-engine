@@ -96,6 +96,44 @@ pub struct Finding {
     pub evidence_ids: Vec<String>,
 }
 
+/// A source reference observed at an immutable revision. A single record can
+/// support several findings when they cite the same lines.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceEvidence {
+    pub id: String,
+    pub kind: String,
+    pub origin: String,
+    pub outcome: String,
+    pub revision: SourceRevision,
+    pub location: Option<Location>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub execution_id: Option<String>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub artifact_ref: Option<String>,
+}
+
+impl SourceEvidence {
+    pub fn from_location(job: &crate::config::ReviewJob, revision: &SourceRevision, location: Location) -> Self {
+        use sha2::{Digest, Sha256};
+        let identity = serde_json::to_vec(&(revision, &location)).expect("serializable source location");
+        let digest = hex::encode(Sha256::digest(identity));
+        let artifact_ref = if job.pull_number > 0 && revision.provider == "github"
+            && revision.provider_instance == "github.com" && revision.revision_id.len() == 40
+            && revision.revision_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut url = reqwest::Url::parse("https://github.com").expect("fixed GitHub origin");
+            url.path_segments_mut().expect("hierarchical URL").extend([&*job.owner, &job.repo, "blob", &revision.revision_id])
+                .extend(location.path.split('/'));
+            url.set_fragment(Some(&format!("L{}-L{}", location.start_line,location.end_line)));
+            Some(url.to_string())
+        } else {None};
+        Self {
+            id:format!("E-{}", &digest[..32]), kind:"source_excerpt".into(),
+            origin:"pinned_source".into(), outcome:"verified".into(),
+            revision:revision.clone(), location:Some(location), execution_id:None, artifact_ref,
+        }
+    }
+}
+
 /// A reason the review could not fully verify something. Blocking gaps prevent
 /// a "ready_for_human" decision.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,6 +319,8 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scores: Option<Scores>,
     pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub evidence: Vec<SourceEvidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved_findings: Vec<FindingResolution>,
     pub verification_gaps: Vec<VerificationGap>,

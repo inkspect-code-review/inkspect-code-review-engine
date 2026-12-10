@@ -27,8 +27,6 @@ pub struct Pricing {
     pub long: TokenRates,
 }
 
-pub const MAX_PASSES: usize = 3;
-
 pub fn can_start(spend: Option<u128>, threshold: u64) -> bool {
     spend.is_some_and(|amount| amount < u128::from(threshold))
 }
@@ -173,6 +171,13 @@ impl<'a> Planner<'a> {
         for id in primary {
             self.available.remove(id);
         }
+    }
+
+    /// A migration or client entry point can have consumers outside the diff.
+    /// Give an unvisited file its own pass when retrieval supplies implementation evidence.
+    pub fn next_supported(&self, paths: &HashSet<&str>) -> Option<Focus> {
+        let &seed = self.available.iter().find(|&&i| paths.contains(self.files[i].path.as_str()))?;
+        Some(Focus { primary: vec![seed], lead: None, evidence: None })
     }
 
     fn neighbors(&self, seed: usize, reserved: &BTreeSet<usize>) -> Vec<usize> {
@@ -378,6 +383,20 @@ mod tests {
             hunk_text: format!("@@ -1 +1 @@\n+{code}"),
             excerpt: String::new(),
         }
+    }
+
+    #[test]
+    fn visits_each_supported_primary_once_even_after_three_clean_passes() {
+        let files = ["a.ts", "b.ts", "c.ts", "migration.sql", "orphan.ts"]
+            .map(|path| file(path, "value"));
+        let supported = HashSet::from(["a.ts", "b.ts", "c.ts", "migration.sql"]);
+        let mut planner = Planner::new(&files);
+        for i in 0..4 {
+            let focus = planner.next_supported(&supported).unwrap();
+            assert_eq!(focus.primary, [i]);
+            planner.finish(&focus.primary);
+        }
+        assert!(planner.next_supported(&supported).is_none());
     }
 
     #[test]

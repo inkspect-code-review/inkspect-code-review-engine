@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+- 2026-12-10 — Verify every finding (P0–P3) against cited source before publication and link verified source ranges to each finding through structured evidence records. Keep unresolved candidates as verification gaps and remove contradicted findings from the report.
+
+- 2026-12-10 — Use the configured source context allowance, prioritize verified implementation excerpts, and revisit changed files with relevant supporting code while the review budget allows. Check migrations, updates of existing resources and semantic input validation.
+
 - 2026-12-10 — Show `@inkspectbot review again` in GitHub finding comments for the standard installation.
 
 ## [0.2.0](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.1.0...v0.2.0) — 2026-12-07
