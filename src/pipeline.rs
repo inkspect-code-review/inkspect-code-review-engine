@@ -362,7 +362,7 @@ pub async fn run(
         }
         report.presentation_notes.push(crate::review_locale::fill(&report.locale.labels().limited, &[("reviewed", &diff.files.len().to_string()), ("total", &original_files.to_string())]));
     }
-    crate::review_batches::priority::verify_single(&model, host, job, &mut report, &diff, &retrieved, reserved, Some(&crate::review_batches::priority::PinnedHead {dir:&repo_dir,token:&token,policy:policy.as_ref()})).await?;
+    crate::review_batches::priority::verify_single(&model, host, job, &mut report, &diff, &retrieved, reserved, Some((&snapshot.title, &snapshot.body)), Some(&crate::review_batches::priority::PinnedHead {dir:&repo_dir,token:&token,policy:policy.as_ref()})).await?;
     report.resolved_findings = resolutions;
     report.run.review_notes = job.review_notes.clone();
     crate::render::attach_with_direction(&mut report, host.diagram_direction);

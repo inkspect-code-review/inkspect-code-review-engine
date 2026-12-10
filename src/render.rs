@@ -159,7 +159,7 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
 
     let no_findings_title = findings_only && report.findings.is_empty() && !omitted_findings;
     let title = if no_findings_title {
-        labels.none.clone()
+        headline(Decision::ReadyForReview, &report.locale)
     } else if findings_only && report.decision == Decision::NeedsEvidence {
         labels.findings.clone()
     } else {
@@ -167,7 +167,7 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
     };
     b.push_str(&format!("## {title}\n\n"));
     b.push_str(&format!("{}: {}\n\n", if report.run.target.provider == "local" {&labels.snapshot} else {&labels.commit}, md(&report.run.target.revision_id)));
-    if !findings_only || (report.summary.trim() != title && report.summary.trim() != labels.needs_evidence) {
+    if !findings_only || (report.summary.trim() != title && report.summary.trim() != labels.needs_evidence && report.summary.trim() != labels.none) {
         b.push_str(&md(&report.summary));
         b.push_str("\n\n");
     }
@@ -650,8 +650,8 @@ mod tests {
         attach(&mut report);
         let p = report.presentation.as_ref().unwrap();
         let labels = report.locale.labels();
-        assert!(p.github_summary.starts_with(&format!("## {}", labels.none)));
-        assert_eq!(p.github_summary.matches(&labels.none).count(), 1);
+        assert!(p.github_summary.starts_with(&format!("## {}", headline(Decision::ReadyForReview, &report.locale))));
+        assert!(!p.github_summary.contains(&labels.none));
         for section in ["Matches the PR goal.", "Tests do not cover the new path.", "No new external input.", "### Request flow", "```mermaid"] {
             assert!(p.github_summary.contains(section), "{section}");
         }

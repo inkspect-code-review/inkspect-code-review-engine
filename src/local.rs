@@ -520,7 +520,7 @@ pub async fn run(host: &HostConfig, path: &Path, base: Option<&str>) -> Result<R
             raw,
             None,
         );
-        crate::review_batches::priority::verify_single(&model, host, &job, &mut report, &snapshot.diff, &[], reserved,None).await?;
+        crate::review_batches::priority::verify_single(&model, host, &job, &mut report, &snapshot.diff, &[], reserved,None,None).await?;
         report
     };
     report.change_alignment = None;
