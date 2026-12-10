@@ -761,7 +761,7 @@ pub(crate) async fn verify_single(
     pr: Option<(&str, &str)>,
     head: Option<&PinnedHead<'_>>,
 ) -> Result<()> {
-    if report.findings.is_empty() && pr.is_none() {
+    if report.findings.is_empty() && (pr.is_none() || !super::needs_pr_assessment(report, diff)) {
         return Ok(());
     }
     crate::telemetry::record(json!({"kind":"review.plan","parts_limit":1}))?;
