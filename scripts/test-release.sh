@@ -17,7 +17,11 @@ cat > "$tmp/bin/gh" <<'STUB'
 set -eu
 case "$2" in
   view) test -f "$RELEASE" && echo false ;;
-  create) test "$4" = --verify-tag; echo "$3" >> "$RELEASE" ;;
+  create)
+    test "$4" = --verify-tag
+    test "$5" = --title
+    test "$6" = "$3"
+    echo "$3" >> "$RELEASE" ;;
   *) exit 2 ;;
 esac
 STUB

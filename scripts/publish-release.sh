@@ -25,4 +25,4 @@ if state=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
   echo "An unpublished draft already exists for $tag." >&2
   exit 1
 fi
-gh release create "$tag" --verify-tag --title "Inkspect Code Review Engine $tag" --generate-notes
+gh release create "$tag" --verify-tag --title "$tag" --generate-notes

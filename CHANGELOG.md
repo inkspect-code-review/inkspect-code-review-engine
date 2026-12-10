@@ -7,6 +7,8 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+- 2026-12-10 — Use the version tag alone as the GitHub Release title.
+
 ## [0.2.1](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.2.0...v0.2.1) — 2026-12-10
 
 - 2026-12-10 — Show findings or a no-findings result in completed PR comments along with available intent alignment, scores and diagrams. Keep verification gaps and coverage notices in the full report.
