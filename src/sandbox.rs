@@ -107,7 +107,7 @@ pub async fn clone_pr(cfg: &SandboxConfig, job: &ReviewJob, token: &str) -> Resu
         // Partial clone: fetch commits + trees but omit blobs. Blobs are
         // lazy-fetched on demand (diff hunks, indexed files), so huge binary
         // assets are never downloaded unless a text file actually needs them.
-        let fetch_args = [
+        let mut fetch_args: Vec<&str> = vec![
             "fetch",
             "--quiet",
             "--depth=1",
@@ -118,6 +118,9 @@ pub async fn clone_pr(cfg: &SandboxConfig, job: &ReviewJob, token: &str) -> Resu
             &job.base_sha,
             &job.head_sha,
         ];
+        if let Some(scope) = job.followup.as_ref().filter(|scope| scope.incremental) {
+            fetch_args.push(&scope.previous_head);
+        }
         run_git(&dir, &auth, &base_args, "source.clone_fetch", &fetch_args).await
     };
 

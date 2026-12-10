@@ -169,11 +169,17 @@ pub async fn diff_with_policy(
 }
 
 pub async fn scoped_diff(repo_dir: &Path, base_sha: &str, head_sha: &str, token: &str,
-    policy: Option<&IgnorePolicy>, mut remaining: Option<u64>) -> Result<(DiffSummary, usize)> {
+    policy: Option<&IgnorePolicy>, remaining: Option<u64>) -> Result<(DiffSummary, usize)> {
+    scoped_diff_paths(repo_dir, base_sha, head_sha, token, policy, remaining, None).await
+}
+
+pub(crate) async fn scoped_diff_paths(repo_dir: &Path, base_sha: &str, head_sha: &str, token: &str,
+    policy: Option<&IgnorePolicy>, mut remaining: Option<u64>,
+    paths: Option<&std::collections::BTreeSet<&str>>) -> Result<(DiffSummary, usize)> {
     let complete=remaining.is_some();
-    let Some(policy) = policy else {
+    if policy.is_none() && paths.is_none() {
         return Ok((read_diff(repo_dir, base_sha, head_sha, token, remaining).await?, 0));
-    };
+    }
     let names = index_git_args(
         repo_dir,
         &["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", base_sha, head_sha],
@@ -183,13 +189,15 @@ pub async fn scoped_diff(repo_dir: &Path, base_sha: &str, head_sha: &str, token:
     let mut kept: Vec<&[u8]> = Vec::new();
     let mut excluded = 0;
     for path in names.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-        if policy.excluded(&String::from_utf8_lossy(path)) {
+        let name = String::from_utf8_lossy(path);
+        if paths.is_some_and(|paths| !paths.contains(name.as_ref())) { continue; }
+        if policy.is_some_and(|policy| policy.excluded(&name)) {
             excluded += 1;
         } else {
             kept.push(path);
         }
     }
-    if excluded == 0 {
+    if excluded == 0 && paths.is_none() {
         return Ok((read_diff(repo_dir, base_sha, head_sha, token, remaining).await?, 0));
     }
     // Never run the content diff without a pathspec here: that would diff

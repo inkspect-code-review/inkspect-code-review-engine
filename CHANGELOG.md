@@ -7,6 +7,8 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+- 2026-12-10 — Plan follow-up retrieval and review calls from the verified previous revision’s diff and the source needed to recheck earlier findings.
+
 - 2026-12-10 — Show the rerun command only on the last inline finding published in each GitHub review.
 
 - 2026-12-10 — Verify every finding (P0–P3) against cited source before publication and link verified source ranges to each finding through structured evidence records. Keep unresolved candidates as verification gaps and remove contradicted findings from the report.

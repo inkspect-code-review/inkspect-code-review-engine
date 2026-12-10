@@ -19,6 +19,43 @@ use crate::retrieval::qdrant::Qdrant;
 use crate::retrieval::{Pipeline as Retrieval, Schema, SourceVerifier};
 use crate::{review, sandbox};
 
+// Use the actual previous-head patch as the primary input. Bring back just the
+// PR hunks needed to check diagnoses outside it. Open threads from older
+// reports may have only a path, so retain their historical hunks on that path.
+fn followup_diff(mut delta: DiffSummary, cumulative: &DiffSummary, scope: &crate::config::FollowupScope,
+    threads: &[crate::config::PriorFinding]) -> DiffSummary {
+    for file in &cumulative.files {
+        let sites: Vec<_> = scope.previous_findings.iter().filter_map(|finding|
+            finding.current_location.as_ref().filter(|loc| loc.path == file.path)).collect();
+        let unmapped_thread = threads.iter().any(|thread| thread.path == file.path &&
+            !scope.previous_findings.iter().any(|f| f.title == thread.title && f.reason == thread.reason &&
+                f.current_location.as_ref().is_some_and(|loc| loc.path == file.path)));
+        if sites.is_empty() && !unmapped_thread { continue; }
+        let existing = delta.files.iter().position(|f| f.path == file.path);
+        let missing: Vec<_> = sites.into_iter().filter(|loc| !existing.is_some_and(|i|
+            git::selected_lines(&delta.files[i].hunk_text, loc.start_line, loc.end_line).is_some())).collect();
+        if missing.is_empty() && !unmapped_thread { continue; }
+        let mut index = existing;
+        for part in crate::review_batches::hunk_fragments(file, 4096) {
+            let Some(edit) = part.edits.first() else { continue };
+            let first = edit.target_start;
+            let end = first.saturating_add(edit.target_lines);
+            if edit.target_lines == 0 || (!unmapped_thread &&
+                !missing.iter().any(|loc| loc.start_line < end && first <= loc.end_line)) { continue; }
+            if let Some(i) = index {
+                let primary = &mut delta.files[i];
+                if git::selected_lines(&primary.hunk_text, first, end - 1).is_some() { continue; }
+                primary.edits.extend(part.edits);
+                primary.hunk_text.push_str(&part.hunk_text);
+            } else {
+                index = Some(delta.files.len());
+                delta.files.push(part);
+            }
+        }
+    }
+    delta
+}
+
 /// Verifies candidate chunks by reading them from the pinned head in the clone.
 struct CloneVerifier<'a> {
     repo_dir: &'a Path,
@@ -109,9 +146,20 @@ pub async fn run(
     // The full diff, JSON envelopes and symbol index coexist while planning.
     // Bound raw source reads using the worker's configured memory allowance.
     let source_bytes = host.token_planned_review.then(|| u64::from(host.sandbox.memory_mib).saturating_mul(1024 * 1024) / 16);
-    let (mut diff, excluded_files): (DiffSummary, usize) =
-        git::scoped_diff(&repo_dir, &job.base_sha, &job.head_sha, &token, policy.as_ref(), source_bytes)
-            .await?;
+    let incremental = job.followup.as_ref().filter(|scope| scope.incremental);
+    let diff_base = incremental.map_or(job.base_sha.as_str(), |scope| &scope.previous_head);
+    let (mut diff, excluded_files) =
+        git::scoped_diff(&repo_dir, diff_base, &job.head_sha, &token, policy.as_ref(), source_bytes).await?;
+    if let Some(scope) = incremental {
+        let paths = scope.previous_findings.iter().filter_map(|f|
+            f.current_location.as_ref().map(|loc| loc.path.as_str()))
+            .chain(job.prior_findings.iter().map(|f| f.path.as_str())).collect::<std::collections::BTreeSet<_>>();
+        if !paths.is_empty() {
+            let (history, _) = git::scoped_diff_paths(&repo_dir, &job.base_sha, &job.head_sha, &token,
+                policy.as_ref(), source_bytes, Some(&paths)).await?;
+            diff = followup_diff(diff, &history, scope, &job.prior_findings);
+        }
+    }
     crate::telemetry::record(serde_json::json!({
         "kind":"review.scope", "head":job.head_sha, "base":job.base_sha,
         "previous_review_head":job.followup.as_ref().map(|scope| &scope.previous_head),
@@ -186,7 +234,7 @@ pub async fn run(
                 && old.current_location.as_ref().is_none_or(|loc| !policy.excluded(&loc.path)));
         }
     }
-    review_job.followup = review_job.followup.filter(|scope| scope.covered_by(&diff));
+    review_job.followup = review_job.followup.filter(|scope| scope.incremental || scope.covered_by(&diff));
     review_job.review_rules = crate::review_rules::Rules::load(&repo_dir, &job.base_sha, &token, &diff.files, policy.as_ref()).await?;
     review_job.knowledge_matches = crate::workspace_knowledge::retrieve(host, &diff.files, &mut review_job.workspace_knowledge).await?;
     let job = &review_job;
@@ -495,6 +543,33 @@ fn review_focus(job: &ReviewJob) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_inputs_keep_new_patch_and_only_the_needed_historical_sites() {
+        let changed = |path: &str, line: u32, value: &str| git::ChangedFile {
+            kind: "modified".into(), path: path.into(), base_path: path.into(), unknown: false,
+            hunk_text: format!("@@ -{line} +{line} @@\n-before\n+{value}\n"),
+            excerpt: value.into(),
+            edits: vec![git::LineEdit { base_start:line, base_lines:1, target_start:line, target_lines:1 }],
+        };
+        let mut old = changed("old.rs", 5, "known issue");
+        old.hunk_text.push_str(&changed("old.rs", 100, "unrelated change").hunk_text);
+        let cumulative = DiffSummary { files: vec![changed("unrelated.rs", 1, "old"), old,
+            changed("active.rs", 1, "old hunk in the active file")] };
+        let scope = serde_json::from_value(serde_json::json!({
+            "incremental":true,"previous_head":"a".repeat(40),"ranges":[],
+            "previous_findings":[{"path":"old.rs","title":"Known","reason":"Known reason",
+                "current_location":{"path":"old.rs","start_line":5,"end_line":5}}]
+        })).unwrap();
+        let delta = DiffSummary {files:vec![changed("active.rs", 80, "new edit"),
+            changed("reverted.rs", 6, "restored to the PR base")]};
+        let scoped = followup_diff(delta, &cumulative, &scope, &[]);
+        assert_eq!(scoped.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["active.rs", "reverted.rs", "old.rs"]);
+        assert!(!scoped.files[0].hunk_text.contains("old hunk"));
+        assert!(scoped.files[2].hunk_text.contains("known issue"));
+        assert!(!scoped.files[2].hunk_text.contains("unrelated change"));
+    }
 
     #[test]
     fn indexing_receipt_only_identifies_a_manifest_from_the_target_repository() {

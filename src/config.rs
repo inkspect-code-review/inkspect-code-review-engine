@@ -250,6 +250,9 @@ impl DismissedFinding {
 /// Target-side edits since the last complete review with the same PR base.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FollowupScope {
+    /// The host verified this revision as a complete review and an ancestor of the target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incremental: bool,
     pub previous_head: String,
     #[serde(default)]
     pub previous_findings: Vec<PreviousDiagnosis>,
