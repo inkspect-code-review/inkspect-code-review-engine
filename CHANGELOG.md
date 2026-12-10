@@ -10,6 +10,7 @@ link related commits where available; do not invent released version numbers.
 ## [0.2.2](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.2.1...v0.2.2) — 2026-12-10
 
 - 2026-12-10 — Generate the PR summary, intent alignment and quality and security scores from the reviewed changes when verification removes the preliminary assessment.
+- 2026-12-10 — Preserve the verified report if the final assessment request fails or exceeds the remaining review budget.
 - 2026-12-10 — Identify truncated assessment excerpts and skip model setup when an empty-findings PR report already has scores and intent alignment.
 
 - 2026-12-10 — Use the version tag alone as the GitHub Release title.
