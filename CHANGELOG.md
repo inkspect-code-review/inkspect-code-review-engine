@@ -7,6 +7,8 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+- 2026-12-10 — Show `@inkspectbot review again` in GitHub finding comments for the standard installation.
+
 ## [0.2.0](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.1.0...v0.2.0) — 2026-12-07
 
 - 2026-12-06 — Reassess legacy dismissals against current code, keep findings backed by a new edit with their current advice and historical confirmations (by reference or exact diagnosis) with their full published advice, verify reworded continuing diagnoses by their published reference and mapped site, bound historical review context, retain findings at distinct sites, share causal ranges across batches and use full review scope when a target range cannot be verified.
