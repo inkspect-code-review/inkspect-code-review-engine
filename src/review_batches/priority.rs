@@ -758,9 +758,10 @@ pub(crate) async fn verify_single(
     diff: &DiffSummary,
     retrieved: &[Retrieved],
     reserved: u128,
+    pr: Option<(&str, &str)>,
     head: Option<&PinnedHead<'_>>,
 ) -> Result<()> {
-    if report.findings.is_empty() {
+    if report.findings.is_empty() && pr.is_none() {
         return Ok(());
     }
     crate::telemetry::record(json!({"kind":"review.plan","parts_limit":1}))?;
@@ -777,7 +778,11 @@ pub(crate) async fn verify_single(
         &mut limits,
         head,
     )
-    .await
+    .await?;
+    if let Some((title, body)) = pr {
+        super::complete_assessment(model, job, title, body, diff, report, &mut limits).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
