@@ -144,9 +144,7 @@ impl GitHub {
             .ok_or_else(|| err(Code::Publish, "no write token configured"))?;
 
         let patches = self.pr_patches(job).await?;
-        let comments: Vec<_> = findings.iter().filter_map(|finding| {
-            inline_comment(&job.run_id, finding, patches.get(&finding.location.path)?, presentation.github_findings.get(&finding.id)?)
-        }).collect();
+        let comments = inline_comments(&job.run_id, findings, presentation, &patches);
 
         let posted = comments.len();
         // The summary body is the already-rendered Markdown report (including
@@ -196,6 +194,23 @@ impl GitHub {
 
         Ok(files.into_iter().filter_map(|f| Some((f.filename, f.patch?))).collect())
     }
+}
+
+fn inline_comments(run_id: &str, findings: &[Finding], presentation: &crate::domain::Presentation, patches: &HashMap<String, String>) -> Vec<serde_json::Value> {
+    let mut comments: Vec<_> = findings.iter().filter_map(|finding| {
+        inline_comment(run_id, finding, patches.get(&finding.location.path)?, presentation.github_findings.get(&finding.id)?)
+    }).collect();
+    if let Some((_, earlier)) = comments.split_last_mut() {
+        for comment in earlier {
+            // The renderer puts the localized command in its own final paragraph.
+            if let Some((body, hint)) = comment["body"].as_str().and_then(|text| text.rsplit_once("\n\n")) {
+                if !hint.contains('\n') && hint.contains("`@") && hint.contains(" review again`") {
+                    comment["body"] = body.into();
+                }
+            }
+        }
+    }
+    comments
 }
 
 fn inline_comment(run_id: &str, finding: &Finding, patch: &str, body: &str) -> Option<serde_json::Value> {
@@ -287,6 +302,27 @@ mod tests {
         assert_eq!(comment["start_side"], "RIGHT");
         assert_eq!(comment["side"], "RIGHT");
         assert!(inline_comment("test", finding, "@@ -8,2 +8,3 @@\n keep\n-old\n+    finish();\n", body).is_none());
+    }
+
+    #[test]
+    fn only_last_publishable_finding_keeps_the_rerun_hint() {
+        let mut report = review(9, 9, Value::Null);
+        let mut second = report.findings[0].clone();
+        second.id = "second".into();
+        let mut off_diff = second.clone();
+        off_diff.id = "off-diff".into();
+        off_diff.location.path = "elsewhere.rs".into();
+        report.findings.extend([second, off_diff]);
+        crate::render::attach(&mut report);
+        let presentation = report.presentation.as_ref().unwrap();
+        let patches = HashMap::from([("src/lib.rs".into(), PATCH.into())]);
+        let comments = inline_comments("test", &report.findings, presentation, &patches);
+        assert_eq!(comments.len(), 2);
+        let first = comments[0]["body"].as_str().unwrap();
+        assert!(first.contains("Check the result"));
+        assert!(!first.contains(" review again`"));
+        assert!(comments[1]["body"].as_str().unwrap().ends_with(&presentation.github_findings["second"]));
+        assert!(presentation.github_findings["second"].contains(" review again`"));
     }
 
     #[test]
