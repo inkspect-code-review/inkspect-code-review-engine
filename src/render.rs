@@ -604,6 +604,8 @@ mod tests {
         assert!(inline.contains("**Düzeltme önerisi**") && inline.contains("**Doğrulama**"));
         assert!(inline.contains("Otomatik inceleme") && inline.contains(" review again`"));
         assert!(inline.contains("```suggestion\ncheckExpiry();\n```"));
+        assert!(!presentation.publication_labels.contains_key("check_incomplete"));
+        assert!(!presentation.publication_labels.contains_key("incomplete"));
         assert_eq!(presentation.publication_labels["continued"], "Süren bulgular");
         assert_eq!(presentation.publication_labels["check_blocking"], "⛔ Engelleyici bulgular");
         let mut legacy = serde_json::to_value(&stored).unwrap();

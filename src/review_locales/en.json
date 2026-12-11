@@ -51,7 +51,6 @@
   "input_limit": "{count} change fragment(s) exceeded the model's input limit: {paths}",
   "check_blocking": "Blocking findings",
   "check_clean": "No blocking findings",
-  "check_incomplete": "Review incomplete",
   "check_range": "Blocking severity range: {range}.",
   "followup": "The follow-up review of {revision} is complete. The latest result is in {link}.",
   "first_comment": "the first comment"

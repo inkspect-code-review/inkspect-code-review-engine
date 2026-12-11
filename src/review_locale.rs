@@ -49,7 +49,9 @@ pub struct Labels {
     pub followup: String,
     pub first_comment: String,
     pub check_clean: String,
-    pub check_incomplete: String,
+    // Older stored locales include this publication label. Discard it on read.
+    #[serde(default, rename = "check_incomplete", skip_serializing)]
+    _legacy_check_incomplete: Option<String>,
     pub check_range: String,
     pub excluded: String,
     pub discarded: String,
@@ -155,7 +157,6 @@ impl ReviewLocale {
             ("verified", &labels.verified),
             ("view_change", &labels.view_change),
             ("check_range", &labels.check_range),
-            ("incomplete", &labels.incomplete),
             ("followup", &labels.followup),
             ("first_comment", &labels.first_comment),
         ]
@@ -165,7 +166,6 @@ impl ReviewLocale {
         for (key, symbol, title) in [
             ("check_blocking", "⛔", &labels.check_blocking),
             ("check_clean", "✅", &labels.check_clean),
-            ("check_incomplete", "⚠️", &labels.check_incomplete),
         ] {
             copy.insert(key.into(), self.outcome_title(symbol, title));
         }

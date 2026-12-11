@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.2.4](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.2.3...v0.2.4) — 2026-12-11
+
+- 2026-12-11 — Remove the incomplete-check outcome from GitHub publication labels. Detailed reports retain coverage and verification notes.
+
 ## [0.2.3](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.2.2...v0.2.3) — 2026-12-11
 
 - 2026-12-11 — Keep unproven candidate findings as optional verification notes. A completed evidence check with insufficient evidence can now pass CI when the review covered the changes and found no blocking issues.
