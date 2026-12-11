@@ -542,7 +542,7 @@ async fn check(
                 let mut result = Check {
                     status,
                     evidence,
-                    reason: "checked",
+                    reason: if verdict.is_some() { "checked" } else { "invalid_verdict" },
                     sent: n,
                     missing_terms: vec![],
                     missing_fact: String::new(),
@@ -700,9 +700,14 @@ pub(super) async fn apply(
             remove.insert(f.id.clone());
         }
         if status == Status::Insufficient {
-            report.run.coverage_complete = false;
+            // A completed evidence check can leave a candidate unproven.
+            // Missing input, provider failures and interrupted lookups still limit coverage.
+            let blocking = !matches!(reason, "checked" | "no_new_evidence");
+            if blocking {
+                report.run.coverage_complete = false;
+            }
             report.verification_gaps.push(VerificationGap {
-                blocking: true,
+                blocking,
                 reason: format!(
                     "{} · {}:{}",
                     report.locale.labels().needs_evidence,

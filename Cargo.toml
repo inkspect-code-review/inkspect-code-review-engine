@@ -1,6 +1,6 @@
 [package]
 name = "inkspect-engine"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 rust-version = "1.94.1"
 description = "AI code reviews for local projects and GitHub pull requests, with your own model credentials."

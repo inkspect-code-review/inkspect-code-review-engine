@@ -1180,7 +1180,9 @@ mod tests {
                 assert_eq!(report.findings[0].evidence_ids.len(), 2);
             } else {
                 assert!(report.findings.is_empty());
-                assert!(!report.run.coverage_complete);
+                assert!(report.run.coverage_complete);
+                assert_eq!(report.verification_gaps.len(), 1);
+                assert!(!report.verification_gaps[0].blocking);
             }
         }
     }
@@ -1618,6 +1620,7 @@ mod tests {
                 let report = result.unwrap();
                 if preliminary == "confirmed" && expected_calls == 2 {
                     assert!(report.findings.is_empty());
+                    assert!(!report.run.coverage_complete);
                     assert!(report.verification_gaps.iter().any(|g| g.blocking));
                     assert_eq!(report.decision, Decision::NeedsEvidence);
                     continue;
@@ -1701,7 +1704,7 @@ mod tests {
         let job: ReviewJob = serde_json::from_str(include_str!("../examples/job.example.json")).unwrap();
         let target = job.target_revision();
         let mut page = file("page.rs","timestamp()");
-        page.hunk_text.push_str(&format!("{}\n@@ -123,0 +124 @@\n+late_edit()", " ".repeat(9000)));
+        page.hunk_text.push_str(&format!("@@ -123,0 +124 @@\n+late_edit(){}\n", " ".repeat(9000)));
         let diff = DiffSummary {files:vec![page]};
         let mut report = run_with_context(&model,&host(),&job,"Add a live page","",&diff,&[],&target,&target,None,None).await.unwrap();
         server.join().unwrap();
@@ -1711,7 +1714,11 @@ mod tests {
             assert!(body.contains(expected), "{expected}");
         }
         assert!(!body.contains("Rejected diagnosis"));
-        assert!(report.findings.is_empty() && !report.run.coverage_complete);
+        assert!(report.findings.is_empty());
+        assert!(report.run.coverage_complete, "{:?}", report.verification_gaps);
+        assert_eq!(report.decision, Decision::ReadyForReview);
+        assert_eq!(report.verification_gaps.len(), 1);
+        assert!(!report.verification_gaps[0].blocking);
     }
 
     #[tokio::test]

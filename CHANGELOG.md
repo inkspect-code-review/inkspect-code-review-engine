@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.2.3](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.2.2...v0.2.3) — 2026-12-11
+
+- 2026-12-11 — Keep unproven candidate findings as optional verification notes. A completed evidence check with insufficient evidence can now pass CI when the review covered the changes and found no blocking issues.
+
 ## [0.2.2](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.2.1...v0.2.2) — 2026-12-10
 
 - 2026-12-10 — Generate the PR summary, intent alignment and quality and security scores from the reviewed changes when verification removes the preliminary assessment.
