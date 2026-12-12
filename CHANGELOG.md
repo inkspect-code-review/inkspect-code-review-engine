@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.1](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.0...v0.3.1) — 2026-12-12
+
+- 2026-12-12 — Clarify where Agentic submissions put the review language. Accept a single sibling localization object, including one extra closing brace before it, while preserving source verification and rejecting mixed actions.
+
 ## [0.3.0](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.2.4...v0.3.0) — 2026-12-12
 
 - 2026-12-12 — Verify Agentic P0, P1 and P2 findings individually against pinned source. Preserve P3 references and replace stale summaries and scores after removing unsupported candidates.

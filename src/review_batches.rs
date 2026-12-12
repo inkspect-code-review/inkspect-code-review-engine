@@ -1223,8 +1223,11 @@ mod tests {
     async fn alternate_strategies_follow_the_protocol_and_validate_source_ids() {
         use crate::config::ReviewStrategy;
         assert_eq!(host().review_strategy, ReviewStrategy::Current);
-        for case in ["classic", "agent", "unknown", "last_turn", "duplicate", "bad_action", "bad_twice"] {
+        for case in ["classic", "agent", "localized", "unknown", "last_turn", "duplicate", "bad_action", "bad_twice"] {
             let mut cfg = host();
+            if case == "localized" {
+                cfg.review_language = crate::config::ReviewLanguage::PullRequest;
+            }
             cfg.review_strategy = if case == "classic" {
                 ReviewStrategy::Classic
             } else {
@@ -1289,8 +1292,12 @@ mod tests {
                             }
                         };
                         let answer = if case == "bad_twice" && turn == 2 { json!({"requests":[]}) } else { answer };
+                        let mut text = answer.to_string();
+                        if case == "localized" && turn == 1 {
+                            text.push_str(r#","localization":{"language":"en"}}"#);
+                        }
                         turn+=1;
-                        json!({"output":{"message":{"role":"assistant","content":[{"text":answer.to_string()}]}},
+                        json!({"output":{"message":{"role":"assistant","content":[{"text":text}]}},
                             "stopReason":"end_turn","usage":{"inputTokens":50,"outputTokens":10,"totalTokens":60}})
                     }.to_string();
                     write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
@@ -1298,7 +1305,7 @@ mod tests {
                         == match case {
                             "classic" | "last_turn" => 1,
                             "duplicate" | "bad_action" => 4,
-                            "agent" | "bad_twice" => 3,
+                            "agent" | "localized" | "bad_twice" => 3,
                             _ => 2,
                         }
                     {
@@ -1348,7 +1355,7 @@ mod tests {
                     assert_eq!(report.decision, Decision::NeedsEvidence);
                     assert!(!report.run.coverage_complete);
                 }
-                "agent" | "duplicate" | "bad_action" => {
+                "agent" | "localized" | "duplicate" | "bad_action" => {
                     assert_eq!(report.evidence.len(), 2);
                     assert_eq!(report.findings[0].location.start_line, 1);
                     assert_eq!(report.findings[0].evidence_ids.len(), 2);

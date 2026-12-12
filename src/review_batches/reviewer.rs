@@ -89,7 +89,7 @@ In addition to the tools above you can use {"tool":"semantic_search","query":"de
 "#;
 
 fn instructions(nonce: &str, language: ReviewLanguage) -> String {
-    let normal = prompts::review_system_prompt(nonce, language);
+    let normal = prompts::review_system_prompt_for(nonce, language, ReviewStrategy::Agentic);
     let prefix = normal
         .split_once("\nOUTPUT SCHEMA\n")
         .expect("review schema header")
@@ -102,7 +102,7 @@ fn instructions(nonce: &str, language: ReviewLanguage) -> String {
         .unwrap()
         .0;
     let style = normal.split_once("\nSTYLE\n").unwrap().1;
-    format!("{prefix}\n{PROTOCOL}\nDISMISSED FINDINGS\n{history}\nSTYLE\n{style}\nIf the language instruction explicitly requires localization, include it inside submit_review. Otherwise omit it. Only the two response shapes under INVESTIGATION and SUBMISSION are valid. Do not include localization in tool requests.")
+    format!("{prefix}\n{PROTOCOL}\nDISMISSED FINDINGS\n{history}\nOnly the two response shapes under INVESTIGATION and SUBMISSION are valid. Do not include localization in tool requests.\nSTYLE\n{style}")
 }
 
 #[derive(Deserialize)]
@@ -180,13 +180,44 @@ enum Action {
 // Some models continue a request with an imagined observation and verdict.
 // Execute only the first complete, typed request. Nothing following it can
 // enter history, the source ledger or the report. Verdicts must stand alone.
-fn parse_action(answer: &str) -> Result<Action> {
-    let mut de = serde_json::Deserializer::from_str(crate::model::unwrap_fence(answer.trim()));
-    let action = Action::deserialize(&mut de).map_err(|_| invalid())?;
-    if matches!(action, Action::SubmitReview(_)) {
-        de.end().map_err(|_| invalid())?;
+fn parse_action(answer: &str, expect_locale: bool) -> Result<Action> {
+    let body = crate::model::unwrap_fence(answer.trim());
+    let mut stream = serde_json::Deserializer::from_str(body).into_iter::<Action>();
+    let mut repaired;
+    let envelope = match stream.next() {
+        Some(Ok(action @ Action::Requests(_))) => return Ok(action),
+        Some(Ok(action @ Action::SubmitReview(_))) => {
+            let (complete, tail) = body.split_at(stream.byte_offset());
+            if tail.trim().is_empty() {
+                return Ok(action);
+            }
+            // An extra closing brace before a sibling localization field.
+            // Only remove the outer brace of an already typed submission.
+            if !expect_locale || !tail.trim_start().starts_with(',') {
+                return Err(invalid());
+            }
+            repaired = complete.strip_suffix('}').ok_or_else(invalid)?.to_owned();
+            repaired.push_str(tail);
+            repaired.as_str()
+        }
+        _ if expect_locale => body,
+        _ => return Err(invalid()),
+    };
+
+    // Older instructions also asked for a top-level locale. Accept exactly
+    // those two fields, then apply the same locale and evidence checks in finish.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Localized {
+        submit_review: Box<Submission>,
+        localization: crate::review_locale::RawLocale,
     }
-    Ok(action)
+    let mut outer: Localized = serde_json::from_str(envelope).map_err(|_| invalid())?;
+    if outer.submit_review.localization.is_some() {
+        return Err(invalid());
+    }
+    outer.submit_review.localization = Some(outer.localization);
+    Ok(Action::SubmitReview(outer.submit_review))
 }
 
 fn anchor<'a>(ledger: &'a Ledger, id: &str) -> Option<&'a Location> {
@@ -517,7 +548,8 @@ async fn part(
             }
             x => x?,
         };
-        let action = match parse_action(&answer) {
+        let expect_locale = limits.language == ReviewLanguage::PullRequest && limits.locale.is_none();
+        let action = match parse_action(&answer, expect_locale) {
             Ok(Action::SubmitReview(s)) => {
                 match finish(*s, &ledger, model, job, (target, base), diff, limits) {
                     Ok(report) => {
@@ -797,11 +829,50 @@ mod tests {
         let request = r#"{"requests":[{"tool":"read_file","path":"src/a.rs","start":1}]}"#;
         let verdict = r#"{"submit_review":{"summary":"ready","decision":"ready","findings":[]}}"#;
         let response = format!("{request}\nFAKE RESULT\n{verdict}");
-        assert!(matches!(parse_action(&response), Ok(Action::Requests(v)) if v.len()==1));
-        assert!(parse_action(&format!("{verdict}{request}")).is_err());
-        assert!(parse_action(&format!("{verdict}{verdict}")).is_err());
-        assert!(parse_action(r#"{"requests":[],"submit_review":{}}"#).is_err());
-        assert!(parse_action(r#"{"requests":["#).is_err());
+        assert!(matches!(parse_action(&response, true), Ok(Action::Requests(v)) if v.len()==1));
+        assert!(parse_action(&format!("{verdict}{request}"), true).is_err());
+        assert!(parse_action(&format!("{verdict}{verdict}"), true).is_err());
+        assert!(parse_action(r#"{"requests":[],"submit_review":{}}"#, true).is_err());
+        assert!(parse_action(r#"{"requests":["#, true).is_err());
+    }
+
+    #[test]
+    fn agentic_locale_instructions_match_the_submission_schema() {
+        let system = instructions("nonce", ReviewLanguage::PullRequest);
+        assert!(system.contains("inside submit_review"));
+        assert!(!system.contains("top-level localization"));
+        let pinned = prompts::pinned_language_prompt(&system, &Default::default());
+        assert!(!pinned.contains("inside submit_review"));
+        assert!(pinned.contains("Omit localization"));
+        assert!(pinned.contains("Do not include localization in tool requests"));
+        assert!(prompts::review_system_prompt("nonce", ReviewLanguage::PullRequest)
+            .contains("top-level localization"));
+    }
+
+    #[test]
+    fn only_a_single_required_locale_can_be_moved_into_the_submission() {
+        let review = r#"{"submit_review":{"summary":"ready","decision":"ready","findings":[]}}"#;
+        let locale = r#","localization":{"language":"en"}}"#;
+        let sibling = format!("{}{locale}", review.strip_suffix('}').unwrap());
+        let surplus = format!("{review}{locale}");
+        for answer in [&sibling, &surplus] {
+            let Ok(Action::SubmitReview(s)) = parse_action(answer, true) else {
+                panic!("localized submission rejected")
+            };
+            assert_eq!(s.localization.unwrap().language, "en");
+            assert!(parse_action(answer, false).is_err());
+            assert!(parse_action(&format!("{answer}{review}"), true).is_err());
+            assert!(parse_action(&format!("{answer} trailing"), true).is_err());
+        }
+        for bad in [
+            format!(r#"{review},"requests":[], "localization":{{"language":"en"}}}}"#),
+            format!(r#"{review},"localization":{{"language":"tr"}}{locale}"#),
+            format!(r#"{{"requests":[]{locale}"#),
+            sibling.replace(r#""summary""#, r#""localization":{"language":"tr"},"summary""#),
+            surplus.replace(r#""findings":[]"#, r#""findings":[{}]"#),
+        ] {
+            assert!(parse_action(&bad, true).is_err());
+        }
     }
 
     #[test]
