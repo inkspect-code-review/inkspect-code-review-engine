@@ -179,7 +179,8 @@ fn causal_location(diff: &DiffSummary, cause: &crate::model::ChangeEvidence) -> 
 }
 
 /// An explanation of a deduction must survive sanitization. PR deductions
-/// additionally identify a concrete edit, and security deductions a finding.
+/// must point to a finding on a visible edit. Verification invalidates both
+/// scores whenever any candidate is removed.
 pub(super) fn checked_scores(
     raw: crate::model::RawScores,
     findings: &[Finding],
@@ -195,37 +196,86 @@ pub(super) fn checked_scores(
             None
         };
         let mut rationale = sanitize_text(&s.rationale, 400);
-        let mut to_improve = sanitize_text(&s.to_improve, 500);
         if !(1..=5).contains(&s.score) {
             return reject("score_range");
         }
         if rationale.trim().is_empty() {
             return reject("missing_rationale");
         }
-        if s.score == 5 {
-            to_improve.clear();
-        } else {
-            if to_improve.trim().is_empty() {
-                return reject("missing_improvement");
-            }
-            if require_basis {
-                let Some(basis) = s.basis else {
-                    return reject("missing_score_location");
-                };
-                let line = basis.line;
-                let path = basis.path;
+        let mut to_improve = String::new();
+        if s.score < 5 {
+            use crate::model::{Improvement, LocatedImprovement};
+            let grouped = matches!(&s.to_improve, Improvement::Located(_)) && !security;
+            let items = match s.to_improve {
+                Improvement::Text(note) if !require_basis => {
+                    to_improve = sanitize_text(&note, 500);
+                    if to_improve.trim().is_empty() {
+                        return reject("missing_improvement");
+                    }
+                    Vec::new()
+                }
+                Improvement::Text(note) => {
+                    let Some(basis) = s.basis else {
+                        return reject("missing_score_location");
+                    };
+                    vec![LocatedImprovement { note, basis }]
+                }
+                Improvement::Located(items) => {
+                    if s.basis.is_some() || !(1..=12).contains(&items.len()) {
+                        return reject("invalid_improvement_list");
+                    }
+                    items
+                }
+            };
+            let mut linked = std::collections::BTreeMap::new();
+            for item in items {
+                let note = sanitize_text(&item.note, 500);
+                if note.trim().is_empty() {
+                    return reject("missing_improvement");
+                }
+                let crate::model::ScoreBasis { path, line } = item.basis;
                 if line == 0 || !visible(&path, line) {
                     return reject("score_location_outside_excerpt");
                 }
-                if security
-                    && !findings.iter().any(|f| {
-                        f.location.path == path
-                            && (f.location.start_line..=f.location.end_line).contains(&line)
-                    })
-                {
-                    return reject("security_without_finding");
+                let mut matches: Vec<_> = findings.iter().filter(|f| {
+                    f.location.path == path
+                        && (f.location.start_line..=f.location.end_line).contains(&line)
+                }).collect();
+                if matches.is_empty() {
+                    return reject(if security { "security_without_finding" } else { "quality_without_finding" });
                 }
-                rationale = sanitize_text(&format!("{rationale} ({path}:{line})"), 600);
+                // A location can cover several findings. Prefer an exact
+                // remedy. Otherwise describe the supported quality issues
+                // together, without guessing which one is a security issue.
+                if matches.len() > 1 {
+                    let exact: Vec<_> = matches.iter().copied()
+                        .filter(|f| sanitize_text(&f.suggestion, 500) == note).collect();
+                    if exact.len() == 1 {
+                        matches = exact;
+                    } else if !grouped {
+                        return reject("ambiguous_score_finding");
+                    }
+                }
+                for finding in matches {
+                    linked.entry(&finding.id).or_insert((finding, line));
+                }
+            }
+            // Only reuse the published findings. The assessment cannot add
+            // a new diagnosis or an unchecked remedy at a valid location.
+            if !linked.is_empty() {
+                let mut reasons = Vec::new();
+                let mut remedies = Vec::new();
+                for (f, line) in linked.values() {
+                    let reason = sanitize_text(if linked.len() == 1 { &f.reason } else { &f.title }, 400);
+                    let remedy = sanitize_text(&f.suggestion, 500);
+                    if reason.trim().is_empty() || remedy.trim().is_empty() {
+                        return reject("incomplete_score_finding");
+                    }
+                    reasons.push(format!("{reason} ({}:{line})", f.location.path));
+                    remedies.push(remedy);
+                }
+                rationale = sanitize_text(&reasons.join(" · "), 600);
+                to_improve = sanitize_text(&remedies.join(" "), 500);
             }
         }
         Some(crate::domain::Score {

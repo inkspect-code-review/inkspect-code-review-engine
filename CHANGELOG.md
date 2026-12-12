@@ -7,6 +7,14 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.3](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.2...v0.3.3) — 2026-12-12
+
+- 2026-12-12 — Accept a single final JSON-fenced review after introductory prose. Reject competing payloads and trailing text without retrying the model.
+- 2026-12-12 — Consolidate repeated verified diagnoses on overlapping changed lines before scoring and publication. Keep the higher priority and preserve distinct problems at the same location.
+- 2026-12-12 — Accept structured lists of score improvements when each item points to a retained finding on a visible edit. Keep the report format unchanged.
+- 2026-12-12 — Tie PR score deductions to actionable findings at the cited edit. Independently check Agentic P3 suggestions once and drop unsupported suggestions without a coverage warning.
+- 2026-12-12 — Keep the GitHub overview distinct from the findings section on partial reviews. Avoid repeating finding titles when no descriptive assessment is available.
+
 ## [0.3.2](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.1...v0.3.2) — 2026-12-12
 
 - 2026-12-12 — Search locally available files in partial clones without fetching the entire tree. Distinguish incomplete evidence searches from Git failures and record sanitized diagnostics.

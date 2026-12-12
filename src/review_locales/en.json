@@ -22,6 +22,7 @@
   "task": "Task",
   "incomplete": "Coverage is incomplete; some areas could not be fully reviewed.",
   "none": "No findings on the changed lines.",
+  "review_summary": "Review summary",
   "findings": "Findings",
   "location": "Location",
   "reason": "Reason",

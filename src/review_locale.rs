@@ -31,6 +31,9 @@ pub struct Labels {
     pub task: String,
     pub incomplete: String,
     pub none: String,
+    // Older localized reports predate the separate GitHub overview heading.
+    #[serde(default = "legacy_summary_title")]
+    pub review_summary: String,
     pub findings: String,
     pub location: String,
     pub reason: String,
@@ -66,6 +69,10 @@ pub struct Labels {
     pub more: String,
     pub cross_file: String,
     pub input_limit: String,
+}
+
+fn legacy_summary_title() -> String {
+    "Inkspect".into()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -275,6 +282,10 @@ mod tests {
     #[test]
     fn custom_catalog_requires_plain_text_and_the_exact_placeholders() {
         let mut labels: serde_json::Value = serde_json::from_str(ENGLISH_CATALOG).unwrap();
+        labels.as_object_mut().unwrap().remove("review_summary");
+        let old: ReviewLocale = serde_json::from_value(json!({"language":"fr", "labels":labels})).unwrap();
+        assert_eq!(old.labels().review_summary, "Inkspect");
+        labels["review_summary"] = json!("Résumé de la revue");
         labels["fix"] = json!("Correction proposée");
         labels["needs_changes"] = json!("Des changements sont nécessaires");
         let read = |catalog: &serde_json::Value| {

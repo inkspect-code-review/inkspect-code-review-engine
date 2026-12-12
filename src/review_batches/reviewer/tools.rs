@@ -216,7 +216,6 @@ impl Repository<'_> {
         report: &crate::domain::Report,
         config: &crate::config::RetrievalConfig,
     ) -> Vec<Retrieved> {
-        use crate::domain::Severity;
         let locations: HashMap<_, _> = report
             .evidence
             .iter()
@@ -226,11 +225,7 @@ impl Repository<'_> {
         let mut seen = HashSet::new();
         let mut remaining = config.content_bytes;
         let mut sources = Vec::new();
-        for f in report
-            .findings
-            .iter()
-            .filter(|f| f.severity != Severity::Low)
-        {
+        for f in &report.findings {
             for id in &f.evidence_ids {
                 if remaining == 0 || seen.len() >= config.max_files {
                     return sources;

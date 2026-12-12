@@ -121,9 +121,30 @@ pub struct RawScore {
     #[serde(default)]
     pub rationale: String,
     #[serde(default)]
-    pub to_improve: String,
+    pub to_improve: Improvement,
     #[serde(default)]
     pub basis: Option<ScoreBasis>,
+}
+
+/// Some final assessments put a separate basis on each improvement.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Improvement {
+    Text(String),
+    Located(Vec<LocatedImprovement>),
+}
+
+impl Default for Improvement {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocatedImprovement {
+    pub note: String,
+    pub basis: ScoreBasis,
 }
 
 #[derive(Debug, Deserialize)]
@@ -451,6 +472,18 @@ pub fn parse_review(text: &str) -> Result<RawReview> {
     if let Ok(review) = serde_json::from_str::<RawReview>(body) {
         return Ok(review);
     }
+    // A follow-up can include an explanation before the final fenced review.
+    // Never choose between payloads or combine this with a structural repair.
+    if let Some((intro, rest)) = raw.split_once("\n```json\n") {
+        if !intro.contains(['{', '}', '[', ']']) && !intro.contains("```") && !intro.contains("~~~") {
+            let json = rest.strip_suffix("\n```").ok_or_else(invalid)?;
+            let review = serde_json::from_str::<RawReview>(json).map_err(|_| invalid())?;
+            crate::telemetry::record(serde_json::json!({
+                "kind":"review.response_repaired","reason":"review_preamble","count":1
+            }))?;
+            return Ok(review);
+        }
+    }
     let (fixed, count) = repair_fix_boundary(body).ok_or_else(invalid)?;
     let review = serde_json::from_str::<RawReview>(&fixed).map_err(|_| invalid())?;
     crate::telemetry::record(serde_json::json!({
@@ -646,6 +679,28 @@ mod tests {
         let fenced =
             "```json\n{\"summary\":\"s\",\"decision\":\"ready_for_human\",\"findings\":[]}\n```";
         assert!(parse_review(fenced).is_ok());
+    }
+
+    #[test]
+    fn reads_only_one_terminal_fenced_review_after_prose() {
+        let body = r#"{"summary":"Updated","decision":"ready_for_human","findings":[],"resolved_findings":[{"thread":"t","path":"lib.rs","line":3,"explanation":"Handled"}],"localization":{"language":"en"}}"#;
+        let framed = format!("Notes about the new commit.\n\n```json\n{body}\n```");
+        let review = parse_review(&framed).unwrap();
+        assert_eq!(review.resolved_findings[0].thread, "t");
+        for bad in [
+            format!("{body}\n{framed}"),
+            format!("[]\n{framed}"),
+            format!("```text\nfirst\n```\n{framed}"),
+            format!("{framed}\n{framed}"),
+            format!("{framed} trailing"),
+            format!("Notes\n{body}"),
+            framed.replace(body, &format!("{body}{body}")),
+            framed.replace("\"summary\"", "\"unexpected\""),
+            framed.replace("\"findings\":[]", "\"findings\":[{}]"),
+            framed.trim_end_matches('`').to_owned(),
+        ] {
+            assert!(parse_review(&bad).is_err());
+        }
     }
 
     #[test]

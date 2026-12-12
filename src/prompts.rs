@@ -33,7 +33,7 @@ use serde_json::json;
 
 /// Prompt version tag, retained for provenance/audit.
 #[allow(dead_code)]
-pub const PROMPT_VERSION: &str = "rust-review-single-v7";
+pub const PROMPT_VERSION: &str = "rust-review-single-v8";
 
 /// The fixed system prompt. It is a constant: no untrusted text is ever
 /// formatted into it. `{NONCE}` is replaced with the per-call random boundary
@@ -140,7 +140,7 @@ SCORES
 "scores" rates the CHANGED code only. Each dimension has an integer "score" from 1 (poor) to 5 (excellent), a "rationale" (why that score, grounded in the changed code), and "to_improve" (what would raise it to 5/5). The dimensions:
   - code_quality: clarity, structure, naming, tests, and maintainability of the changed lines.
   - security: absence of security problems introduced by the change (5 = no concerns; lower when the change adds risk such as injection, missing authz, unsafe input handling, or secret exposure).
-Base the scores on the changed code you can see, not on author claims. When a score is below 5, "rationale" must say specifically what cost points and "to_improve" must give a concrete, actionable instruction (phrased so a developer or a coding agent could apply it directly). For every deduction include basis: {path, line} pointing to an added target line in the supplied diff. Use the repository-relative path and absolute 1-based line number. A maintainability or testing improvement may lower quality without being a defect. Every security deduction must identify a concrete finding at that location. Report any such defect in findings. Never deduct for missing context. When a score is 5, omit basis and set "to_improve" to an empty string.
+Base the scores on the changed code you can see, not on author claims. When a score is below 5, "rationale" must say specifically what cost points and "to_improve" must give a concrete, actionable instruction (phrased so a developer or a coding agent could apply it directly). For every deduction include basis: {path, line} pointing to an added target line in the supplied diff. Use the repository-relative path and absolute 1-based line number. Every deduction must match a finding at that location. Copy its suggestion into to_improve. Report a material, source-supported maintainability or testing improvement as a nonblocking P3 finding with a concrete consequence and check. Omit preferences and speculative risks. Only a security defect can lower security. Score 5 for a dimension without a supported deduction. Never deduct for missing context. When a score is 5, omit basis and set "to_improve" to an empty string.
 
 DECISION
 "decision" is one of: "needs_changes" (a non-trivial finding should be addressed before accepting), "needs_evidence" (the change may be fine but cannot be confirmed from source alone), or "ready" (no blocking concern found in the changed lines). Do not assume the next reviewer is a human.

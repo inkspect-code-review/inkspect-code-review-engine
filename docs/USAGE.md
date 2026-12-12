@@ -202,7 +202,7 @@ default to `current`. The two experimental strategies require
 |---|---|
 | `current` | Standard pipeline with optional focus passes, independent verification and final assessment when needed. |
 | `classic` | One model call per fitting diff, with retrieved context and deterministic validation. This is a new baseline using the current prompt and report format. |
-| `agentic` | One reviewer per fitting diff. It requests evidence and proposes findings. A fresh call checks each change-requesting finding before publication. |
+| `agentic` | One reviewer per fitting diff. It requests evidence and proposes findings. A fresh call checks each candidate, including nonblocking suggestions, before publication. |
 
 Both experiments keep the normal exclusions, repository rules and any required
 index preparation. When using the eager retrieval path, an explicitly
@@ -255,25 +255,39 @@ own fresh request to the configured review model. The verifier sees the
 candidate title, reason and location alongside numbered source excerpts.
 It receives no reviewer transcript or suggested fix. When available,
 head locations cited by the reviewer are read again at the pinned revision.
-Base reads cannot serve as current head evidence. P3 comments keep their
-source references and remain nonblocking without a separate model check.
+Base reads cannot serve as current head evidence.
+
+A P3 suggestion gets one independent check under the same spending limits.
+This check also sees the proposed remedy. It requires a concrete consequence
+and verifies the supporting lines. An unsupported P3 is dropped without
+a second verification call or a coverage warning. A confirmed P3 can explain
+a quality deduction and appears alongside other inline review comments when
+GitHub can anchor it. It does not request changes in the engine decision.
 
 The verifier looks for counterexamples and must support the trigger and
 decisive premise with exact source lines, including the changed location.
 For a disputed external contract it must cite evidence separate from the
 call site. One follow-up may repair a citation or supply newly found source.
-Initial excerpt selection targets 20,000 bytes for P2 and 32,000 for P0/P1.
+Initial excerpt selection targets 12,000 bytes for P3, 20,000 for P2 and 32,000 for P0/P1.
 All requests share the review budget and host request limits.
 
 Only confirmed candidates survive these checks. A contradiction removes the
 candidate. Insufficient evidence creates a verification gap instead of a
-finding. Missing inputs, unavailable verification or an exhausted budget
+finding for P0 through P2. Missing inputs, unavailable verification or an exhausted budget
 can leave coverage incomplete. An unresolved citation on P0/P1 also blocks a
 clean decision. If a candidate is removed, the engine discards stale prose,
-alignment and scores. With complete coverage it requests a new assessment
-limited to the remaining findings. Unavailable replacement scores stay blank.
+alignment and scores. It can request a new assessment of the visible changes
+even with incomplete coverage. Only surviving findings can lower a score.
+Unavailable replacement scores stay blank.
 Inspect `review.agentic_verification` and `review.finding_verified` alongside
 `model.usage` for counts and individual outcomes.
+
+After verification the engine compares overlapping findings from the same
+revision. It checks for shared source evidence, similar diagnoses and similar
+remedies. Matching candidates retain the higher severity and, at equal severity,
+the wider location. The journal records the number removed in
+`review.duplicates_removed`. This comparison uses no model requests.
+The final assessment sees the remaining findings.
 
 ### PR vector reuse and on-demand search
 
@@ -666,8 +680,9 @@ pinned head, respecting file exclusions. Search hints are private and are
 omitted from the report.
 
 The engine can remove a surplus closing brace after a complete code fix
-before verification or the end of a finding. It can also read one final JSON verdict
-after introductory text. Both recoveries run locally, retain strict schema and
+before verification or the end of a finding. After introductory text it can
+read a single final JSON verdict or a single review in a terminal Markdown
+JSON fence. These recoveries run locally, retain strict schema and
 source checks, and emit a `review.response_repaired` event. They require no
 additional model request.
 
@@ -694,9 +709,16 @@ and `review.score_rejected` when applicable. Count `model.started` events with
 phase `priority_verification` and match `model.usage` by `id` within one run
 to measure token use. A planned recheck can stop before inference.
 
-A PR quality deduction can describe a specific improvement without a blocking
-defect. A security deduction must also point to a finding at the cited line.
-Deductions need a visible added line, a rationale and a suggested improvement.
+Each PR deduction requires a finding on the cited added line. A concrete P3
+improvement can lower code quality. Security deductions require a security
+finding. The report uses the finding's reason and suggestion for the deduction.
+A final assessment can also supply up to twelve separate improvements, each
+with a note and its own location. Every cited edit must pass validation.
+A single suggestion at an overlapping location must identify one remedy.
+A list of quality improvements can refer to a group of overlapping findings.
+Only retained findings supply the public reasons and suggestions.
+A score of 5 means there was no supported deduction in
+the reviewed changes. Check coverage separately.
 If the score pair cannot be validated after assessment, the report can omit
 scores while retaining the verified findings.
 

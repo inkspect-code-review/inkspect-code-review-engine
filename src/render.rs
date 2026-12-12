@@ -161,13 +161,27 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
     let title = if no_findings_title {
         headline(Decision::ReadyForReview, &report.locale)
     } else if findings_only && report.decision == Decision::NeedsEvidence {
-        labels.findings.clone()
+        labels.review_summary.clone()
     } else {
         headline(report.decision, &report.locale)
     };
     b.push_str(&format!("## {title}\n\n"));
     b.push_str(&format!("{}: {}\n\n", if report.run.target.provider == "local" {&labels.snapshot} else {&labels.commit}, md(&report.run.target.revision_id)));
-    if !findings_only || (report.summary.trim() != title && report.summary.trim() != labels.needs_evidence && report.summary.trim() != labels.none) {
+    // Verification can retract the original prose. If only the surviving
+    // titles remain, show their distribution instead of repeating them above
+    // the linked findings. Never synthesize scores or a change description.
+    let titles_only = findings_only && !omitted_findings && !report.findings.is_empty()
+        && report.summary.trim() == report.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>().join(". ");
+    if titles_only {
+        let counts = [Severity::Critical, Severity::High, Severity::Medium, Severity::Low]
+            .into_iter()
+            .filter_map(|severity| {
+                let count = report.findings.iter().filter(|f| f.severity == severity).count();
+                (count > 0).then(|| format!("{} × {count}", severity_label(severity)))
+            })
+            .collect::<Vec<_>>();
+        b.push_str(&format!("{}\n\n", counts.join(" · ")));
+    } else if !findings_only || (report.summary.trim() != title && report.summary.trim() != labels.needs_evidence && report.summary.trim() != labels.none) {
         b.push_str(&md(&report.summary));
         b.push_str("\n\n");
     }
@@ -635,6 +649,43 @@ mod tests {
         assert!(body.starts_with("## Belge güncellemesi") && body.contains("3/3") && body.contains(".inkspectignore"));
         assert!(!body.contains("No findings") && !body.contains("Reviewed by"));
         assert_eq!(report.locale.publication_labels()["check_clean"], "∅");
+    }
+
+    #[test]
+    fn partial_github_report_leads_with_the_summary_and_lists_findings_once() {
+        let mut report = sample_report();
+        report.run.target.provider = "github".into();
+        report.decision = Decision::NeedsEvidence;
+        report.run.coverage_complete = false;
+        report.findings.push(Finding {
+            evidence_terms: vec![], replacement_lines: None, id: "F-1".into(),
+            title: "Duplicated limit".into(), severity: Severity::Low,
+            reason: "Limits must stay in sync.".into(), suggestion: "Share one constant.".into(),
+            verification: "Check both limits.".into(), advisory: None, rule_source: None,
+            revision: report.run.target.clone(),
+            location: Location { path: "limits.rs".into(), start_line: 1, end_line: 1 },
+            evidence_ids: vec![],
+        });
+        report.diagram = Some(serde_json::from_value(serde_json::json!({
+            "title":"Limit flow","view":"current","nodes":[{"id":"a","label":"Apply"}],"edges":[]
+        })).unwrap());
+        attach(&mut report);
+        let body = &report.presentation.as_ref().unwrap().github_summary;
+        assert!(body.starts_with("## Review summary\n"));
+        let mut tail = body.as_str();
+        for part in ["A change that does X and Y.", "### Scores", "4/5", "```mermaid", "### Findings", "#### P3"] {
+            tail = tail.split_once(part).unwrap_or_else(|| panic!("missing {part}")).1;
+        }
+        report.summary = report.findings[0].title.clone();
+        report.scores = None;
+        report.diagram = None;
+        report.change_alignment = None;
+        attach(&mut report);
+        let p = report.presentation.unwrap();
+        assert!(p.github_summary.starts_with("## Review summary\n"));
+        assert!(p.github_summary.contains("P3 × 1"));
+        assert_eq!(p.github_summary.matches("Duplicated limit").count(), 1);
+        assert!(p.markdown.contains("Needs verification"));
     }
 
     #[test]

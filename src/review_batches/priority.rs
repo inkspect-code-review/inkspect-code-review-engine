@@ -1,4 +1,5 @@
 //! Evidence check after all discovery passes, before rendering or publishing.
+mod duplicates;
 pub(super) mod lookup;
 use super::{hunk_fragments, RequestLimits};
 use crate::{
@@ -651,7 +652,9 @@ async fn check(
     retry: Option<&Check>,
 ) -> Result<Check> {
     let agentic = limits.borrow().agentic_verification;
-    let instructions = if agentic {
+    let instructions = if f.severity == Severity::Low {
+        format!("{INSTRUCTIONS}\nThis P3 candidate proposes a nonblocking improvement. Require an observable maintenance or testing cost grounded in the changed source and a specific remedy that addresses it. Verify the suggestion independently. Cite the changed action as trigger and the evidence of cost as premise. Reject preferences, generic hardening, inferred absence of tests, and hypothetical compatibility requirements. Use insufficient if the cost or remedy cannot be established.")
+    } else if agentic {
         format!("{INSTRUCTIONS}\nThis finding would affect the merge decision. Only confirm an observable defect introduced by this change. Look for a guard, caller, default or recovery path that prevents the claimed effect. A code smell, naming collision, hypothetical failure, or repeated assertion is insufficient. Validate the full claim including impact. For external behavior, cite a separate source for the contract. If the excerpts lack a decisive fact, use insufficient.")
     } else {
         INSTRUCTIONS.to_owned()
@@ -661,6 +664,9 @@ async fn check(
     while n >= minimum_sources {
         let numbered: Vec<_> = sources[..n].iter().enumerate().map(|(index,s)| json!({"source":index,"path":s.path,"start_line":s.start_line,"end_line":s.end_line,"content":s.content})).collect();
         let mut input = json!({"candidate":{"title":f.title,"reason":f.reason,"location":f.location},"sources":numbered});
+        if f.severity == Severity::Low {
+            input["candidate"]["suggestion"] = json!(f.suggestion);
+        }
         if let Some(first) = retry {
             if let Some(reason) = first.citation_error {
                 input["citation_error"] = json!(reason);
@@ -725,27 +731,13 @@ pub(super) async fn apply(
 ) -> Result<()> {
     let mut remove = HashSet::new();
     let agentic = limits.agentic_verification;
-    // Keep low-severity notes and their original source IDs outside the
-    // verifier. Every finding that can request changes gets its own decision.
-    let should_check = |f: &Finding| !agentic || f.severity != Severity::Low;
-    let candidates: Vec<_> = report.findings.iter().filter(|f| should_check(f)).collect();
+    let candidates: Vec<_> = report.findings.iter().collect();
     if candidates.is_empty() {
         return Ok(());
     }
     let pool = EvidencePool::new(diff, retrieved, scoped, &host.retrieval);
     let lines = pool.lines();
-    let retained: HashSet<_> = report
-        .findings
-        .iter()
-        .filter(|f| !should_check(f))
-        .flat_map(|f| f.evidence_ids.iter())
-        .collect();
-    let mut records: std::collections::BTreeMap<_, _> = report
-        .evidence
-        .iter()
-        .filter(|e| retained.contains(&e.id))
-        .map(|e| (e.id.clone(), e.clone()))
-        .collect();
+    let mut records = std::collections::BTreeMap::new();
     let references: HashMap<_, _> = report
         .evidence
         .iter()
@@ -813,6 +805,7 @@ pub(super) async fn apply(
         let mut bytes = 0;
         let limit = if agentic {
             match f.severity {
+                Severity::Low => 12_000,
                 Severity::Medium => 20_000,
                 _ => 32_000,
             }
@@ -852,7 +845,10 @@ pub(super) async fn apply(
                 .await
             }
         };
-        if let Ok(first) = &mut checked {
+        // An optional Agentic suggestion gets one bounded check. Never spend
+        // a second call repairing a P3 or turn it into a coverage blocker.
+        let optional = agentic && f.severity == Severity::Low;
+        if let Some(first) = checked.as_mut().ok().filter(|_| !optional) {
             // A completed but mechanically invalid citation gets at most one
             // new evaluation. Never replay ambiguous provider failures.
             if let Some(reason) = first.citation_error {
@@ -953,7 +949,7 @@ pub(super) async fn apply(
             }
             Err(e) => return Err(e),
         };
-        Ok((status, evidence, reason, blocking))
+        Ok((status, evidence, reason, blocking && !optional))
     };
     let mut outcomes = Vec::new();
     // Bound prepared excerpts in memory. Keep hard budget admission in
@@ -968,11 +964,11 @@ pub(super) async fn apply(
         let mut shared: Vec<Option<Result<Check>>> = (0..chunk.len()).map(|_| None).collect();
         if !agentic && model.provider() == "bedrock" && host.model_max_output_tokens >= 2048 {
             for i in 0..chunk.len() {
-                if shared[i].is_some() {
+                if shared[i].is_some() || chunk[i].severity == Severity::Low {
                     continue;
                 }
                 for j in i + 1..chunk.len() {
-                    if shared[j].is_some() {
+                    if shared[j].is_some() || chunk[j].severity == Severity::Low {
                         continue;
                     }
                     let Some(pair) = paired::Pair::new(&prepared[i].1, &prepared[j].1) else {
@@ -1016,7 +1012,6 @@ pub(super) async fn apply(
     for (f, (status, evidence, reason, blocking)) in report
         .findings
         .iter_mut()
-        .filter(|f| should_check(f))
         .zip(outcomes)
     {
         f.evidence_ids.clear();
@@ -1039,7 +1034,7 @@ pub(super) async fn apply(
         if status != Status::Confirmed {
             remove.insert(f.id.clone());
         }
-        if status == Status::Insufficient {
+        if status == Status::Insufficient && !(agentic && f.severity == Severity::Low) {
             // A completed evidence check can leave a candidate unproven.
             // Missing input, provider failures and interrupted lookups still limit coverage.
             if blocking {
@@ -1056,6 +1051,14 @@ pub(super) async fn apply(
                 ),
             });
         }
+    }
+    let rejected = remove.len();
+    duplicates::remove_repeats(&report.findings, &records, &mut remove);
+    if remove.len() > rejected {
+        crate::telemetry::record(json!({"kind":"review.duplicates_removed","count":remove.len()-rejected}))?;
+        let used: HashSet<_> = report.findings.iter()
+            .filter(|f| !remove.contains(&f.id)).flat_map(|f| &f.evidence_ids).collect();
+        records.retain(|id, _| used.contains(id));
     }
     report.evidence = records.into_values().collect();
     if !remove.is_empty() {
