@@ -7,6 +7,12 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.2](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.1...v0.3.2) — 2026-12-12
+
+- 2026-12-12 — Search locally available files in partial clones without fetching the entire tree. Distinguish incomplete evidence searches from Git failures and record sanitized diagnostics.
+
+- 2026-12-12 — Restore validated behavior diagrams in Agentic submissions. Refresh missing scores and PR summaries from bounded diff excerpts after verification, preserving coverage gaps and excluding rejected findings.
+
 ## [0.3.1](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.0...v0.3.1) — 2026-12-12
 
 - 2026-12-12 — Clarify where Agentic submissions put the review language. Accept a single sibling localization object, including one extra closing brace before it, while preserving source verification and rejecting mixed actions.

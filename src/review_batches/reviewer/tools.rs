@@ -406,6 +406,7 @@ impl Repository<'_> {
         if results.len() < 2 && !matches!(tool, RelatedCode { .. }) {
             if let Some(h) = self.head {
                 if let Ok(paths) = self.lookup.paths_for(h, &self.job.head_sha, query).await {
+                    partial = self.lookup.partial();
                     for p in paths
                         .get()?
                         .iter()

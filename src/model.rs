@@ -63,8 +63,8 @@ pub struct RawCodeFix {
     pub replacement: Vec<String>,
 }
 
-// A malformed optional edit must not discard an otherwise valid finding.
-fn optional_field<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(de: D) -> std::result::Result<Option<T>, D::Error> {
+// Malformed optional presentation data must not discard an otherwise valid review.
+pub(crate) fn optional_field<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(de: D) -> std::result::Result<Option<T>, D::Error> {
     let value = serde_json::Value::deserialize(de)?;
     Ok(serde_json::from_value(value).ok())
 }
@@ -166,7 +166,7 @@ pub struct RawReview {
     pub findings: Vec<RawFinding>,
     #[serde(default)]
     pub resolved_findings: Vec<crate::domain::FindingResolution>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_field")]
     pub diagram: Option<RawDiagram>,
 }
 

@@ -1,12 +1,15 @@
 //! Bounded literal searches for discovery hints and unresolved evidence.
 use super::{Location, PinnedHead, Retrieved};
 use crate::{config::RetrievalConfig, error::Result, retrieval::indexer};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::sync::{Mutex, OnceCell};
 
 #[derive(Default)]
 pub(in crate::review_batches) struct Lookup {
-    paths: OnceCell<Vec<String>>,
+    paths: OnceCell<(Vec<String>, bool)>,
     hits: Mutex<HashMap<String, Arc<OnceCell<Vec<String>>>>>,
 }
 
@@ -29,6 +32,10 @@ pub(super) fn literals(terms: &[String]) -> Vec<&str> {
 }
 
 impl Lookup {
+    pub(in crate::review_batches) fn partial(&self) -> bool {
+        self.paths.get().is_some_and(|(_, partial)| *partial)
+    }
+
     pub(in crate::review_batches) async fn paths_for(
         &self,
         head: &PinnedHead<'_>,
@@ -43,20 +50,35 @@ impl Lookup {
             .or_default()
             .clone();
         hits.get_or_try_init(|| async {
-            let allowed = self
+            let (allowed, _) = self
                 .paths
                 .get_or_try_init(|| async {
-                    Ok::<_, crate::error::EngineError>(
-                        indexer::list_blobs(head.dir, sha, head.token)
-                            .await?
-                            .into_iter()
-                            .map(|(path, _)| path)
-                            .filter(|p| {
-                                indexer::eligible(p)
-                                    && !head.policy.is_some_and(|policy| policy.excluded(p))
-                            })
-                            .collect::<Vec<_>>(),
-                    )
+                    // A reused index does not populate the partial clone. Git grep
+                    // can abort a whole batch on a single unfetched blob. Walk
+                    // only this tree, omitting promised objects, never history.
+                    let objects = crate::git::index_git(
+                        head.dir,
+                        &["rev-list", "--objects", "--no-object-names", "--no-walk",
+                          "--missing=allow-promisor", &format!("{sha}^{{tree}}")],
+                        head.token,
+                    ).await?;
+                    let available: HashSet<_> = objects.split(|b| *b == b'\n').collect();
+                    let mut paths = Vec::new();
+                    let mut skipped = 0usize;
+                    for (path, oid) in indexer::list_blobs(head.dir, sha, head.token).await? {
+                        if !indexer::eligible(&path) || head.policy.is_some_and(|policy| policy.excluded(&path)) {
+                            continue;
+                        }
+                        if available.contains(oid.as_bytes()) {
+                            paths.push(path);
+                        } else {
+                            skipped += 1;
+                        }
+                    }
+                    if skipped > 0 {
+                        crate::telemetry::record(serde_json::json!({"kind":"review.partial_lookup","available":paths.len(),"skipped":skipped}))?;
+                    }
+                    Ok::<_, crate::error::EngineError>((paths, skipped > 0))
                 })
                 .await?;
             let mut found = Vec::new();
@@ -294,6 +316,79 @@ mod tests {
             .await
             .unwrap();
         assert!(repeated.is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_clone_keeps_local_hits_without_fetching_missing_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let r = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(r.status.success(), "fixture command failed: {args:?}");
+            r.stdout
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "uploadpack.allowFilter", "true"]);
+        std::fs::write(dir.path().join("cached.rs"), "local_hit").unwrap();
+        std::fs::write(dir.path().join("remote.rs"), "remote_hit").unwrap();
+        git(&["add", "cached.rs", "remote.rs"]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ]);
+        git(&[
+            "clone",
+            "-q",
+            "--no-local",
+            "--filter=blob:none",
+            "--no-checkout",
+            ".",
+            "partial",
+        ]);
+        git(&["-C", "partial", "cat-file", "blob", "HEAD:cached.rs"]);
+        let sha = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
+        let repo = dir.path().join("partial");
+        let head = PinnedHead {
+            dir: &repo,
+            token: "",
+            policy: None,
+        };
+        let lookup = Lookup::default();
+        let hits = lookup
+            .search(
+                &["local_hit".into(), "remote_hit".into()],
+                &[],
+                &[],
+                Some(&head),
+                sha.trim(),
+                &RetrievalConfig::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "cached.rs");
+        assert!(lookup.partial());
+        let inventory = git(&[
+            "-C",
+            "partial",
+            "rev-list",
+            "--objects",
+            "--missing=print",
+            "HEAD",
+        ]);
+        assert!(inventory
+            .split(|b| *b == b'\n')
+            .any(|line| line.starts_with(b"?")));
     }
 
     #[test]

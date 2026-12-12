@@ -79,8 +79,9 @@ Review the entire supplied change as a single reviewer. Trace changed producer a
 Each added line is prefixed by an engine source ID like A17. Repeated IDs mark one contiguous group. S IDs refer to supporting reads, including base reads. Only A IDs can anchor a defect. Cite supporting sources by ID. Do not copy code into the response.
 When investigate_first is true, use this first turn to trace the highest-impact interaction outside this part of the diff. Request supporting code or tests. On later turns with rounds_left positive, investigate any remaining consequential uncertainties together. Return exactly {"requests":[{"tool":"read_file","path":"src/path","start":1},{"tool":"find_references","query":"identifier"}]} or, when investigate_first is false, submit the final review. STOP immediately after the closing brace. Never simulate a tool result, write a transcript or continue the conversation. The engine executes requests and sends you the observations in a separate turn. At most six requests per round. Use paths exactly as supplied. read_file, read_base, get_diff accept path and absolute positive start line. list_files filters paths by query substring. search_code searches a literal. find_references searches an exact identifier. read_tests looks for a literal in tests. related_code searches pinned index excerpts. These four searches accept query strings of 3-96 characters. Do not request secrets. No other operations. If rounds_left is zero submit the review now.
 SUBMISSION
-Return {"submit_review":{"summary":"brief assessment","decision":"ready or needs_changes or needs_evidence","change_alignment":{"level":"aligned or partial or diverging or unclear","rationale":"why"},"scores":{"code_quality":{"score":4,"basis":"A17","rationale":"why","to_improve":"what to improve"},"security":{"score":5,"rationale":"why","to_improve":""}},"findings":[{"location":"A17","evidence":["A17","S45"],"severity":"P2","title":"specific defect","reason":"trigger, observable consequence, and source support","suggestion":"remedy","verification":"how to check"}]}}.
-Use actual IDs from the current input. P0 critical, P1 high, P2 medium, P3 low. For a finding relying on REVIEW.md include optional rule_source with path, line and quote. For a clean result use empty findings. Rate each dimension 1 through 5. Below 5 cite basis as one A ID and give an actionable improvement. For security scores below 5 the security object MUST contain "basis" equal to the exact A ID in the location of a reported security defect. If no such defect exists, security is 5. Before submitting, check both scores for missing basis fields. Do not rely on an unverified assumption about library behavior. Do not deduct for uncertainty. If a necessary dependency is unavailable and prevents a decision, say needs_evidence and explain which fact is missing. Do not output an analysis, code fix, diagram or other keys.
+Return {"submit_review":{"summary":"brief assessment","decision":"ready or needs_changes or needs_evidence","change_alignment":{"level":"aligned or partial or diverging or unclear","rationale":"why"},"scores":{"code_quality":{"score":4,"basis":"A17","rationale":"why","to_improve":"what to improve"},"security":{"score":5,"rationale":"why","to_improve":""}},"findings":[{"location":"A17","evidence":["A17","S45"],"severity":"P2","title":"specific defect","reason":"trigger, observable consequence, and source support","suggestion":"remedy","verification":"how to check"}],"diagram":{"meaningful":true,"title":"Changed behavior","view":"current","nodes":[{"id":"a","label":"Input"},{"id":"b","label":"Result"}],"edges":[{"from":"a","to":"b","label":"transform"}]}}}.
+Use actual IDs from the current input. P0 critical, P1 high, P2 medium, P3 low. For a finding relying on REVIEW.md include optional rule_source with path, line and quote. For a clean result use empty findings. Rate each dimension 1 through 5. Below 5 cite basis as one A ID and give an actionable improvement. For security scores below 5 the security object MUST contain "basis" equal to the exact A ID in the location of a reported security defect. If no such defect exists, security is 5. Before submitting, check both scores for missing basis fields. Do not rely on an unverified assumption about library behavior. Do not deduct for uncertainty. If a necessary dependency is unavailable and prevents a decision, say needs_evidence and explain which fact is missing. Omit analysis, code fixes and unrelated keys.
+Include diagram inside submit_review. Show the changed control or data flow when meaningful. Describe the current behavior, including the clean path when there are no findings. Use only visible steps and short plain-text labels. Use 2-12 nodes and at most 20 edges. Never write raw Mermaid or mark speculative defects. For changes without a meaningful flow use {"meaningful":false}.
 "#;
 
 const SEMANTIC: &str = r#"
@@ -114,8 +115,10 @@ struct Submission {
     change_alignment: Option<RawAlignment>,
     #[serde(default)]
     localization: Option<crate::review_locale::RawLocale>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::model::optional_field")]
     scores: Option<Ratings>,
+    #[serde(default, deserialize_with = "crate::model::optional_field")]
+    diagram: Option<crate::model::RawDiagram>,
     findings: Vec<Claim>,
 }
 
@@ -330,7 +333,7 @@ fn finish(
         change_alignment: submission.change_alignment,
         findings,
         resolved_findings: vec![],
-        diagram: None,
+        diagram: submission.diagram,
     };
     if rejected > 0 {
         raw.summary = raw
@@ -342,6 +345,7 @@ fn finish(
         if raw.summary.is_empty() {
             raw.summary = raw.locale.labels().needs_evidence.clone();
         }
+        raw.diagram = None;
         raw.scores = None;
         raw.change_alignment = None;
         crate::telemetry::record(json!({"kind":"review.references_rejected","count":rejected}))?;
@@ -717,7 +721,7 @@ pub(super) async fn run(
         pending.push(rest);
         pending.push(files);
     }
-    let count = reports.len();
+    let part_count = reports.len();
     let records: BTreeMap<_, _> = reports
         .iter_mut()
         .flat_map(|r| r.evidence.drain(..))
@@ -735,6 +739,18 @@ pub(super) async fn run(
         .map(|(_, e)| e)
         .collect();
     if host.review_strategy == ReviewStrategy::Agentic {
+        // Keep discovery, checks, retries and any replacement assessment
+        // on one request budget. Size limits also apply to uncapped hosts.
+        limits.agentic_verification = true;
+        limits.byte_limit = host
+            .best_effort_review_bytes
+            .into_iter()
+            .chain((host.model_max_request_bytes > 0).then_some(host.model_max_request_bytes))
+            .min();
+        if host.model_input_allowance > 0 {
+            let cap = usize::try_from(host.model_input_allowance).unwrap_or(usize::MAX);
+            limits.window = Some(limits.window.unwrap_or(cap).min(cap));
+        }
         let count = result
             .findings
             .iter()
@@ -744,21 +760,8 @@ pub(super) async fn run(
             crate::telemetry::record(
                 json!({"kind":"review.agentic_verification","candidates":count,"notes":result.findings.len()-count}),
             )?;
-            // Keep discovery, checks, retries and any replacement assessment
-            // on one request budget. Size limits also apply to uncapped hosts.
-            limits.agentic_verification = true;
-            limits.byte_limit = host
-                .best_effort_review_bytes
-                .into_iter()
-                .chain((host.model_max_request_bytes > 0).then_some(host.model_max_request_bytes))
-                .min();
-            if host.model_input_allowance > 0 {
-                let cap = usize::try_from(host.model_input_allowance).unwrap_or(usize::MAX);
-                limits.window = Some(limits.window.unwrap_or(cap).min(cap));
-            }
             let mut context = repo.cited_head(&result, &host.retrieval).await;
             context.extend_from_slice(retrieved);
-            let before = result.findings.len();
             priority::apply(
                 model,
                 host,
@@ -771,16 +774,17 @@ pub(super) async fn run(
                 head,
             )
             .await?;
-            if result.findings.len() != before && result.run.coverage_complete {
-                complete_assessment(model, job, title, body, diff, &mut result, limits).await?;
-                result.diagram = None;
-            }
+        }
+        // Assess the visible edits even with a coverage gap, without
+        // restoring discarded claims or retrying for a diagram alone.
+        if result.scores.is_none() || part_count > 1 {
+            complete_assessment(model, job, title, body, diff, &mut result, limits).await?;
         }
     }
     note_binary_files(&mut result, diff);
     crate::telemetry::record(
         json!({"kind":"review.reviewer_complete","strategy":host.review_strategy,
-        "parts":count,"findings":result.findings.len(),"sources":result.evidence.len()}),
+        "parts":part_count,"findings":result.findings.len(),"sources":result.evidence.len()}),
     )?;
     Ok(result)
 }
@@ -839,14 +843,30 @@ mod tests {
     #[test]
     fn agentic_locale_instructions_match_the_submission_schema() {
         let system = instructions("nonce", ReviewLanguage::PullRequest);
-        assert!(system.contains("inside submit_review"));
+        assert!(system.contains("localization object inside submit_review"));
         assert!(!system.contains("top-level localization"));
         let pinned = prompts::pinned_language_prompt(&system, &Default::default());
-        assert!(!pinned.contains("inside submit_review"));
+        assert!(!pinned.contains("localization object inside submit_review"));
+        assert!(pinned.contains("diagram inside submit_review"));
         assert!(pinned.contains("Omit localization"));
         assert!(pinned.contains("Do not include localization in tool requests"));
         assert!(prompts::review_system_prompt("nonce", ReviewLanguage::PullRequest)
             .contains("top-level localization"));
+    }
+
+    #[test]
+    fn malformed_optional_diagram_does_not_discard_scores_or_request_a_retry() {
+        let response = json!({"submit_review":{
+            "summary":"Updated formatting","decision":"ready","findings":[],
+            "scores":{"code_quality":{"score":5,"rationale":"Consistent"},
+                "security":{"score":5,"rationale":"No new input"}},
+            "diagram":"flowchart TD\na --> b"
+        }});
+        let Ok(Action::SubmitReview(s)) = parse_action(&response.to_string(), false) else {
+            panic!("valid review rejected");
+        };
+        assert!(s.diagram.is_none());
+        assert_eq!(s.scores.unwrap().code_quality.score, 5);
     }
 
     #[test]

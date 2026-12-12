@@ -919,8 +919,14 @@ pub(super) async fn apply(
                         )
                         .await;
                     }
+                    Ok(_) if lookup.partial() => first.reason = "evidence_search_partial",
                     Ok(_) => first.reason = "no_new_evidence",
-                    Err(_) => first.reason = "evidence_lookup_failed",
+                    Err(error) => {
+                        crate::telemetry::record(json!({
+                            "kind":"review.evidence_lookup_failed","code":error.code.as_str(),"git":error.git
+                        }))?;
+                        first.reason = "evidence_lookup_failed";
+                    }
                 }
             }
         }
