@@ -153,18 +153,50 @@ impl Index {
         job: &ReviewJob,
         policy: Option<&crate::ignore::IgnorePolicy>,
     ) -> Result<Vec<Hit>> {
+        self.search_inner(query, dir, token, job, policy, None)
+            .await
+    }
+
+    // Verification needs the missing side of a contract. Raw diff hunks
+    // cannot serve as numbered source lines, and the caller already has them.
+    pub(crate) async fn evidence(
+        &self,
+        query: &str,
+        head: &crate::review_batches::priority::PinnedHead<'_>,
+        job: &ReviewJob,
+        seen: &[Retrieved],
+    ) -> Result<Vec<Retrieved>> {
+        let hits = self
+            .search_inner(query, head.dir, head.token, job, head.policy, Some(seen))
+            .await?;
+        Ok(hits.into_iter().map(|h| h.source).collect())
+    }
+
+    async fn search_inner(
+        &self,
+        query: &str,
+        dir: &std::path::Path,
+        token: &str,
+        job: &ReviewJob,
+        policy: Option<&crate::ignore::IgnorePolicy>,
+        seen: Option<&[Retrieved]>,
+    ) -> Result<Vec<Hit>> {
         if self.candidates == 0 {
             return Ok(vec![]);
         }
         let vector = self.provider.embed_query(query)?;
-        let mut hits = search_diff(
-            &self.db,
-            &self.route,
-            &self.fragments,
-            &vector,
-            self.candidates,
-        )
-        .await?;
+        let mut hits = if seen.is_some() {
+            Vec::new()
+        } else {
+            search_diff(
+                &self.db,
+                &self.route,
+                &self.fragments,
+                &vector,
+                self.candidates,
+            )
+            .await?
+        };
         let diff_count = hits.len();
         if let Some(main) = &self.manifest {
             for (c, _) in self.db.query_inner(
@@ -179,6 +211,13 @@ impl Index {
                     return Err(invalid());
                 }
                 if !indexer::eligible(&c.path)
+                    || seen.is_some_and(|sources| {
+                        sources.iter().any(|s| {
+                            s.path == c.path
+                                && s.start_line <= c.start_line
+                                && s.end_line >= c.end_line
+                        })
+                    })
                     || policy.is_some_and(|p| p.excluded(&c.path))
                     || c.content.len() > 8192
                     || indexer::contains_secret(&c.content)
@@ -226,6 +265,10 @@ impl Index {
                 .rerank_scored_async(query, &texts, texts.len())
                 .await?;
             super::super::review::validate_ranking(&ranked, texts.len())?;
+            let mut ranked = ranked;
+            if seen.is_some() {
+                ranked.sort_by_key(|&(i, _)| !chat::implementation(&hits[i].source.path));
+            }
             let mut seen = HashSet::new();
             for (i, score) in ranked {
                 let h = &hits[i];

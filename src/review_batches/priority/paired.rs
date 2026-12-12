@@ -71,6 +71,7 @@ impl<'a> Pair<'a> {
         let mut iter = verdicts.into_iter();
         std::array::from_fn(|i| {
             let mut verdict = iter.next().flatten();
+            verdict = verdict.filter(|v| v.narrowed.is_none());
             if let Some(v) = &mut verdict {
                 for c in &mut v.evidence {
                     c.source = self.indices[i]

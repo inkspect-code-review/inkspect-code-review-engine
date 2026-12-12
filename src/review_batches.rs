@@ -179,6 +179,7 @@ struct RequestLimits<'a> {
     window: Option<usize>,
     // Agentic follow-on requests share the same ledger as discovery.
     agentic_verification: bool,
+    evidence_queries: usize,
     byte_limit: Option<usize>,
     budget: Option<&'a HostConfig>,
     remaining: u128,
@@ -191,6 +192,7 @@ impl<'a> RequestLimits<'a> {
         Self {
             window,
             agentic_verification: false,
+            evidence_queries: 0,
             byte_limit: None,
             language: host.review_language,
             locale: None,
@@ -2379,7 +2381,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agentic_blocking_gap_keeps_fresh_scores_and_flow_in_github_summary() {
+    async fn agentic_unverified_only_keeps_flow_without_perfect_scores() {
         check_reassessment(true).await;
     }
 
@@ -2447,10 +2449,11 @@ mod tests {
         server.join().unwrap();
         crate::render::attach(&mut report);
         let body = &report.presentation.as_ref().unwrap().github_summary;
-        for expected in ["No blocking issues found","The live page renders the timestamp.","The page reads the clock on request.","5/5"] {
+        for expected in ["No blocking issues found","The live page renders the timestamp.","The page reads the clock on request."] {
             assert!(body.contains(expected), "{expected}");
         }
-        assert_eq!(report.scores.as_ref().unwrap().code_quality.score, 5);
+        assert_eq!(body.contains("5/5"), !agentic);
+        assert_eq!(report.scores.as_ref().map(|s| s.code_quality.score), (!agentic).then_some(5));
         assert!(!body.contains("4/5"));
         assert!(!body.contains("Inject the clock."));
         assert!(!body.contains("Rejected diagnosis"));

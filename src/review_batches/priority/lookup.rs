@@ -7,6 +7,111 @@ use std::{
 };
 use tokio::sync::{Mutex, OnceCell};
 
+pub(super) fn evidence_query(question: &str, terms: &[String]) -> Option<String> {
+    let question = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hints = literals(terms).join(" ");
+    let query = format!("{question} {hints}");
+    let query = query.trim();
+    if query.len() < 3
+        || query.chars().any(char::is_control)
+        || !query.chars().any(char::is_alphanumeric)
+        || indexer::contains_secret(query)
+    {
+        return None;
+    }
+    Some(crate::retrieval::bounded(query, 320))
+}
+
+// Keep the new sources inside one retry allowance, even when both searches hit.
+pub(super) fn merge_evidence(
+    semantic: Vec<Retrieved>,
+    literal: Vec<Retrieved>,
+    seen: &[Retrieved],
+    config: &RetrievalConfig,
+) -> Vec<Retrieved> {
+    let mut selected = Vec::new();
+    let mut left = config.content_bytes.min(16_384);
+    for source in semantic.into_iter().chain(literal) {
+        if selected.len() >= config.max_files.min(8) {
+            break;
+        }
+        let cost = source.path.len() + source.content.len() + 128;
+        if cost > left || super::covers(seen, &source) || super::covers(&selected, &source) {
+            continue;
+        }
+        left -= cost;
+        selected.push(source);
+    }
+    selected
+}
+
+// A document can point to the implementation, but a mention alone does not
+// establish the behavior. Resolve only exact, unambiguous names in this tree.
+fn referenced_paths(docs: &[Retrieved], paths: impl Iterator<Item = String>) -> Vec<String> {
+    let names: std::collections::BTreeSet<_> = docs
+        .iter()
+        .filter(|s| s.path.ends_with(".md") || s.path.ends_with(".mdx"))
+        .flat_map(|s| {
+            s.content
+                .split(|c: char| !c.is_alphanumeric() && !"_./-".contains(c))
+        })
+        .map(|w| w.trim_end_matches('.').trim_start_matches("./"))
+        .filter(|w| w.contains('.') && w.len() <= 256 && !w.ends_with(".md"))
+        .take(64)
+        .collect();
+    let mut matched = std::collections::BTreeMap::new();
+    for path in paths {
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        let key = if names.contains(path.as_str()) {
+            &path
+        } else if names.contains(name) {
+            name
+        } else {
+            continue;
+        };
+        matched
+            .entry(key.to_string())
+            .and_modify(|v| *v = None)
+            .or_insert(Some(path));
+    }
+    matched.into_values().flatten().take(2).collect()
+}
+
+pub(super) async fn follow_references(
+    docs: &[Retrieved],
+    terms: &[String],
+    seen: &[Retrieved],
+    head: &PinnedHead<'_>,
+    sha: &str,
+) -> Result<Vec<Retrieved>> {
+    if !docs
+        .iter()
+        .any(|s| s.path.ends_with(".md") || s.path.ends_with(".mdx"))
+    {
+        return Ok(vec![]);
+    }
+    let tree = indexer::list_blobs(head.dir, sha, head.token).await?;
+    let paths = referenced_paths(
+        docs,
+        tree.into_iter().map(|(p, _)| p).filter(|p| {
+            indexer::eligible(p) && !head.policy.is_some_and(|policy| policy.excluded(p))
+        }),
+    );
+    let mut out = Vec::new();
+    let mut bytes = 6000;
+    for path in paths {
+        if let Some(content) = indexer::read_blob(head.dir, sha, &path, head.token).await? {
+            for term in literals(terms) {
+                add_window(&mut out, &mut bytes, seen, term, &path, 1, &content);
+                if out.len() == 3 {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Default)]
 pub(in crate::review_batches) struct Lookup {
     paths: OnceCell<(Vec<String>, bool)>,
@@ -389,6 +494,61 @@ mod tests {
         assert!(inventory
             .split(|b| *b == b'\n')
             .any(|line| line.starts_with(b"?")));
+    }
+
+    #[test]
+    fn document_references_require_a_unique_file_in_the_tree() {
+        let docs = [Retrieved {
+            path: "guide.md".into(),
+            start_line: 1,
+            end_line: 1,
+            content: "See `action.rs`, `lib/update.py` and `missing.ts`".into(),
+        }];
+        let paths = [
+            "lib/action.rs",
+            "cli/action.rs",
+            "lib/update.py",
+            "src/update.py",
+        ];
+        assert_eq!(
+            referenced_paths(&docs, paths.into_iter().map(String::from)),
+            ["lib/update.py"]
+        );
+    }
+
+    #[test]
+    fn missing_fact_queries_are_bounded_and_prefer_new_implementation_over_mentions() {
+        assert_eq!(evidence_query("  \n", &[]), None);
+        let query = evidence_query(&"ş".repeat(220), &[]).unwrap();
+        assert_eq!(query.len(), 320);
+        assert_eq!(
+            evidence_query("Who handles\nupdate?", &["applyPatch".into()]).unwrap(),
+            "Who handles update? applyPatch"
+        );
+        let source = |path: &str| Retrieved {
+            path: path.into(),
+            start_line: 1,
+            end_line: 1,
+            content: "update()".into(),
+        };
+        let mut cfg = RetrievalConfig {
+            max_files: 1,
+            content_bytes: 512,
+            ..Default::default()
+        };
+        let choose = |cfg: &RetrievalConfig| {
+            merge_evidence(
+                vec![source("form.ts"), source("handler.rs")],
+                vec![source("guide.md")],
+                &[source("form.ts")],
+                cfg,
+            )
+        };
+        let hits = choose(&cfg);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "handler.rs");
+        cfg.content_bytes = 12;
+        assert!(choose(&cfg).is_empty());
     }
 
     #[test]

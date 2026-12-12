@@ -252,8 +252,8 @@ not generate inline replacement patches or diagrams. Inspect
 
 Every P0, P1 and P2 candidate can affect the review decision. Each gets its
 own fresh request to the configured review model. The verifier sees the
-candidate title, reason and location alongside numbered source excerpts.
-It receives no reviewer transcript or suggested fix. When available,
+candidate title, severity, reason, location and suggested remedy alongside
+numbered source excerpts. It receives no reviewer transcript. When available,
 head locations cited by the reviewer are read again at the pinned revision.
 Base reads cannot serve as current head evidence.
 
@@ -278,6 +278,18 @@ call site. One follow-up may repair a citation or supply newly found source.
 Initial excerpt selection targets 12,000 bytes for P3, 20,000 for P2 and 32,000 for P0/P1.
 All requests share the review budget and host request limits.
 
+When a verifier identifies a missing fact, Agentic can spend up to four
+remaining search queries per review on repository evidence. It checks hits
+against the pinned head and can follow up to two unambiguous source references
+in matching Markdown excerpts. The existing follow-up request uses the new
+evidence. Inspect `review.evidence_search` for the number of semantic hits.
+
+If a candidate overstates the impact, the verifier can retain a narrower claim
+at the same changed location. The trigger and narrower impact still require
+source evidence. Severity can stay the same or decrease. The engine discards
+the original fix and reassesses the report. The `review.finding_narrowed`
+event links the original and revised finding IDs.
+
 Only confirmed candidates survive these checks. A contradiction removes the
 candidate. Insufficient evidence creates a verification gap instead of a
 finding for P0 through P2. Missing inputs, unavailable verification or an exhausted budget
@@ -285,7 +297,9 @@ can leave coverage incomplete. An unresolved citation on P0/P1 also blocks a
 clean decision. If a candidate is removed, the engine discards stale prose,
 alignment and scores. It can request a new assessment of the visible changes
 even with incomplete coverage. Only surviving findings can lower a score.
-Unavailable replacement scores stay blank.
+When no findings survive and verification gaps remain, the engine omits both
+scores and records `review.scores_withheld`. The summary and diagram can still
+appear. Unavailable replacement scores stay blank.
 Inspect `review.agentic_verification` and `review.finding_verified` alongside
 `model.usage` for counts and individual outcomes.
 

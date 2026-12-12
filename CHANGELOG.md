@@ -7,6 +7,12 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.5](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.4...v0.3.5) — 2026-12-12
+
+- 2026-12-12 — Search the repository index for missing verification evidence and follow unambiguous source references in documentation. Check excerpts against the reviewed commit.
+- 2026-12-12 — Retain a narrower Agentic finding when the evidence proves a smaller impact at the same location. Reassess the report using the verified claims.
+- 2026-12-12 — Withhold scores when no findings survive and verification gaps remain. Keep the summary and diagram available.
+
 ## [0.3.4](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.3...v0.3.4) — 2026-12-12
 
 - 2026-12-12 — Let Agentic verification include a small GitHub suggestion for a confirmed finding when every original line matches the reviewed diff. Keep findings with unusable optional edits.

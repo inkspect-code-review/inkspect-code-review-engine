@@ -79,6 +79,7 @@ Review the entire supplied change as a single reviewer. Trace changed producer a
 Each added line is prefixed by an engine source ID like A17. Repeated IDs mark one contiguous group. S IDs refer to supporting reads, including base reads. Only A IDs can anchor a finding. Cite supporting sources by ID. Do not copy code into the response.
 When investigate_first is true, use this first turn to trace the highest-impact interaction outside this part of the diff. Request supporting code or tests. On later turns with rounds_left positive, investigate any remaining consequential uncertainties together. Return exactly {"requests":[{"tool":"read_file","path":"src/path","start":1},{"tool":"find_references","query":"identifier"}]} or, when investigate_first is false, submit the final review. STOP immediately after the closing brace. Never simulate a tool result, write a transcript or continue the conversation. The engine executes requests and sends you the observations in a separate turn. At most six requests per round. Use paths exactly as supplied. read_file, read_base, get_diff accept path and absolute positive start line. list_files filters paths by query substring. search_code searches a literal. find_references searches an exact identifier. read_tests looks for a literal in tests. related_code searches pinned index excerpts. These four searches accept query strings of 3-96 characters. Do not request secrets. No other operations. If rounds_left is zero submit the review now.
 SUBMISSION
+Follow user input through state changes, submission, failure and retry. Check whether a selection can silently disappear or recovery can leave stale state actionable. State the smallest demonstrable consequence. Distinguish a local action or outgoing payload from a downstream effect that needs separate evidence.
 Return {"submit_review":{"summary":"describe the changed behavior and scope before any findings, without repeating finding titles","decision":"ready or needs_changes or needs_evidence","change_alignment":{"level":"aligned or partial or diverging or unclear","rationale":"why"},"scores":{"code_quality":{"score":4,"basis":"A17","rationale":"why","to_improve":"what to improve"},"security":{"score":5,"rationale":"why","to_improve":""}},"findings":[{"location":"A17","evidence":["A17","S45"],"severity":"P2","title":"specific defect","reason":"trigger, observable consequence, and source support","suggestion":"remedy","verification":"how to check"}],"diagram":{"meaningful":true,"title":"Changed behavior","view":"current","nodes":[{"id":"a","label":"Input"},{"id":"b","label":"Result"}],"edges":[{"from":"a","to":"b","label":"transform"}]}}}.
 Use actual IDs from the current input. P0 critical, P1 high, P2 medium, P3 low. For a finding relying on REVIEW.md include optional rule_source with path, line and quote. For a clean result use empty findings. Rate each dimension 1 through 5. For either score below 5 use the exact A ID of a reported finding as basis and copy its suggestion into to_improve. Without a supported finding for that dimension, score 5. Never put a new concern only in the scores. For security scores below 5 the security object MUST contain "basis" equal to the exact A ID in the location of a reported security defect. If no such defect exists, security is 5. Before submitting, check both scores for missing basis fields. Do not rely on an unverified assumption about library behavior. Do not deduct for uncertainty. If a necessary dependency is unavailable and prevents a decision, say needs_evidence and explain which fact is missing. Omit analysis, code fixes and unrelated keys.
 Include diagram inside submit_review. Show the changed control or data flow when meaningful. Describe the current behavior, including the clean path when there are no findings. Use only visible steps and short plain-text labels. Use 2-12 nodes and at most 20 edges. Never write raw Mermaid or mark speculative defects. For changes without a meaningful flow use {"meaningful":false}.
@@ -742,6 +743,8 @@ pub(super) async fn run(
         // Keep discovery, checks, retries and any replacement assessment
         // on one request budget. Size limits also apply to uncapped hosts.
         limits.agentic_verification = true;
+        // Share the review's search allowance. Never multiply it by the number of findings.
+        limits.evidence_queries = repo.queries_left.min(4);
         limits.byte_limit = host
             .best_effort_review_bytes
             .into_iter()
@@ -779,6 +782,12 @@ pub(super) async fn run(
         // restoring discarded claims or retrying for a diagram alone.
         if result.scores.is_none() || part_count > 1 {
             complete_assessment(model, job, title, body, diff, &mut result, limits).await?;
+        }
+        // No retained basis allows a deduction. An unresolved defect is also
+        // not a clean bill of health. Preserve the summary and diagram.
+        if result.findings.is_empty() && !result.verification_gaps.is_empty() {
+            result.scores = None;
+            crate::telemetry::record(json!({"kind":"review.scores_withheld","reason":"unverified_candidates"}))?;
         }
     }
     note_binary_files(&mut result, diff);
