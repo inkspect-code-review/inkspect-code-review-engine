@@ -89,6 +89,9 @@ pub async fn run(
     repo_dir_override: Option<std::path::PathBuf>,
 ) -> Result<Report> {
     job.validate()?;
+    if host.review_strategy != crate::config::ReviewStrategy::Current && !host.token_planned_review {
+        return Err(crate::error::err(Code::QueueInvalid, "review strategy requires token planning"));
+    }
 
     // Resolve credentials. Prefer the GitHub App's own identity (installation
     // token) so clones and PR comments are attributed to the App; fall back to
@@ -253,7 +256,7 @@ pub async fn run(
         let sources = scoped.as_ref().map(|c| c.source_ranges()).unwrap_or_else(|| retrieved.iter().map(|r|
             serde_json::json!({"path":r.path,"start_line":r.start_line,"end_line":r.end_line})).collect());
         crate::telemetry::record(serde_json::json!({"kind":"review.context","revision":job.head_sha,"sources":sources}))?;
-        let model = ReviewModel::new(&host.model_region, &host.model_id, host.model_max_output_tokens).await?;
+        let model = ReviewModel::new(&host.model_region, &host.model_id, host.model_max_output_tokens).await?.with_review_cache(host);
         let contextual_documents = scoped.as_ref().map_or(0, |c| c.documents.len());
         if let Some(c) = &scoped {
             diff.files.retain(|f| !c.documents.contains(&f.path));
@@ -356,6 +359,8 @@ pub async fn run(
     );
     let mut report = review::with_exclusions(report, exclusions);
     if diff.files.len() < original_files {
+        crate::telemetry::record(serde_json::json!({"kind":"review.coverage_gap","reason":"omitted_files",
+            "count":original_files - diff.files.len()}))?;
         report.run.coverage_complete = false;
         if matches!(report.decision, crate::domain::Decision::ReadyForReview) {
             report.decision = crate::domain::Decision::NeedsEvidence;
@@ -465,11 +470,23 @@ async fn retrieve(
             }
             None
         };
+        if host.review_strategy == crate::config::ReviewStrategy::Agentic
+            && job.followup.is_none() && job.prior_findings.is_empty()
+            && rc.queries > 0 && rc.candidates > 0
+        {
+            let context = crate::retrieval::pull::semantic::prepare(
+                job, &diff.files, rc, host.index_max_input_bytes, schema,
+                review_manifest.or(manifest), qdrant, bedrock,
+            ).await?;
+            return Ok((Vec::new(), Some(context)));
+        }
         let verifier = CloneVerifier { repo_dir, head_sha: &job.head_sha, token };
         let pipeline = Retrieval { config: rc, schema: schema.clone(), embedder: &bedrock,
             reranker: &bedrock, qdrant: &qdrant, verifier: &verifier, ignore: policy };
         if let Some(context) = crate::retrieval::pull::retrieve(&pipeline,&bedrock,job,&diff.files,
-            review_manifest.as_ref().or(manifest.as_ref()),&review_focus(job),host.index_max_input_bytes).await? {
+            review_manifest.as_ref().or(manifest.as_ref()),&review_focus(job),
+            host.review_strategy != crate::config::ReviewStrategy::Current && job.followup.is_none()
+                && job.prior_findings.is_empty(),host.index_max_input_bytes).await? {
             return Ok((Vec::new(), Some(context)));
         }
         if let Some(prepared) = review_manifest {

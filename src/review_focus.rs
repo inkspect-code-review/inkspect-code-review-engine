@@ -174,10 +174,12 @@ impl<'a> Planner<'a> {
     }
 
     /// A migration or client entry point can have consumers outside the diff.
-    /// Give an unvisited file its own pass when retrieval supplies implementation evidence.
+    /// Group related remaining files only when each has implementation evidence.
     pub fn next_supported(&self, paths: &HashSet<&str>) -> Option<Focus> {
         let &seed = self.available.iter().find(|&&i| paths.contains(self.files[i].path.as_str()))?;
-        Some(Focus { primary: vec![seed], lead: None, evidence: None })
+        let mut primary = self.neighbors(seed, &BTreeSet::new());
+        primary.retain(|&i| paths.contains(self.files[i].path.as_str()));
+        Some(Focus { primary, lead: None, evidence: None })
     }
 
     /// Preview pending questions without claiming coverage. The caller commits
@@ -432,6 +434,23 @@ mod tests {
             planner.next_supported(&supported).unwrap().primary,
             later[0].primary
         );
+    }
+
+    #[test]
+    fn supported_peers_share_a_pass_only_when_they_have_evidence() {
+        let files = [
+            file("a.ts", "dispatchInvoice(record)"),
+            file("b.ts", "dispatchInvoice(row)"),
+            file("c.ts", "other(row)"),
+        ];
+        let mut planner = Planner::new(&files);
+        let only = HashSet::from(["a.ts"]);
+        assert_eq!(planner.next_supported(&only).unwrap().primary, [0]);
+        let both = HashSet::from(["a.ts", "b.ts"]);
+        let group = planner.next_supported(&both).unwrap();
+        assert_eq!(group.primary, [0, 1]);
+        planner.finish(&group.primary);
+        assert!(planner.next_supported(&both).is_none());
     }
 
     #[test]

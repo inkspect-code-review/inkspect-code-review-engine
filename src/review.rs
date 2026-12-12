@@ -50,7 +50,7 @@ fn on_changed_line(diff: &DiffSummary, path: &str, start: u32, end: u32) -> bool
 
 // Count the target lines actually sent to the model. A capped hunk can
 // still have an edit range in the metadata even though its source was cut.
-fn visible_addition(hunks: &str, line: u32) -> bool {
+pub(super) fn visible_addition(hunks: &str, line: u32) -> bool {
     let mut current = None;
     let mut remaining = 0;
     let mut found = false;
@@ -152,6 +152,96 @@ pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
     }
 }
 
+// Only a verbatim, visible causal edit can rescue an off-diff symptom.
+// A suggestion for the old location must never be applied at the new site.
+fn causal_location(diff: &DiffSummary, cause: &crate::model::ChangeEvidence) -> Option<Location> {
+    let loc = Location {
+        path: cause.path.clone(),
+        start_line: cause.line,
+        end_line: cause.line,
+    };
+    if !loc.valid()
+        || !cause.quote.chars().any(char::is_alphanumeric)
+        || !on_changed_line(diff, &loc.path, cause.line, cause.line)
+    {
+        return None;
+    }
+    diff.files
+        .iter()
+        .any(|f| {
+            f.path == loc.path
+                && !f.unknown
+                && visible_addition(&f.hunk_text, cause.line)
+                && crate::git::selected_lines(&f.hunk_text, cause.line, cause.line)
+                    .is_some_and(|lines| lines == [cause.quote.as_str()])
+        })
+        .then_some(loc)
+}
+
+/// An explanation of a deduction must survive sanitization. PR deductions
+/// additionally identify a concrete edit, and security deductions a finding.
+pub(super) fn checked_scores(
+    raw: crate::model::RawScores,
+    findings: &[Finding],
+    require_basis: bool,
+    visible: impl Fn(&str, u32) -> bool,
+) -> Option<crate::domain::Scores> {
+    let dimension = |s: crate::model::RawScore, security: bool| {
+        let reject = |reason: &'static str| {
+            let _ = crate::telemetry::record(serde_json::json!({
+                "kind":"review.score_rejected", "reason":reason,
+                "dimension":if security { "security" } else { "code_quality" }
+            }));
+            None
+        };
+        let mut rationale = sanitize_text(&s.rationale, 400);
+        let mut to_improve = sanitize_text(&s.to_improve, 500);
+        if !(1..=5).contains(&s.score) {
+            return reject("score_range");
+        }
+        if rationale.trim().is_empty() {
+            return reject("missing_rationale");
+        }
+        if s.score == 5 {
+            to_improve.clear();
+        } else {
+            if to_improve.trim().is_empty() {
+                return reject("missing_improvement");
+            }
+            if require_basis {
+                let Some(basis) = s.basis else {
+                    return reject("missing_score_location");
+                };
+                let line = basis.line;
+                let path = basis.path;
+                if line == 0 || !visible(&path, line) {
+                    return reject("score_location_outside_excerpt");
+                }
+                if security
+                    && !findings.iter().any(|f| {
+                        f.location.path == path
+                            && (f.location.start_line..=f.location.end_line).contains(&line)
+                    })
+                {
+                    return reject("security_without_finding");
+                }
+                rationale = sanitize_text(&format!("{rationale} ({path}:{line})"), 600);
+            }
+        }
+        Some(crate::domain::Score {
+            score: s.score,
+            rationale,
+            to_improve,
+        })
+    };
+    let code_quality = dimension(raw.code_quality, false);
+    let security = dimension(raw.security, true);
+    Some(crate::domain::Scores {
+        code_quality: code_quality?,
+        security: security?,
+    })
+}
+
 /// Build the final report from the single model response.
 pub fn build_report(
     run_id: &str,
@@ -164,33 +254,68 @@ pub fn build_report(
     job: Option<&crate::config::ReviewJob>,
 ) -> Report {
     if let Some(scope) = job.and_then(|j| j.followup.as_ref()) {
-        scope_followup(&mut raw,scope,diff);
+        let before = raw.findings.len();
+        scope_followup(&mut raw, scope, diff);
+        if raw.findings.len() < before {
+            let _ = crate::telemetry::record(serde_json::json!({"kind":"review.scope_filtered",
+                "count":before - raw.findings.len(),"reason":"followup_scope"}));
+        }
     }
     let labels = raw.locale.labels();
     let mut findings: Vec<Finding> = Vec::new();
     let mut discarded = 0usize;
     let mut notes: Vec<String> = Vec::new();
 
-    for rf in raw.findings {
-        let loc = Location {
+    for mut rf in raw.findings {
+        let mut loc = Location {
             path: rf.path.clone(),
             start_line: rf.start_line,
             end_line: rf.end_line,
         };
         if !loc.valid() || !on_changed_line(diff, &loc.path, loc.start_line, loc.end_line) {
-            discarded += 1;
-            continue;
+            let recovered = job
+                .filter(|j| j.followup.is_none() && j.prior_findings.is_empty())
+                .filter(|_| loc.valid())
+                .and_then(|_| rf.change_evidence.as_ref())
+                .and_then(|cause| causal_location(diff, cause));
+            let id = finding_id(
+                target,
+                recovered.as_ref().unwrap_or(&loc),
+                &rf.title,
+                &rf.reason,
+            );
+            let reason = if !loc.valid() {
+                "invalid_location"
+            } else {
+                "outside_diff"
+            };
+            // Optional diagnostics cannot turn a successfully decoded review into a failure.
+            let _ = crate::telemetry::record(serde_json::json!({"kind":"review.finding_location",
+                "finding_id":id,"reason":reason,"recovered":recovered.is_some(),"severity":rf.severity}));
+            let Some(repaired) = recovered else {
+                discarded += 1;
+                continue;
+            };
+            loc = repaired;
+            rf.code_fix = None;
+            rf.rule_source = None;
         }
         let id = finding_id(target, &loc, &rf.title, &rf.reason);
         findings.push(Finding {
-            rule_source: job.and_then(|j| j.review_rules.verify(&loc.path, rf.rule_source.as_ref()?, j)),
+            evidence_terms: rf.evidence_terms.unwrap_or_default(),
+            rule_source: job.and_then(|j| {
+                j.review_rules
+                    .verify(&loc.path, rf.rule_source.as_ref()?, j)
+            }),
             advisory: None,
             id,
             title: rf.title,
             severity: rf.severity,
             reason: rf.reason,
             suggestion: rf.suggestion,
-            replacement_lines: rf.code_fix.and_then(|fix| verified_replacement(fix, &loc, diff)),
+            replacement_lines: rf
+                .code_fix
+                .and_then(|fix| verified_replacement(fix, &loc, diff)),
             verification: rf.verification,
             revision: target.clone(),
             location: loc,
@@ -202,6 +327,13 @@ pub fn build_report(
     findings.sort_by(|a, b| a.severity.cmp(&b.severity).then(a.id.cmp(&b.id)));
 
     if discarded > 0 {
+        // Discarded claims must not survive in prose, ratings, or a diagram.
+        raw.summary = if findings.is_empty() { labels.none.clone() } else {
+            findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>().join(". ")
+        };
+        raw.scores = None;
+        raw.change_alignment = None;
+        raw.diagram = None;
         notes.push(fill(&labels.discarded, &[("count", &discarded.to_string())]));
     }
 
@@ -216,16 +348,9 @@ pub fn build_report(
         Decision::ReadyForReview
     };
 
-    // Scores, clamped to 1..=5, prose sanitized (dash-free, bounded).
-    let map_score = |s: crate::model::RawScore| crate::domain::Score {
-        score: s.score.clamp(1, 5),
-        rationale: sanitize_text(&s.rationale, 400),
-        to_improve: sanitize_text(&s.to_improve, 500),
-    };
-    let scores = raw.scores.map(|s| crate::domain::Scores {
-        code_quality: map_score(s.code_quality),
-        security: map_score(s.security),
-    });
+    let scores = raw.scores.and_then(|s| checked_scores(s, &findings, job.is_some(), |path, line| {
+        diff.files.iter().any(|f| f.path == path && !f.unknown && visible_addition(&f.hunk_text, line))
+    }));
 
     let diagram = raw.diagram.and_then(|d| validate_diagram(d, &mut notes, labels));
 
@@ -387,7 +512,7 @@ fn validate_diagram(d: RawDiagram, notes: &mut Vec<String>, labels: &crate::revi
 
 /// Deterministic finding id: `F-` + first 16 hex of sha256 over the identifying
 /// fields, so identical findings across re-runs collide and dedup.
-fn finding_id(rev: &SourceRevision, loc: &Location, title: &str, reason: &str) -> String {
+pub(crate) fn finding_id(rev: &SourceRevision, loc: &Location, title: &str, reason: &str) -> String {
     let mut h = Sha256::new();
     h.update(rev.revision_id.as_bytes());
     h.update(b"\0");

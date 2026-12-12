@@ -105,7 +105,7 @@ impl EngineError {
             "model response was truncated or refused" | "provider response incomplete or refused" => "model.incomplete_response",
             "provider response interrupted" => "model.interrupted_response",
             "model response too large" | "provider response too large" => "model.oversized_response",
-            "malformed model output" | "unexpected response role" | "invalid provider response" => "model.invalid_response",
+            "response did not match review schema" | "malformed model output" | "unexpected response role" | "invalid provider response" => "model.invalid_response",
             "review context could not be saved" => "audit.write_failed",
             _ => self.code.as_str(),
         }

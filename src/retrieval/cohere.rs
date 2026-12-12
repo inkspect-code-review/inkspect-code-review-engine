@@ -15,7 +15,7 @@ use aws_sdk_bedrockruntime::Client;
 use super::{Embedder, Reranker};
 use crate::error::{err, Code, Result};
 
-const THROTTLED: &str = "embedding throttled";
+pub(super) const THROTTLED: &str = "embedding throttled";
 const TRANSIENT: &str = "embedding service unavailable";
 
 pub struct Bedrock {

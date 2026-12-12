@@ -62,6 +62,13 @@ pub struct Qdrant {
 }
 
 impl Qdrant {
+    #[cfg(test)]
+    pub(super) fn disposable() -> Self {
+        let endpoint=std::env::var("INKSPECT_TEST_QDRANT_URL").unwrap();
+        assert!(endpoint.starts_with("http://127.0.0.1:"));
+        Self {endpoint,api_key:None,client:reqwest::Client::new()}
+    }
+
     /// Build from environment. Enforces the same endpoint rules as the Go
     /// engine: https, or http only for loopback hosts.
     pub fn from_env() -> Result<Qdrant> {

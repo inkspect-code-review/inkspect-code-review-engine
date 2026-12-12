@@ -121,12 +121,13 @@ async fn strict_retrieval_rejects_missing_and_stale_manifests_before_embedding()
 
 #[tokio::test(flavor="multi_thread", worker_threads=2)]
 #[ignore = "requires a disposable local Qdrant server via INKSPECT_TEST_QDRANT_URL"]
-async fn temporary_pr_vectors_match_both_sources_and_clean_up() {
+async fn pr_vectors_reuse_inputs_and_isolate_attempts() {
     use crate::git::LineEdit;
     use crate::retrieval::pull::{retrieve, DocumentVectors};
-    struct Vectors;
+    struct Vectors(std::cell::Cell<usize>);
     impl DocumentVectors for Vectors {
         async fn documents(&self, texts:&[String]) -> Result<Vec<Vec<f32>>> {
+            self.0.set(self.0.get()+texts.len());
             Ok(vec![vec![1.,0.,0.];texts.len()])
         }
     }
@@ -144,7 +145,8 @@ async fn temporary_pr_vectors_match_both_sources_and_clean_up() {
     assert!(endpoint.starts_with("http://127.0.0.1:"));
     let db=Qdrant{endpoint,api_key:None,client:reqwest::Client::new()};
     let schema=Schema::cohere(3);
-    let job:crate::config::ReviewJob=serde_json::from_str(include_str!("../../examples/job.example.json")).unwrap();
+    let mut job:crate::config::ReviewJob=serde_json::from_str(include_str!("../../examples/job.example.json")).unwrap();
+    job.repository_id=rand::random::<u64>().to_string();
     let ns=Namespace::for_revision(&job.target_revision());
     let mut main=Chunk{path:"docs/runtime.md".into(),content:"duration contract".into(),start_line:1,end_line:1,key:String::new(),file_sha256:String::new()};
     main.key=main.computed_key();
@@ -166,11 +168,19 @@ async fn temporary_pr_vectors_match_both_sources_and_clean_up() {
     db.put(&format!("{route}/points?wait=true"), &json!({"points":[
         {"id":foreign,"vector":[1,0,0],"payload":{"scope":"other-active-review","document":true,"expires":4102444800_i64}},
         {"id":orphan,"vector":[1,0,0],"payload":{"scope":"aborted-review","document":true,"expires":1}}]})).await.unwrap();
-    for (failure,queries) in [(false,1),(true,1),(false,0)] {
+    let vectors=Vectors(std::cell::Cell::new(0));
+    let mut files=files;
+    for (iteration,(failure,queries)) in [(false,1),(true,1),(false,0),(false,1)].into_iter().enumerate() {
+        let mut job=job.clone();
+        job.run_id=format!("attempt-{iteration}");
+        if iteration==3 {
+            job.head_sha="e".repeat(40);
+            files[2].hunk_text=files[2].hunk_text.replace("gardening","recipes");
+        }
         cfg.queries=queries;
         let rank=Ranking(failure);
-        let p=Pipeline{config:&cfg,schema:schema.clone(),embedder:&Vectors,reranker:&rank,qdrant:&db,verifier:&verifier,ignore:None};
-        let result=retrieve(&p,&Vectors,&job,&files,Some(&manifest),"test",0).await;
+        let p=Pipeline{config:&cfg,schema:schema.clone(),embedder:&vectors,reranker:&rank,qdrant:&db,verifier:&verifier,ignore:None};
+        let result=retrieve(&p,&vectors,&job,&files,Some(&manifest),"test",false,0).await;
         if failure {assert!(result.is_err());} else {
             let context=result.unwrap().unwrap();
             assert_eq!(context.documents.len(),2);
@@ -180,8 +190,9 @@ async fn temporary_pr_vectors_match_both_sources_and_clean_up() {
             assert!(selected.iter().any(|v|v["path"]=="docs/runtime.md" && v["source"]=="repository_head"));
             assert!(context.select(&files[1..]).is_empty());
         }
-        let count=db.post(&format!("{route}/points/count"),&json!({"exact":true})).await.unwrap();
-        assert_eq!(count["count"],1);
+        assert_eq!(vectors.0.get(),if iteration==3 {4}else{3});
+        let remaining=db.post(&format!("{route}/points"),&json!({"ids":[orphan],"with_payload":true})).await.unwrap();
+        assert_eq!(remaining,json!([]));
         let remaining=db.post(&format!("{route}/points"),&json!({"ids":[foreign],"with_payload":true})).await.unwrap();
         assert_eq!(remaining[0]["payload"]["scope"],"other-active-review");
         assert_eq!(db.query(&ns,&schema,&manifest,&[1.,0.,0.],4).unwrap().len(),1);

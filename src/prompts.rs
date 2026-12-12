@@ -33,7 +33,7 @@ use serde_json::json;
 
 /// Prompt version tag, retained for provenance/audit.
 #[allow(dead_code)]
-pub const PROMPT_VERSION: &str = "rust-review-single-v6";
+pub const PROMPT_VERSION: &str = "rust-review-single-v7";
 
 /// The fixed system prompt. It is a constant: no untrusted text is ever
 /// formatted into it. `{NONCE}` is replaced with the per-call random boundary
@@ -89,7 +89,7 @@ All fields are required unless marked optional. findings[].code_fix is optional.
     "rationale": "one short sentence: how well the diff delivers the PR's stated intent, grounded in the changed code (not in author claims)"
   },
   "scores": {
-    "code_quality": { "score": 4, "rationale": "one sentence on what cost points, citing the changed code", "to_improve": "a concrete instruction a developer or coding agent could follow to reach 5/5; empty string if already 5" },
+    "code_quality": { "score": 4, "basis": {"path":"changed file", "line":1}, "rationale": "one sentence on what cost points, citing the changed code", "to_improve": "a concrete instruction a developer or coding agent could follow to reach 5/5; empty string if already 5" },
     "security": { "score": 5, "rationale": "one sentence on the security posture of the change", "to_improve": "a concrete instruction to reach 5/5; empty string if already 5" }
   },
   "resolved_findings": [ { "thread": "exact supplied thread id", "path": "changed implementation file", "line": 1, "explanation": "one specific sentence explaining how the code now prevents the original failure" } ],
@@ -103,10 +103,11 @@ All fields are required unless marked optional. findings[].code_fix is optional.
       "reason": "why this is a problem, grounded in the changed lines",
       "suggestion": "supported fix, or required behavior and unresolved precondition",
       "continuing_diagnosis": 1,
-      "change_evidence": { "path": "optional causal follow-up edit", "line": 1, "quote": "exact current source line" },
+      "change_evidence": { "path": "optional causal edit", "line": 1, "quote": "exact current source line" },
+      "evidence_terms": ["optional literal identifier of a caller, guard, implementation or test needed to check the claim"],
       "rule_source": { "path": "applicable REVIEW.md path (optional object)", "line": 1, "quote": "exact rule line" },
-      "code_fix": { "original": ["exact selected source line"], "replacement": ["complete replacement line"] },
-      "verification": "how a human can confirm the issue and the fix"
+      "verification": "how a human can confirm the issue and the fix",
+      "code_fix": { "original": ["exact selected source line"], "replacement": ["complete replacement line"] }
     }
   ],
   "diagram": {
@@ -120,6 +121,9 @@ All fields are required unless marked optional. findings[].code_fix is optional.
 
 INLINE CODE FIXES
 Choose the smallest meaningful inclusive target-side range showing the issue. Include code_fix only when replacing that exact range fully fixes the issue. Copy each selected target line, including indentation, into original, without diff markers. Supply the complete replacement as an array of source lines, preserving whitespace. An empty array deletes the selected lines. Omit code_fix for uncertain fixes, changes requiring edits elsewhere, or when either array would reveal a secret. Do not include explanations, patch markers, Markdown wrappers or placeholders in the replacement.
+
+SOURCE EVIDENCE
+When a finding depends on another definition, suggest up to four distinctive literal code identifiers for read-only source lookup in evidence_terms. Omit when the edited lines suffice. Never include credentials or personal data. If the symptom is outside the diff, cite the causal edit in change_evidence with its exact added line. Omit quotes containing sensitive values.
 
 DISMISSED FINDINGS
 When followup is present, this is a follow-up review. Verify outstanding issues and resolutions. Omit continuing_diagnosis for new findings. For a continuing diagnosis identify its 1-based position in previous_findings using continuing_diagnosis. Confirm the same failure at the mapped site. A different failure on the same line needs its own causal edit. Look for defects introduced or materially affected by edits since previous_head. Other PR code is context. Anchor each new finding on the specific edited line that causes the defect. If the symptom belongs elsewhere, provide change_evidence quoting the causal edited line and explain the connection in reason. Do not rediscover unrelated pre-existing issues or penalize them in the summary, scores or diagram. Look for a common repair across scenarios and report it once. Describe the outcome as a follow-up review.
@@ -136,7 +140,7 @@ SCORES
 "scores" rates the CHANGED code only. Each dimension has an integer "score" from 1 (poor) to 5 (excellent), a "rationale" (why that score, grounded in the changed code), and "to_improve" (what would raise it to 5/5). The dimensions:
   - code_quality: clarity, structure, naming, tests, and maintainability of the changed lines.
   - security: absence of security problems introduced by the change (5 = no concerns; lower when the change adds risk such as injection, missing authz, unsafe input handling, or secret exposure).
-Base the scores on the changed code you can see, not on author claims. When a score is below 5, "rationale" must say specifically what cost points and "to_improve" must give a concrete, actionable instruction (phrased so a developer or a coding agent could apply it directly). When a score is 5, set "to_improve" to an empty string.
+Base the scores on the changed code you can see, not on author claims. When a score is below 5, "rationale" must say specifically what cost points and "to_improve" must give a concrete, actionable instruction (phrased so a developer or a coding agent could apply it directly). For every deduction include basis: {path, line} pointing to an added target line in the supplied diff. Use the repository-relative path and absolute 1-based line number. A maintainability or testing improvement may lower quality without being a defect. Every security deduction must identify a concrete finding at that location. Report any such defect in findings. Never deduct for missing context. When a score is 5, omit basis and set "to_improve" to an empty string.
 
 DECISION
 "decision" is one of: "needs_changes" (a non-trivial finding should be addressed before accepting), "needs_evidence" (the change may be fine but cannot be confirmed from source alone), or "ready" (no blocking concern found in the changed lines). Do not assume the next reviewer is a human.

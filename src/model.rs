@@ -44,6 +44,8 @@ pub struct RawFinding {
     pub continuing_diagnosis: Option<usize>,
     #[serde(default, deserialize_with = "optional_field")]
     pub change_evidence: Option<ChangeEvidence>,
+    #[serde(default, deserialize_with = "optional_field")]
+    pub evidence_terms: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +122,15 @@ pub struct RawScore {
     pub rationale: String,
     #[serde(default)]
     pub to_improve: String,
+    #[serde(default)]
+    pub basis: Option<ScoreBasis>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScoreBasis {
+    pub path: String,
+    pub line: u32,
 }
 
 /// Quality scores for the changed code.
@@ -150,7 +161,7 @@ pub struct RawReview {
     #[serde(default)]
     pub change_alignment: Option<RawAlignment>,
     /// Code-quality and security scores (1-5) for the changed code.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_field")]
     pub scores: Option<RawScores>,
     pub findings: Vec<RawFinding>,
     #[serde(default)]
@@ -167,6 +178,8 @@ pub struct ReviewModel {
     max_output_tokens: i32,
     max_response_bytes: usize,
     review_calls: std::cell::Cell<usize>,
+    cache_repeated_system: bool,
+    previous_system: std::cell::RefCell<String>,
 }
 
 fn response_byte_limit(output_tokens: i32) -> usize {
@@ -188,6 +201,8 @@ impl ReviewModel {
         Ok(ReviewModel {
             client: Some(Client::new(&cfg)),
             review_calls: 0.into(),
+            cache_repeated_system: false,
+            previous_system: Default::default(),
             byok: None,
             model_id: model_id.to_string(),
             region: region.to_string(),
@@ -202,6 +217,8 @@ impl ReviewModel {
             model_id: provider.model.clone(),
             region: provider.provider.clone(),
             review_calls: 0.into(),
+            cache_repeated_system: false,
+            previous_system: Default::default(),
             max_output_tokens: max_output_tokens.min(provider.max_output_tokens),
             max_response_bytes: response_byte_limit(max_output_tokens),
             byok: Some(provider),
@@ -211,7 +228,32 @@ impl ReviewModel {
     #[cfg(test)]
     pub(crate) fn with_test_client(client: Client) -> Self {
         Self { client:Some(client),byok:None,model_id:"global.openai.gpt-6.1-sol".into(),
-            region:"us-east-1".into(),max_output_tokens:4096,max_response_bytes:256*1024,review_calls:0.into() }
+            region:"us-east-1".into(),max_output_tokens:4096,max_response_bytes:256*1024,review_calls:0.into(),cache_repeated_system:false,previous_system:Default::default() }
+    }
+
+    // A write can cost more than an uncached token. Only use the checkpoint
+    // with an explicitly priced, overage-enabled Bedrock review. Each PR
+    // gets its own nonce. Current mode caches only repeated instructions.
+    pub fn with_review_cache(mut self, host: &crate::config::HostConfig) -> Self {
+        self.cache_repeated_system = self.byok.is_none()
+            && self.model_id == "anthropic.claude-sonnet-4-6"
+            && host.allow_review_overage
+            && host.focus_pricing.as_ref().is_some_and(|p| {
+                p.model == self.model_id && p.standard.write > 0 && p.standard.read < p.standard.input
+            });
+        self
+    }
+
+    fn repeat_checkpoint(&self, system: &str) -> bool {
+        if !self.cache_repeated_system || system.len() < 5000 {
+            return false;
+        }
+        let mut previous = self.previous_system.borrow_mut();
+        if previous.as_str() == system {
+            return true;
+        }
+        system.clone_into(&mut previous);
+        false
     }
 
     pub fn provider(&self) -> &str { self.byok.as_ref().map(|p| p.provider.as_str()).unwrap_or("bedrock") }
@@ -271,40 +313,60 @@ impl ReviewModel {
     }
 
     pub async fn complete(&self, system: &str, user: &str, job: &crate::config::ReviewJob) -> Result<String> {
-        self.complete_captured(system, user, job, None, "generation", None).await
+        self.complete_captured(system, user, job, None, "generation", None, None).await
     }
 
     pub async fn verify_finding(&self, system: &str, user: &str, job: &crate::config::ReviewJob, finding_id: &str) -> Result<String> {
         // Keep the receipt phase compatible with workers settling earlier reviews.
-        self.complete_captured(system, user, job, None, "priority_verification", Some(finding_id)).await
+        self.complete_captured(system, user, job, None, "priority_verification", Some(finding_id), None).await
     }
 
     // A fresh, stateless call: no generator conversation or claimed verdict is
     // forwarded. Reuse only the authenticated transport (including BYOK).
     pub async fn complete_fix(&self, system: &str, user: &str, job: &crate::config::ReviewJob, attempt: usize, verification: bool) -> Result<String> {
-        self.complete_captured(system, user, job, Some(attempt), if verification { "fix_verification" } else { "generation" }, None).await
+        self.complete_captured(system, user, job, Some(attempt), if verification { "fix_verification" } else { "generation" }, None, None).await
     }
 
-    async fn complete_captured(&self, system: &str, user: &str, job: &crate::config::ReviewJob, attempt: Option<usize>, phase: &'static str, finding_id: Option<&str>) -> Result<String> {
+    /// Reuse only the immutable prefix for this review. Changed bytes stay in
+    /// the user role, never in the trusted instructions.
+    pub(crate) async fn reviewer_turn(&self, system: &str, user: &str,
+        job: &crate::config::ReviewJob, prefix: usize) -> Result<String> {
+        let checkpoint = (self.cache_repeated_system && prefix > 0 && prefix < user.len()
+            && user.is_char_boundary(prefix)).then_some(prefix);
+        self.complete_captured(system, user, job, None, "generation", None, checkpoint).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_captured(&self, system: &str, user: &str, job: &crate::config::ReviewJob, attempt: Option<usize>, phase: &'static str, finding_id: Option<&str>, prefix: Option<usize>) -> Result<String> {
+        let checkpoint = prefix.is_none() && attempt.is_none() && phase == "generation" && self.repeat_checkpoint(system);
         if let Some(attempt) = attempt { crate::audit::capture_fix_call(job, &self.model_id, &self.region, self.max_output_tokens, system, user, attempt, phase == "fix_verification")?; }
-        else { let part = self.review_calls.get() + 1; self.review_calls.set(part); crate::audit::capture(part, job, &self.model_id, &self.region, self.max_output_tokens, system, user)?; }
+        else { let part = self.review_calls.get() + 1; self.review_calls.set(part); crate::audit::capture(part, job, &self.model_id, &self.region, self.max_output_tokens, (system, user), (checkpoint, prefix))?; }
         let receipt = crate::telemetry::next_id();
         let mut event = serde_json::json!({"kind":"model.started", "id":receipt, "attempt":attempt, "phase":phase});
         if let Some(id) = finding_id { event["finding_id"] = serde_json::json!(id); }
         crate::telemetry::record(event)?;
         if let Some(provider) = &self.byok { return provider.complete(system,user,self.max_output_tokens,receipt).await; }
+        let mut blocks = vec![SystemContentBlock::Text(system.to_owned())];
+        use aws_sdk_bedrockruntime::types::{CachePointBlock, CachePointType};
+        let point = || CachePointBlock::builder().r#type(CachePointType::Default)
+            .build().map_err(|_| err(Code::Model, "invalid cache checkpoint"));
+        if checkpoint {
+            blocks.push(SystemContentBlock::CachePoint(point()?));
+        }
+        let message = Message::builder().role(ConversationRole::User);
+        let message = if let Some(at) = prefix {
+            message.content(ContentBlock::Text(user[..at].into()))
+                .content(ContentBlock::CachePoint(point()?))
+                .content(ContentBlock::Text(user[at..].into()))
+        } else {
+            message.content(ContentBlock::Text(user.into()))
+        }.build().map_err(|_| err(Code::Model, "message build failed"))?;
         let out = self
             .client.as_ref().ok_or_else(||err(Code::Model,"model client unavailable"))?
             .converse()
             .model_id(&self.model_id)
-            .system(SystemContentBlock::Text(system.to_string()))
-            .messages(
-                Message::builder()
-                    .role(ConversationRole::User)
-                    .content(ContentBlock::Text(user.to_string()))
-                    .build()
-                    .map_err(|_| err(Code::Model, "message build failed"))?,
-            )
+            .set_system(Some(blocks))
+            .messages(message)
             .inference_config(
                 // Only max_tokens is set. Some Bedrock models (e.g. the GPT
                 // inference profiles) reject the temperature field, and the Go
@@ -380,40 +442,128 @@ pub(crate) fn context_rejection(receipt: usize) -> crate::error::EngineError {
     err(Code::Model, CONTEXT_LIMIT)
 }
 
-/// Strictly decode the single JSON object. Tolerates a single ```json fence
-/// (some models wrap JSON), but nothing else. Unknown fields are rejected.
+/// Decode the entire document, including the end-of-input check. Never
+/// resubmit a malformed completion to the provider.
 pub fn parse_review(text: &str) -> Result<RawReview> {
-    let trimmed = unwrap_fence(text.trim());
-    let review: RawReview = serde_json::from_str(trimmed)
-        .map_err(|_| err(Code::Model, "response did not match review schema"))?;
-    // Ensure there is no trailing garbage after the object.
-    let mut de = serde_json::Deserializer::from_str(trimmed);
-    serde::de::IgnoredAny::deserialize(&mut de)
-        .map_err(|_| err(Code::Model, "invalid JSON"))?;
-    de.end()
-        .map_err(|_| err(Code::Model, "trailing data after JSON object"))?;
+    let raw = text.trim();
+    let body = fence_body(raw).unwrap_or(raw);
+    let invalid = || err(Code::Model, "response did not match review schema");
+    if let Ok(review) = serde_json::from_str::<RawReview>(body) {
+        return Ok(review);
+    }
+    let (fixed, count) = repair_fix_boundary(body).ok_or_else(invalid)?;
+    let review = serde_json::from_str::<RawReview>(&fixed).map_err(|_| invalid())?;
+    crate::telemetry::record(serde_json::json!({
+        "kind":"review.response_repaired","reason":"extra_brace_after_code_fix","count":count
+    }))?;
     Ok(review)
+}
+
+/// A complete code_fix may be followed by one surplus brace before
+/// verification or before the end of the finding.
+/// Skip whole JSON strings, including quoted code and escaped delimiters.
+/// Every other byte must pass the original strict decoder unchanged.
+fn repair_fix_boundary(body: &str) -> Option<(String, usize)> {
+    let mut rest = body;
+    let mut stack = Vec::new();
+    let mut output = String::new();
+    let mut copied = 0;
+    let mut count = 0;
+    while !rest.is_empty() {
+        let start = rest;
+        match rest.as_bytes()[0] {
+            b'"' => {
+                let mut string =
+                    serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
+                string.next()?.ok()?;
+                rest = &rest[string.byte_offset()..];
+                let Some(tail) = rest.trim_start().strip_prefix(':') else {
+                    continue;
+                };
+                if stack == b"{" && start.starts_with("\"findings\"") {
+                    let array = tail.trim_start();
+                    rest = array.strip_prefix('[')?;
+                    stack.push(b'f');
+                } else if stack == b"{f{" && start.starts_with("\"code_fix\"") {
+                    let fix = tail.trim_start();
+                    if !fix.starts_with('{') {
+                        continue;
+                    }
+                    let mut value =
+                        serde_json::Deserializer::from_str(fix).into_iter::<RawCodeFix>();
+                    value.next()?.ok()?;
+                    rest = &fix[value.byte_offset()..];
+                    let boundary = rest.trim_start();
+                    if let Some(after) = boundary.strip_prefix('}') {
+                        let before_verification = after.trim_start().strip_prefix(',').is_some_and(|s| {
+                            s.trim_start()
+                                .strip_prefix("\"verification\"")
+                                .is_some_and(|s| s.trim_start().starts_with(':'))
+                        });
+                        let before_end = after.trim_start().strip_prefix('}').is_some_and(|s| {
+                            let next = s.trim_start();
+                            next.starts_with(']') || next.strip_prefix(',')
+                                .is_some_and(|tail| tail.trim_start().starts_with('{'))
+                        });
+                        if before_verification || before_end {
+                            let end = body.len() - boundary.len();
+                            output.push_str(&body[copied..end]);
+                            copied = end + 1;
+                            rest = after;
+                            count += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            b'{' | b'[' if stack.len() >= 128 => return None,
+            b'{' | b'[' => stack.push(rest.as_bytes()[0]),
+            b'}' if stack.pop()? != b'{' => return None,
+            b']' if !matches!(stack.pop()?, b'[' | b'f') => return None,
+            _ => {}
+        }
+        rest = &rest[rest.chars().next()?.len_utf8()..];
+    }
+    if count == 0 || !stack.is_empty() {
+        return None;
+    }
+    output.push_str(&body[copied..]);
+    Some((output, count))
+}
+
+fn fence_body(raw: &str) -> Option<&str> {
+    raw.strip_prefix("```json\n")
+        .or_else(|| raw.strip_prefix("```\n"))?
+        .strip_suffix("\n```")
+        .map(str::trim)
 }
 
 /// Unwrap exactly one ```json ... ``` or ``` ... ``` fence if the whole string
 /// is fenced; otherwise return it unchanged.
 pub(crate) fn unwrap_fence(raw: &str) -> &str {
-    for prefix in ["```json\n", "```\n"] {
-        if let Some(rest) = raw.strip_prefix(prefix) {
-            if let Some(inner) = rest.strip_suffix("\n```") {
-                let inner = inner.trim();
-                if serde_json::from_str::<serde::de::IgnoredAny>(inner).is_ok() {
-                    return inner;
-                }
-            }
-        }
-    }
-    raw
+    fence_body(raw)
+        .filter(|inner| serde_json::from_str::<serde::de::IgnoredAny>(inner).is_ok())
+        .unwrap_or(raw)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoints_only_repeated_large_system_prompts_in_one_review() {
+        let mut model = ReviewModel::with_test_client(
+            Client::from_conf(aws_sdk_bedrockruntime::Config::builder()
+                .behavior_version_latest().region(aws_config::Region::new("us-east-1")).build()));
+        let system = "A".repeat(9000);
+        assert!(!model.repeat_checkpoint(&system));
+        model.cache_repeated_system = true;
+        assert!(!model.repeat_checkpoint(&system));
+        assert!(model.repeat_checkpoint(&system));
+        assert!(!model.repeat_checkpoint(&format!("{system}!")));
+        assert!(!model.repeat_checkpoint("short"));
+        assert!(!model.repeat_checkpoint("short"));
+    }
 
     #[test]
     fn large_output_allowances_accept_larger_responses_with_a_bounded_buffer() {
@@ -423,9 +573,64 @@ mod tests {
     }
 
     #[test]
+    fn repairs_only_extra_finding_closures_after_complete_code_fixes() {
+        let finding = r#"{"title":"Missing branch","severity":"P2","path":"src/lib.rs","start_line":7,"end_line":7,"reason":"Input is ignored","suggestion":"Handle input","code_fix":{"original":["take(x)"],"replacement":["take(y)","// ]}},\"verification\": literal"]}},"verification":"Check both inputs"}"#;
+        let body = format!(
+            r#"{{"summary":"Özet","decision":"needs_changes","findings":[{finding},{finding}]}}"#
+        );
+        assert!(serde_json::from_str::<RawReview>(&body).is_err());
+        let (fixed, count) = repair_fix_boundary(&body).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(fixed.len() + count, body.len());
+        let response = parse_review(&body).unwrap();
+        assert_eq!(response.findings.len(), 2);
+        assert_eq!(
+            response.findings[0].code_fix.as_ref().unwrap().replacement[1],
+            "// ]}},\"verification\": literal"
+        );
+        let wrapped = format!("```json\n{body}\n```");
+        assert!(parse_review(&wrapped).is_ok());
+        assert!(repair_fix_boundary(&fixed).is_none());
+        for malformed in [
+            format!("{body} trailing"),
+            body.replace("\"P2\"", "\"P9\""),
+            body.replace(
+                "\"verification\":\"Check",
+                "\"verification\":\"first\",\"verification\":\"Check",
+            ),
+            body.replace("\"verification\":\"Check", "\"unknown\":\"Check"),
+            body.replace("]}}", "]}}}"),
+            body.replace("\"replacement\":", "\"unexpected\":"),
+            body.replace(
+                "\"verification\":\"Check",
+                "\"title\":\"duplicate\",\"verification\":\"Check",
+            ),
+            body.replace("\"summary\":", "\"extra\":0,\"summary\":"),
+            body[..body.len() - 1].to_owned(),
+        ] {
+            assert!(parse_review(&malformed).is_err());
+        }
+    }
+
+    #[test]
+    fn repairs_trailing_fix_before_next_finding_and_end_of_list() {
+        let finding = r#"{"title":"Missing branch","severity":"P2","path":"src/lib.rs","start_line":7,"end_line":7,"reason":"Input is ignored","suggestion":"Handle input","verification":"Check both inputs","code_fix":{"original":["take(x)"],"replacement":["take(y)"]}}}"#;
+        let body = format!(
+            r#"{{"summary":"ok","decision":"needs_changes","findings":[{finding}, {finding} ]}}"#
+        );
+        assert_eq!(repair_fix_boundary(&body).unwrap().1, 2);
+        assert_eq!(parse_review(&body).unwrap().findings.len(), 2);
+        assert!(parse_review(&body.replace("]}}}", "]}}}}")).is_err());
+        assert!(parse_review(&body.replace("\"replacement\"", "\"wrong\"")).is_err());
+        assert!(parse_review(&body.replace("]}}}", "]}}")).is_ok());
+    }
+
+    #[test]
     fn rejects_unknown_fields() {
         let bad = r#"{"summary":"s","decision":"ready_for_human","findings":[],"extra":1}"#;
-        assert!(parse_review(bad).is_err());
+        let error = parse_review(bad).unwrap_err();
+        assert_eq!(error.code, Code::Model);
+        assert_eq!(error.diagnostic_code(), "model.invalid_response");
     }
 
     #[test]
@@ -438,7 +643,8 @@ mod tests {
 
     #[test]
     fn unwraps_json_fence() {
-        let fenced = "```json\n{\"summary\":\"s\",\"decision\":\"ready_for_human\",\"findings\":[]}\n```";
+        let fenced =
+            "```json\n{\"summary\":\"s\",\"decision\":\"ready_for_human\",\"findings\":[]}\n```";
         assert!(parse_review(fenced).is_ok());
     }
 

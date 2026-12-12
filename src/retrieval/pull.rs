@@ -1,5 +1,7 @@
 //! Review-local vector search. Qdrant stores vectors and opaque identifiers.
 //! Excerpts always come from the pinned local diff or verified repository head.
+mod cache;
+pub(crate) mod semantic;
 use super::{
     chat,
     cohere::Bedrock,
@@ -47,6 +49,7 @@ impl Match {
 
 #[derive(Default)]
 pub struct Context {
+    pub(crate) index: Option<semantic::Index>,
     pub documents: HashSet<String>,
     evidence: HashMap<String, Value>,
     matches: Vec<Match>,
@@ -59,11 +62,12 @@ impl Context {
         Self { bytes: config.content_bytes, limit: config.max_files, ..Default::default() }
     }
 
-    pub fn supported_paths(&self) -> HashSet<&str> {
+    pub fn supported_paths(&self, seen: &HashMap<String, HashSet<String>>) -> HashSet<&str> {
         self.matches.iter()
             .filter(|m| self.limit > 0 && m.evidence.iter().any(|key| {
                 let source = &self.evidence[key];
-                verified_implementation(source) && 2 + serde_json::to_vec(source).unwrap().len() <= self.bytes
+                !seen.get(&m.path).is_some_and(|keys| keys.contains(key))
+                    && verified_implementation(source) && 2 + serde_json::to_vec(source).unwrap().len() <= self.bytes
             }))
             .map(|m| m.path.as_str())
             .collect()
@@ -83,6 +87,35 @@ impl Context {
         ranges.into_iter().map(|(_,v)| json!({"path":v["path"],"start_line":v["start_line"],"end_line":v["end_line"],"source":v["source"]})).collect()
     }
 
+    fn matching(&self, files: &[ChangedFile]) -> Vec<&Match> {
+        let mut ranges = HashMap::<&str, Vec<&LineEdit>>::new();
+        for f in files {
+            ranges.entry(&f.path).or_default().extend(&f.edits);
+        }
+        self
+            .matches
+            .iter()
+            .filter(|m| {
+                ranges
+                    .get(m.path.as_str())
+                    .is_some_and(|edits| edits.iter().any(|e| overlaps(e, &m.edit)))
+            })
+            .collect()
+    }
+
+    // Only debit excerpts the provider actually saw. Another file may
+    // need the same implementation for a different question.
+    pub(crate) fn mark_sent(
+        &self, files: &[ChangedFile], count: usize, seen: &mut HashMap<String, HashSet<String>>,
+    ) {
+        if count == 0 { return; }
+        let sent: HashSet<_> = self.select_keys(files).into_iter().take(count).collect();
+        for m in self.matching(files) {
+            seen.entry(m.path.clone()).or_default().extend(
+                m.evidence.iter().filter(|key| sent.contains(key.as_str())).cloned());
+        }
+    }
+
     /// Round robin over code fragments so one long implementation cannot fill
     /// the whole batch with its first hit list.
     pub fn select(&self, files: &[ChangedFile]) -> Vec<&Value> {
@@ -90,6 +123,51 @@ impl Context {
             .into_iter()
             .map(|key| &self.evidence[key])
             .collect()
+    }
+
+    /// Optional focus passes already have the primary changes. Prefer one
+    /// ranked excerpt per related path before more excerpts from the same
+    /// file. Do not send target text that is fully present in the prompt.
+    pub(crate) fn focus_keys(&self, files: &[ChangedFile]) -> Vec<&str> {
+        let keys = self.select_keys(files);
+        let mut paths = HashSet::new();
+        let mut first = Vec::new();
+        let mut extra = Vec::new();
+        for key in keys {
+            let v = &self.evidence[key];
+            let path = v["path"].as_str().unwrap_or_default();
+            if files.iter().filter(|f| f.path == path).any(|f| {
+                if let Some(hunk) = v["hunk"].as_str() {
+                    return f.hunk_text.contains(hunk);
+                }
+                let line = |key: &str| v[key].as_u64().and_then(|n| u32::try_from(n).ok());
+                if let (Some(start), Some(end), Some(text)) =
+                    (line("start_line"), line("end_line"), v["content"].as_str())
+                {
+                    return crate::git::selected_lines(&f.hunk_text, start, end)
+                        .is_some_and(|lines| lines.into_iter().eq(text.lines()));
+                }
+                false
+            }) {
+                continue;
+            }
+            if paths.insert(path) {
+                first.push(key);
+            } else {
+                extra.push(key);
+            }
+        }
+        let mut left = self.bytes.min(24_000).saturating_sub(2);
+        first.into_iter().chain(extra).filter(|key| {
+            let bytes = serde_json::to_vec(&self.evidence[*key]).unwrap().len() + 1;
+            if bytes > left { return false; }
+            left -= bytes;
+            true
+        }).collect()
+    }
+
+    pub(crate) fn focus_evidence(&self, files: &[ChangedFile]) -> Vec<&Value> {
+        self.focus_keys(files).into_iter().map(|key| &self.evidence[key]).collect()
     }
 
     /// Pair only requests sharing at least half of the smaller evidence payload.
@@ -117,19 +195,7 @@ impl Context {
     }
 
     pub(crate) fn select_keys(&self, files: &[ChangedFile]) -> Vec<&str> {
-        let mut ranges = HashMap::<&str, Vec<&LineEdit>>::new();
-        for f in files {
-            ranges.entry(&f.path).or_default().extend(&f.edits);
-        }
-        let matching: Vec<_> = self
-            .matches
-            .iter()
-            .filter(|m| {
-                ranges
-                    .get(m.path.as_str())
-                    .is_some_and(|edits| edits.iter().any(|e| overlaps(e, &m.edit)))
-            })
-            .collect();
+        let matching = self.matching(files);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let mut bytes = 2;
@@ -249,6 +315,7 @@ impl DocumentVectors for Bedrock {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn retrieve(
     p: &Pipeline<'_>,
     documents: &impl DocumentVectors,
@@ -256,6 +323,7 @@ pub async fn retrieve(
     files: &[ChangedFile],
     manifest: Option<&Manifest>,
     focus: &str,
+    reuse_on_throttle: bool,
     limit: usize,
 ) -> Result<Option<Context>> {
     let rev = job.target_revision();
@@ -291,6 +359,7 @@ pub async fn retrieve(
         &parts,
         manifest,
         focus,
+        reuse_on_throttle,
         &mut context,
     )
     .await;
@@ -307,6 +376,18 @@ pub async fn retrieve(
     Ok(Some(context))
 }
 
+// A throttled supplementary query can use the same pinned fragment
+// vector as non-reranked hunks. Still rerank and verify all returned sources.
+fn query_vector(query: Result<Vec<f32>>, document: Vec<f32>, reuse: bool) -> Result<Vec<f32>> {
+    match query {
+        Err(e) if reuse && e.code == Code::Retrieval && e.reason == super::cohere::THROTTLED => {
+            crate::telemetry::record(json!({"kind":"review.query_vector_reused","reason":"throttled"}))?;
+            Ok(document)
+        }
+        other => other,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn match_parts(
     p: &Pipeline<'_>,
@@ -318,18 +399,15 @@ async fn match_parts(
     parts: &[Part],
     manifest: Option<&Manifest>,
     focus: &str,
+    reuse_on_throttle: bool,
     context: &mut Context,
 ) -> Result<()> {
     let mut code_vectors = super::scratch::ScratchRecords::new()?;
+    let mut totals = cache::Totals::default();
     for batch in parts.chunks(16) {
-        let inputs = batch
-            .iter()
-            .map(|part| part.input.clone())
-            .collect::<Vec<_>>();
-        let vectors = documents.documents(&inputs).await?;
-        if vectors.len() != batch.len() {
-            return Err(err(Code::Retrieval, "PR embedding count mismatch"));
-        }
+        let page = cache::page(p.qdrant, ns, &p.schema, &p.config.embed_model, documents, route, batch, now, true).await?;
+        totals.add(&page);
+        let vectors = page.vectors;
         let mut points = Vec::with_capacity(batch.len());
         for (part, vector) in batch.iter().zip(vectors) {
             if chat::implementation(&part.file.path) {
@@ -347,6 +425,7 @@ async fn match_parts(
                 .await?,
         )?;
     }
+    totals.record()?;
     let by_id: HashMap<_, _> = parts.iter().map(|v| (v.id.as_str(), v)).collect();
     let mut verified = HashMap::new();
     let code_parts = parts.iter().filter(|p| chat::implementation(&p.file.path));
@@ -365,7 +444,7 @@ async fn match_parts(
             6000,
         );
         let vector = if rerank {
-            p.embedder.embed_query(&query)?
+            query_vector(p.embedder.embed_query(&query), document_vector, reuse_on_throttle)?
         } else {
             document_vector
         };
@@ -551,12 +630,49 @@ mod tests {
             matched.prioritize_implementation(&context.evidence);
             context.matches.push(matched);
         }
-        assert_eq!(context.supported_paths(), HashSet::from(["migrations/update.sql", "src/editor.ts"]));
+        let mut seen = HashMap::new();
+        context.mark_sent(std::slice::from_ref(&editor), 0, &mut seen);
+        assert_eq!(context.supported_paths(&seen).len(), 2);
+        context.mark_sent(std::slice::from_ref(&editor), 1, &mut seen);
+        assert_eq!(context.supported_paths(&seen), HashSet::from(["migrations/update.sql"]));
+        assert_eq!(context.supported_paths(&HashMap::new()), HashSet::from(["migrations/update.sql", "src/editor.ts"]));
         let main = context.select(&[migration, editor.clone()]);
         assert_eq!(main.iter().map(|v| v["path"].as_str().unwrap()).collect::<Vec<_>>(),
             ["src/pending.ts", "src/capacity.ts"]);
         context.limit = 1;
         assert_eq!(context.select(&[editor])[0]["path"], "src/capacity.ts");
+    }
+
+    #[test]
+    fn only_explicit_throttling_allows_the_pinned_vector() {
+        let rejected = || Err(err(Code::Retrieval, super::super::cohere::THROTTLED));
+        assert_eq!(query_vector(rejected(), vec![1.0], true).unwrap(), [1.0]);
+        assert!(query_vector(rejected(), vec![1.0], false).is_err());
+        assert!(query_vector(Err(err(Code::Retrieval, "invalid embedding")), vec![1.0], true).is_err());
+        assert_eq!(query_vector(Ok(vec![0.5]), vec![1.0], true).unwrap(), [0.5]);
+    }
+
+    #[test]
+    fn focus_prefers_distinct_sources_without_changing_primary_retrieval() {
+        let primary = file("src/a.rs", "call()");
+        let mut ctx = Context::new(&crate::config::RetrievalConfig {
+            content_bytes: 200_000, max_files: 20, ..Default::default()
+        });
+        let mut keys = vec!["same".to_string()];
+        ctx.evidence.insert(keys[0].clone(), json!({"source":"pull_request_diff",
+            "path":primary.path, "hunk":primary.hunk_text}));
+        for i in 0..10 {
+            let key = i.to_string();
+            let path = if i < 9 { "one" } else { "two" };
+            ctx.evidence.insert(key.clone(), json!({"source":"repository_head","path":path,
+                "content":"x".repeat(4000)}));
+            keys.push(key);
+        }
+        ctx.matches.push(Match {path:primary.path.clone(),edit:primary.edits[0].clone(),evidence:keys});
+        let files = [primary];
+        assert_eq!(ctx.select_keys(&files).len(), 11);
+        assert_eq!(ctx.focus_keys(&files), ["0","9","1","2","3"]);
+        assert!(serde_json::to_vec(&ctx.focus_evidence(&files)).unwrap().len() < 24_000);
     }
 
     #[test]

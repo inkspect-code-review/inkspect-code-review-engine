@@ -146,7 +146,7 @@ async fn persist_store(store: ScratchRecords<Chunk>, files: &mut SnapshotFiles, 
     Ok(())
 }
 
-async fn shared_page_lock(ns: &Namespace, schema: &Schema) -> Result<Option<std::fs::File>> {
+pub(super) async fn shared_page_lock(ns: &Namespace, schema: &Schema) -> Result<Option<std::fs::File>> {
     let Some(dir) = std::env::var_os("INKSPECT_EMBEDDING_RATE_DIR") else { return Ok(None) };
     let dir = std::path::PathBuf::from(dir).join("index-locks");
     let key = digest(&GoJson::Array(vec![ns.go_json(), schema.go_json()]));

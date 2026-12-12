@@ -22,10 +22,22 @@ pub enum ReviewLanguage {
     PullRequest,
 }
 
+/// Experimental strategies for full pull-request reviews. Never read from the PR.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStrategy {
+    #[default]
+    Current,
+    Classic,
+    Agentic,
+}
+
 /// Operator-owned configuration. Loaded once at startup from a trusted file
 /// and/or environment; a job can never override any of it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
+    #[serde(default)]
+    pub review_strategy: ReviewStrategy,
     #[serde(default)]
     pub review_language: ReviewLanguage,
     #[serde(default)]

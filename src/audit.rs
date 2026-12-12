@@ -5,11 +5,20 @@ use std::path::Path;
 use crate::config::ReviewJob;
 use crate::error::{err, Code, Result};
 
-pub fn capture(part: usize, job: &ReviewJob, model: &str, region: &str, max_tokens: i32, system: &str, user: &str) -> Result<()> {
+pub fn capture(part: usize, job: &ReviewJob, model: &str, region: &str, max_tokens: i32, prompt: (&str, &str), cache: (bool, Option<usize>)) -> Result<()> {
+    let (system, user) = prompt;
     let Some(path) = std::env::var_os("INKSPECT_REVIEW_CONTEXT_FILE") else { return Ok(()); };
     let mut path = std::path::PathBuf::from(path);
     if part > 1 { path.set_file_name(format!("review-part-{part}-context.json")); }
-    write_private(&path, &document(job, model, region, max_tokens, system, user))
+    let mut doc = document(job, model, region, max_tokens, system, user);
+    if let Some(at) = cache.1 {
+        doc["request"]["messages"][0]["content"] = serde_json::json!([
+            {"text":&user[..at]}, {"cachePoint":{"type":"default"}}, {"text":&user[at..]}
+        ]);
+    } else if cache.0 {
+        doc["request"]["system"] = serde_json::json!([{"text":system},{"cachePoint":{"type":"default"}}]);
+    }
+    write_private(&path, &doc)
 }
 
 pub fn capture_fix_call(job: &ReviewJob, model: &str, region: &str, max_tokens: i32, system: &str, user: &str, attempt: usize, verification: bool) -> Result<()> {

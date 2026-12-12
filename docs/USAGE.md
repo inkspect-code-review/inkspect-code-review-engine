@@ -185,6 +185,130 @@ To add review focus, edit `review_notes`, for example:
 [{ "author": "reviewer", "body": "Focus on error handling and missing tests." }]
 ```
 
+### Choosing a PR review strategy
+
+The trusted host can select a strategy for full PR reviews. Existing hosts
+default to `current`. The two experimental strategies require
+`token_planned_review`. For example, set these fields in the host configuration.
+
+```json
+{
+  "token_planned_review": true,
+  "review_strategy": "agentic"
+}
+```
+
+| Strategy | Behavior |
+|---|---|
+| `current` | Standard pipeline with optional focus passes, independent verification and final assessment when needed. |
+| `classic` | One model call per fitting diff, with retrieved context and deterministic validation. This is a new baseline using the current prompt and report format. |
+| `agentic` | One reviewer per fitting diff. It requests evidence and proposes findings. A fresh call checks each change-requesting finding before publication. |
+
+Both experiments keep the normal exclusions, repository rules and any required
+index preparation. When using the eager retrieval path, an explicitly
+throttled supplementary query can reuse the original fragment vector
+and still rerank the results. The journal records this as
+`review.query_vector_reused`. A failed mandatory index build still stops
+the review.
+
+Both experiments split inputs that exceed the configured limits and skip
+separate focus passes. Classic skips independent verification and assessment.
+Agentic verifies after combining all parts.
+Follow-up reviews and jobs with prior threads use the current pipeline.
+The strategy setting applies to hosted pull-request jobs. It does not switch
+the local snapshot reviewer or the repair workflow.
+
+The agent receives the diff with source IDs for runs of at most five added
+lines. Its read-only requests can list eligible paths, read head or base
+lines, read a diff window, search for literals, find identifier references,
+or search tests and previously retrieved excerpts. Searches are bounded and
+may miss references. Tests are read as source. No commands from the reviewer
+are executed. A tool result is untrusted data.
+
+For a split review with tools available, the prompt asks the reviewer to
+investigate an interaction across files before submitting. If the model
+continues a valid request with a simulated result, the engine discards the
+continuation and executes only the request. A submission must stand alone.
+If an action is malformed and another turn has already been budgeted, the
+engine requests one final submission using only the actual observations
+and records `review.submission_retry`. This consumes a remaining turn.
+Invalid final submissions fail the review.
+
+The host retrieval limits can reduce the maximum of two tool rounds per
+part, six requests per round and 24,000 serialized result bytes per round.
+Zero retrieval bytes or files disables tool use. The planner checks space
+and spending headroom for another turn before offering tools. On eligible
+Bedrock hosts the immutable user prefix can be cached in the user role for
+the duration of the review. Cache writes count toward provider usage.
+
+The model must cite an added-line ID for each finding. References to unknown
+sources are rejected. A source link establishes what the reviewer saw.
+It does not independently establish the model's diagnosis. This mode does
+not generate inline replacement patches or diagrams. Inspect
+`review.reviewer_turn`, `review.tool`, `review.references_rejected` and
+`review.reviewer_complete` alongside `model.usage` when evaluating a run.
+
+### Independent checks in Agentic reviews
+
+Every P0, P1 and P2 candidate can affect the review decision. Each gets its
+own fresh request to the configured review model. The verifier sees the
+candidate title, reason and location alongside numbered source excerpts.
+It receives no reviewer transcript or suggested fix. When available,
+head locations cited by the reviewer are read again at the pinned revision.
+Base reads cannot serve as current head evidence. P3 comments keep their
+source references and remain nonblocking without a separate model check.
+
+The verifier looks for counterexamples and must support the trigger and
+decisive premise with exact source lines, including the changed location.
+For a disputed external contract it must cite evidence separate from the
+call site. One follow-up may repair a citation or supply newly found source.
+Initial excerpt selection targets 20,000 bytes for P2 and 32,000 for P0/P1.
+All requests share the review budget and host request limits.
+
+Only confirmed candidates survive these checks. A contradiction removes the
+candidate. Insufficient evidence creates a verification gap instead of a
+finding. Missing inputs, unavailable verification or an exhausted budget
+can leave coverage incomplete. An unresolved citation on P0/P1 also blocks a
+clean decision. If a candidate is removed, the engine discards stale prose,
+alignment and scores. With complete coverage it requests a new assessment
+limited to the remaining findings. Unavailable replacement scores stay blank.
+Inspect `review.agentic_verification` and `review.finding_verified` alongside
+`model.usage` for counts and individual outcomes.
+
+### PR vector reuse and on-demand search
+
+The review collection caches document vectors by tenant, repository,
+embedding model, schema and exact input (path and diff fragment including
+line coordinates). It stores an opaque ID, a type and an expiry alongside
+each vector. Source text and paths stay out of the cache payload. The engine
+rebuilds membership in memory from the current allowed diff on every attempt.
+It reuses identical fragments across retries and revisions. A moved hunk
+with different coordinates gets a new embedding. Expiry is 24 hours from
+creation. The last hour is reserved for active reviews. Later preparations
+remove expired points, so expiry does not guarantee immediate physical deletion.
+Current and Classic use temporary search points isolated to each attempt.
+`review.pr_vectors` counts reused and newly embedded fragments.
+
+With PR indexing enabled and positive retrieval query and candidate limits,
+Agentic uses `semantic_search` on demand. A single query searches this PR
+and the repository when indexed. PR text comes from the pinned diff. The
+engine checks repository hits against the head revision before reranking.
+Up to eight candidates per index enter a single ranking request and at most
+five results fit within a 12,000 byte result budget. Results are untrusted.
+Duplicate queries reuse results within the review. Each part can initiate up
+to four searches, with a review-wide ceiling of the smaller of 16 and
+`retrieval.queries`. Exact reads remain available without semantic search.
+An unavailable search is inconclusive. An empty result cannot prove absence.
+
+Inspect `review.semantic_search` for candidate and selection counts,
+`review.semantic_unavailable` for lookup failures and `review.semantic_evidence`
+for findings referencing a returned source location. These counters measure
+retrieval and citations. Correctness requires a separate evaluation.
+Document embedding, query embedding, reranking and generation are metered
+separately. A warm document cache can still incur query and inference costs.
+
+### Optional focus passes
+
 For token-planned PR reviews, the host may also set `focus_start_nano_usd`.
 The engine groups changed files by shared identifiers, starting with files cited
 by the main review. Each distinct main finding file is reserved as a primary
@@ -193,15 +317,27 @@ in one primary file are reviewed together. Subsequent passes follow changed-line
 to unique visible definitions and explicit source file references. With a clean
 main report, an explicit link can seed a pair of files. A remaining changed file
 can also receive a pass when retrieval supplies matching implementation code
-from the pinned repository. Each pass selects evidence for its own files within
+from the pinned repository that the main pass did not already receive for that
+file. Each pass selects evidence for its own files within
 `retrieval.content_bytes`, `retrieval.max_files` and the model's input limits.
 Passes end when all eligible files have been visited or admission stops them.
 A focused pass follows ownership and
 failure paths across its primary files. A literal file reference can bring a
 changed helper into the request as supporting evidence when its path is
 unambiguous. Findings must cite a changed line in a primary file.
-An in-flight pass can finish above this
-threshold. A missing model usage receipt stops additional passes. Existing
+Optional passes send selected windows of large diffs, preserving target line
+numbers. Directly linked sites and existing finding ranges take priority over
+the size target. Related files with new implementation evidence can share
+one pass. Each group selects up to 24,000 bytes of matching evidence, giving
+distinct source paths priority and excluding exact duplicates in its diff
+windows. The main review and evidence verifier keep the full diff.
+
+On Bedrock, token-planned reviews using `anthropic.claude-sonnet-4-6` with
+overage enabled and matching cache pricing can checkpoint a repeated system
+prompt. In the current strategy these checkpoints exclude the user payload. Compare cache reads and writes
+in `model.usage` when measuring cost.
+
+An in-flight pass can finish above the focus spending threshold. A missing model usage receipt stops additional passes. Existing
 request and operation limits still apply. Admission uses host-supplied cache
 rates in `focus_pricing` when available, or the configured input and output
 rates for the same model. A zero threshold disables the additional passes.
@@ -520,6 +656,49 @@ it is not a monetary spending cap. The context file records the exact prompt,
 including source snippets, immediately before sending it. Keep both private.
 Use a new context filename for each run: an existing capture is not overwritten,
 and a capture failure stops the model call.
+
+### Understanding verification and scores
+
+For a PR, discovery can suggest up to four literal source identifiers per
+candidate. The verifier prioritizes matching code within its context allowance.
+With repository retrieval enabled it can read matching excerpts from the
+pinned head, respecting file exclusions. Search hints are private and are
+omitted from the report.
+
+The engine can remove a surplus closing brace after a complete code fix
+before verification or the end of a finding. It can also read one final JSON verdict
+after introductory text. Both recoveries run locally, retain strict schema and
+source checks, and emit a `review.response_repaired` event. They require no
+additional model request.
+
+When two candidates share enough identical source text, the Bedrock verifier
+can send both in one request. The engine checks each answer against the
+candidate's own source list and location. A paired request emits one usage
+receipt and a `review.verification_pair` event identifying both candidates.
+Strictly budgeted calls remain sequential.
+
+The engine locates a unique quote within its cited excerpt and checks the
+observed lines against the changed location. Repeated quotes require an
+exact line number. A complete verdict with an invalid citation can receive one fresh check with
+selected source excerpts and an engine-generated reason code. The same
+second-call allowance covers a search for missing evidence. Both paths use
+the existing request and spending limits. A failed provider call or undecodable
+response does not trigger another verification request.
+
+A verification note can mean a claim remains unproven even though the review
+ran to completion. Check the gap's `blocking` flag and `run.coverage_complete`
+to distinguish that case from a missed source fragment or a failed check.
+The usage journal records `review.finding_location`, `review.citation_recheck`,
+`review.evidence_recheck`, `review.finding_verified`, `review.coverage_gap`
+and `review.score_rejected` when applicable. Count `model.started` events with
+phase `priority_verification` and match `model.usage` by `id` within one run
+to measure token use. A planned recheck can stop before inference.
+
+A PR quality deduction can describe a specific improvement without a blocking
+defect. A security deduction must also point to a finding at the cited line.
+Deductions need a visible added line, a rationale and a suggested improvement.
+If the score pair cannot be validated after assessment, the report can omit
+scores while retaining the verified findings.
 
 ## Planned: Inkspect AI as a provider
 

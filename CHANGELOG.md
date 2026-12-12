@@ -7,6 +7,25 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.0](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.2.4...v0.3.0) — 2026-12-12
+
+- 2026-12-12 — Verify Agentic P0, P1 and P2 findings individually against pinned source. Preserve P3 references and replace stale summaries and scores after removing unsupported candidates.
+
+- 2026-12-12 — Cache PR fragment embeddings in Qdrant for reuse across attempts and commits. Rebuild the allowed set from the pinned diff. Agentic can search that set and verified repository sources on demand, with bounded tool output and usage counters.
+
+- 2026-12-12 — Discard simulated continuations after tool requests and use at most one remaining Agentic turn for a malformed response. Never replay invalid model output.
+
+- 2026-12-12 — Reuse the pinned fragment vector for an explicitly throttled supplementary search in Classic and Agentic reviews. Keep reranking and source validation.
+- 2026-12-12 — Add opt-in Classic and Agentic strategies for token-planned PRs. Classic reviews each fitting diff in one pass. Agentic can request bounded source reads and submit findings with engine-assigned source IDs. The default strategy remains Current.
+- 2026-12-12 — Limit optional focus passes to relevant diff windows, skip redundant implementation lookups, and cache repeated system instructions for eligible Bedrock reviews.
+- 2026-12-12 — Share overlapping source excerpts between two verification candidates while checking each verdict against its own source indices and changed lines.
+- 2026-12-12 — Resolve unique verification quotes at their actual source lines. Require an exact line number for repeated matches and retain the changed-location check.
+- 2026-12-12 — Recover a surplus closing brace after a complete code fix before verification or the end of a finding. Accept a single terminal verification verdict after prose, retain source checks, and classify unrecoverable review schemas as invalid model responses.
+- 2026-12-12 — Include visible added-line ranges in the final PR assessment to ground score deductions in partial excerpts.
+- 2026-12-12 — Use model-suggested source identifiers during evidence selection. Allow an exact line number to disambiguate repeated quotes and one budgeted recheck for a completed verdict with invalid citations.
+- 2026-12-12 — Recover off-diff PR symptoms from verified causal edits, distinguish empty context from lost supporting code, and record rejection reasons in the usage journal.
+- 2026-12-12 — Require actionable PR score deductions tied to visible edits and check security deductions against finding locations.
+
 ## [0.2.4](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.2.3...v0.2.4) — 2026-12-11
 
 - 2026-12-11 — Remove the incomplete-check outcome from GitHub publication labels. Detailed reports retain coverage and verification notes.

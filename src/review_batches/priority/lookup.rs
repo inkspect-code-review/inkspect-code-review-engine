@@ -1,11 +1,11 @@
-//! Literal searches for evidence missing from the first verification request.
+//! Bounded literal searches for discovery hints and unresolved evidence.
 use super::{Location, PinnedHead, Retrieved};
 use crate::{config::RetrievalConfig, error::Result, retrieval::indexer};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{Mutex, OnceCell};
 
 #[derive(Default)]
-pub(super) struct Lookup {
+pub(in crate::review_batches) struct Lookup {
     paths: OnceCell<Vec<String>>,
     hits: Mutex<HashMap<String, Arc<OnceCell<Vec<String>>>>>,
 }
@@ -29,7 +29,7 @@ pub(super) fn literals(terms: &[String]) -> Vec<&str> {
 }
 
 impl Lookup {
-    async fn paths_for(
+    pub(in crate::review_batches) async fn paths_for(
         &self,
         head: &PinnedHead<'_>,
         sha: &str,

@@ -78,6 +78,9 @@ pub enum Severity {
 /// Final, verified finding. Shape matches the Go `domain.Finding`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
+    /// Discovery hints only. Never publish or restore model search terms.
+    #[serde(skip)]
+    pub(crate) evidence_terms: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisory: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
