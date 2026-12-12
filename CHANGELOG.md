@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.4](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.3...v0.3.4) — 2026-12-12
+
+- 2026-12-12 — Let Agentic verification include a small GitHub suggestion for a confirmed finding when every original line matches the reviewed diff. Keep findings with unusable optional edits.
+
 ## [0.3.3](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.2...v0.3.3) — 2026-12-12
 
 - 2026-12-12 — Accept a single final JSON-fenced review after introductory prose. Reject competing payloads and trailing text without retrying the model.

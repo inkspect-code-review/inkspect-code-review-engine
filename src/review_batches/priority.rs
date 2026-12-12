@@ -46,6 +46,8 @@ struct Citation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Verdict {
+    #[serde(default, deserialize_with = "crate::model::optional_field")]
+    code_fix: Option<crate::model::RawCodeFix>,
     status: Status,
     premise: String,
     external_contract: bool,
@@ -535,6 +537,7 @@ async fn shared_slot(directory: &std::path::Path) -> std::io::Result<std::fs::Fi
 }
 
 struct Check {
+    code_fix: Option<crate::model::RawCodeFix>,
     status: Status,
     evidence: Vec<Location>,
     reason: &'static str,
@@ -548,6 +551,7 @@ struct Check {
 impl Check {
     fn from_verdict(verdict: Option<Verdict>, sources: &[Retrieved], anchor: &Location) -> Self {
         let mut result = Self {
+            code_fix: None,
             status: Status::Insufficient,
             evidence: vec![],
             reason: "invalid_verdict",
@@ -572,6 +576,7 @@ impl Check {
             match v.checked(sources, anchor) {
                 Ok(locations) => {
                     result.status = v.status;
+                    result.code_fix = v.code_fix;
                     result.evidence = locations;
                     result.reason = "checked";
                 }
@@ -652,19 +657,23 @@ async fn check(
     retry: Option<&Check>,
 ) -> Result<Check> {
     let agentic = limits.borrow().agentic_verification;
-    let instructions = if f.severity == Severity::Low {
+    let mut instructions = if f.severity == Severity::Low {
         format!("{INSTRUCTIONS}\nThis P3 candidate proposes a nonblocking improvement. Require an observable maintenance or testing cost grounded in the changed source and a specific remedy that addresses it. Verify the suggestion independently. Cite the changed action as trigger and the evidence of cost as premise. Reject preferences, generic hardening, inferred absence of tests, and hypothetical compatibility requirements. Use insufficient if the cost or remedy cannot be established.")
     } else if agentic {
         format!("{INSTRUCTIONS}\nThis finding would affect the merge decision. Only confirm an observable defect introduced by this change. Look for a guard, caller, default or recovery path that prevents the claimed effect. A code smell, naming collision, hypothetical failure, or repeated assertion is insufficient. Validate the full claim including impact. For external behavior, cite a separate source for the contract. If the excerpts lack a decisive fact, use insufficient.")
     } else {
         INSTRUCTIONS.to_owned()
     };
+    if agentic {
+        instructions.push_str(r#"
+For a confirmed finding only, one additional optional key is allowed: "code_fix":{"original":["exact existing line"],"replacement":["complete corrected line"]}. Include it when a small, unambiguous change to the candidate's exact inclusive range fully fixes the problem. Copy ALL original lines verbatim including indentation, without line numbers. Preserve unrelated code. Use at most 20 replacement lines. Omit it if any precondition is unclear, other edits are needed, or the suggestion is unsafe. Judge the finding independently of the fix."#);
+    }
     let mut n = sources.len();
     let minimum_sources = if retry.is_some() { n.min(2).max(1) } else { 1 };
     while n >= minimum_sources {
         let numbered: Vec<_> = sources[..n].iter().enumerate().map(|(index,s)| json!({"source":index,"path":s.path,"start_line":s.start_line,"end_line":s.end_line,"content":s.content})).collect();
         let mut input = json!({"candidate":{"title":f.title,"reason":f.reason,"location":f.location},"sources":numbered});
-        if f.severity == Severity::Low {
+        if agentic || f.severity == Severity::Low {
             input["candidate"]["suggestion"] = json!(f.suggestion);
         }
         if let Some(first) = retry {
@@ -707,6 +716,7 @@ async fn check(
         n /= 2;
     }
     Ok(Check {
+        code_fix: None,
         status: Status::Insufficient,
         evidence: vec![],
         reason: "input_unavailable",
@@ -926,7 +936,7 @@ pub(super) async fn apply(
                 }
             }
         }
-        let (status, evidence, reason, blocking) = match checked {
+        let (status, evidence, reason, blocking, fix) = match checked {
             Ok(result) => {
                 let blocking = result.status == Status::Insufficient
                     && (result.citation_error.is_none()
@@ -937,7 +947,7 @@ pub(super) async fn apply(
                             | "no_new_evidence"
                             | "unsupported_external_contract"
                     );
-                (result.status, result.evidence, result.reason, blocking)
+                (result.status, result.evidence, result.reason, blocking, result.code_fix)
             }
             Err(e)
                 if matches!(
@@ -945,11 +955,11 @@ pub(super) async fn apply(
                     crate::error::Code::Model | crate::error::Code::ReviewBudget
                 ) =>
             {
-                (Status::Insufficient, vec![], e.code.as_str(), true)
+                (Status::Insufficient, vec![], e.code.as_str(), true, None)
             }
             Err(e) => return Err(e),
         };
-        Ok((status, evidence, reason, blocking && !optional))
+        Ok((status, evidence, reason, blocking && !optional, fix))
     };
     let mut outcomes = Vec::new();
     // Bound prepared excerpts in memory. Keep hard budget admission in
@@ -1009,13 +1019,18 @@ pub(super) async fn apply(
             .await?;
         outcomes.extend(batch);
     }
-    for (f, (status, evidence, reason, blocking)) in report
+    for (f, (status, evidence, reason, blocking, fix)) in report
         .findings
         .iter_mut()
         .zip(outcomes)
     {
         f.evidence_ids.clear();
         if status == Status::Confirmed {
+            if agentic {
+                f.replacement_lines = fix
+                    .filter(|change| change.replacement.len() <= 20)
+                    .and_then(|change| crate::review::verified_replacement(change, &f.location, diff));
+            }
             for location in evidence {
                 let record =
                     crate::domain::SourceEvidence::from_location(job, &f.revision, location);
@@ -1321,6 +1336,7 @@ mod tests {
             },
         ];
         let mut v = Verdict {
+            code_fix: None,
             missing_terms: None,
             missing_fact: None,
             status: Status::Confirmed,

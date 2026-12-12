@@ -2284,11 +2284,14 @@ mod tests {
                         "Note" => {
                             assert_eq!(c["suggestion"], "use one");
                             json!({"status":"confirmed","external_contract":false,"premise":"local evidence",
+                                "code_fix":{"original":["stale()"],"replacement":["newer()"]},
                                 "evidence":[{"source":path("notes.rs"),"quote":"notice()","role":"trigger"},
                                 {"source":path("notes.rs"),"quote":"notice()","role":"premise"}]})
                         }
                         "Zero rejected" => {
+                            assert_eq!(c["suggestion"], "use one");
                             json!({"status":"confirmed","external_contract":false,"premise":"zero rejected",
+                                "code_fix":{"original":["submit(0)"],"replacement":["submit(1)"]},
                             "evidence":[{"source":path("caller.rs"),"quote":"submit(0)","role":"trigger"},
                             {"source":path("guard.rs"),"quote":"rejectZero()","role":"premise"}]})
                         }
@@ -2351,6 +2354,14 @@ mod tests {
         assert_eq!(report.findings.len(), 2);
         assert_eq!(report.findings[0].evidence_ids.len(), 2);
         assert_eq!(report.findings[1].evidence_ids.len(), 1);
+        assert_eq!(report.findings[0].replacement_lines.as_ref().unwrap(), &["submit(1)"]);
+        assert!(report.findings[1].replacement_lines.is_none());
+        let mut published = report.clone();
+        crate::render::attach(&mut published);
+        let presentation = published.presentation.unwrap();
+        assert!(presentation.github_findings[&report.findings[0].id].contains("```suggestion\nsubmit(1)\n```"));
+        assert!(!presentation.github_findings[&report.findings[1].id].contains("```suggestion"));
+        assert!(!presentation.github_summary.contains("```suggestion"));
         assert_eq!(report.evidence.len(), 3);
         assert_eq!(report.diagram.as_ref().unwrap().title, "Submit value");
         assert_eq!(report.verification_gaps.len(), 1);

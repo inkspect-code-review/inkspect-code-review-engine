@@ -88,7 +88,7 @@ pub fn verified_resolutions(
     }).cloned().collect()
 }
 
-fn verified_replacement(
+pub(crate) fn verified_replacement(
     fix: crate::model::RawCodeFix, location: &Location, diff: &DiffSummary,
 ) -> Option<Vec<String>> {
     if fix.original == fix.replacement

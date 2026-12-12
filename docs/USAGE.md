@@ -257,6 +257,13 @@ It receives no reviewer transcript or suggested fix. When available,
 head locations cited by the reviewer are read again at the pinned revision.
 Base reads cannot serve as current head evidence.
 
+The existing Agentic verification call may propose an optional `code_fix`
+for a confirmed finding. A self-contained replacement of at most 20 lines
+appears as a GitHub suggestion only if the original lines match the complete
+reported range in the diff, including indentation. A missing, malformed or
+stale edit leaves the finding visible without an actionable patch. The engine
+does not execute the change or claim that repository tests passed.
+
 A P3 suggestion gets one independent check under the same spending limits.
 This check also sees the proposed remedy. It requires a concrete consequence
 and verifies the supporting lines. An unsupported P3 is dropped without
