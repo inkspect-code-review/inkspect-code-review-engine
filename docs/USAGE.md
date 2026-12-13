@@ -234,6 +234,42 @@ engine requests one final submission using only the actual observations
 and records `review.submission_retry`. This consumes a remaining turn.
 Invalid final submissions fail the review.
 
+Single-part Agentic reviews also request an investigation when added code
+contains both a data conversion and a service, storage or runtime boundary.
+The reviewer traces producers and consumers in both directions. A direct
+submission on this first turn triggers bounded supporting reads when the
+budget permits. Verification keeps prior source excerpts alongside new
+evidence on retry, subject to the request limits.
+For Rust changes the verifier can also read a sibling script referenced
+by a literal `include_str!` alongside its host code. These reads use the
+same pinned revision, ignore rules, file limits and secret checks.
+When multiple scripts are included, a changed sibling takes precedence,
+then one matching the host file stem. A host and script pair can satisfy
+the initial investigation without a separate model call to choose paths.
+The evidence still consumes a tool round and its byte and file allowances.
+
+For optional offline Rust evidence, set `INKSPECT_CRATE_CACHE` to an absolute
+directory of trusted, read-only crates.io archives named `name-version.crate`.
+For restricted environments, builders can set `INKSPECT_DEFAULT_CRATE_CACHE`
+at compile time. The runtime setting takes precedence. An empty runtime
+setting disables the cache even if the binary has a default.
+Use an operator-managed directory outside the reviewed checkout. Source
+excerpts may be sent to the configured model. The engine reads the pinned
+root `Cargo.lock` unless excluded. It skips ambiguous versions, mismatched
+SHA-256 digests and archives larger than 2 MB. No package is downloaded,
+unpacked to disk or executed. The initial resolver looks for explicit
+`Type::try_from` calls with an imported type and an implementation of
+`TryFrom<String>`. The reviewer must check the actual overload. Up to two
+matches and nearby helpers can accompany the investigation. The verifier
+checks quotes against the implementation. Repository citations point to
+the corresponding lock entry. When a verifier requests missing methods
+or iteration semantics, the same verified archive can supply bounded
+implementation and documentation excerpts on the existing retry. Missing
+evidence leaves the ordinary source checks in place. The verifier accepts
+up to 20 citations and checks each quote. In Rust documentation excerpts,
+a quote consisting entirely of doc lines may omit empty `///` separators.
+The reported range preserves original line numbers.
+
 The host retrieval limits can reduce the maximum of two tool rounds per
 part, six requests per round and 24,000 serialized result bytes per round.
 Zero retrieval bytes or files disables tool use. The planner checks space

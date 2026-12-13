@@ -2,6 +2,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) mod priority;
+mod contracts;
 mod focus_context;
 mod reviewer;
 use crate::config::{HostConfig, ReviewJob};
@@ -183,6 +184,8 @@ struct RequestLimits<'a> {
     window: Option<usize>,
     // Agentic follow-on requests share the same ledger as discovery.
     agentic_verification: bool,
+    contracts: Vec<contracts::Contract>,
+    embedded: Vec<[Retrieved;2]>,
     evidence_queries: usize,
     byte_limit: Option<usize>,
     budget: Option<&'a HostConfig>,
@@ -196,6 +199,8 @@ impl<'a> RequestLimits<'a> {
         Self {
             window,
             agentic_verification: false,
+            contracts: Vec::new(),
+            embedded: Vec::new(),
             evidence_queries: 0,
             byte_limit: None,
             language: host.review_language,

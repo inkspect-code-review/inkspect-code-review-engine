@@ -7,6 +7,13 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.7](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.6...v0.3.7) — 2026-12-13
+
+- 2026-12-13 — Prioritize changed embedded scripts and reuse verified dependency methods for missing evidence. Allow up to 20 independently checked citations for multi-step findings.
+- 2026-12-13 — Retain short import sections when clipping source and preserve Rustdoc citation ranges across empty documentation separators.
+- 2026-12-13 — Investigate data conversions at API, storage and runtime boundaries even in single-part Agentic reviews. Keep related source excerpts together across verification retries.
+- 2026-12-13 — Support offline Rust string conversion evidence from an optional operator-managed crate cache. Verify archive checksums against the pinned Cargo.lock before reading source.
+
 ## [0.3.6](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.5...v0.3.6) — 2026-12-13
 
 - 2026-12-13 — Keep score explanations consistent in the score table and improvement prompt. Use a verified finding title when the full reason and location exceed the display limit.

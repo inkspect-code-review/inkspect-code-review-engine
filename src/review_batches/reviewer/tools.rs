@@ -168,7 +168,101 @@ fn semantic_results(hits: &[Hit], ledger: &mut Ledger, limit: usize) -> Value {
     json!({"matches":matches,"exhaustive":false})
 }
 
+// Follow only explicit sibling source includes. These paths still go through
+// the pinned tree allowlist, ignore rules and secret checks in blob().
+fn embedded_script(line: &str) -> Option<&str> {
+    let (_, tail) = line.split_once("include_str!(\"")?;
+    let (name, _) = tail.split_once("\")")?;
+    (valid_path(name)
+        && !name.contains('/')
+        && matches!(
+            name.rsplit_once('.')?.1,
+            "js" | "mjs" | "py" | "rb" | "lua" | "sql" | "ts"
+        ))
+    .then_some(name)
+}
+
+fn preferred_script<'a>(
+    lines: &[&'a str],
+    path: &str,
+    diff: &DiffSummary,
+) -> Option<(usize, &'a str)> {
+    use std::path::Path;
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| embedded_script(line).map(|name| (i, name)))
+        .min_by_key(|(_, name)| {
+            let child = Path::new(path).with_file_name(name);
+            (
+                !diff.files.iter().any(|f| Path::new(&f.path) == child),
+                child.file_stem() != Path::new(path).file_stem(),
+            )
+        })
+}
+
 impl Repository<'_> {
+    pub async fn embedded_sources(
+        &mut self,
+        config: &crate::config::RetrievalConfig,
+    ) -> Vec<[Retrieved; 2]> {
+        use std::path::Path;
+        let mut out = Vec::new();
+        let mut remaining = config.content_bytes.min(20_000);
+        let mut reads = config.max_files.min(10);
+        let hosts: Vec<_> = self
+            .diff
+            .files
+            .iter()
+            .filter(|f| f.path.ends_with(".rs") && !f.unknown)
+            .map(|f| f.path.clone())
+            .collect();
+        for path in hosts {
+            if reads < 2 || remaining < 512 {
+                break;
+            }
+            reads -= 1;
+            let Some(body) = self.blob(&path, false).await else {
+                continue;
+            };
+            let lines: Vec<_> = body.lines().collect();
+            let Some((i, name)) = preferred_script(&lines, &path, self.diff) else {
+                continue;
+            };
+            let script = Path::new(&path)
+                .with_file_name(name)
+                .to_string_lossy()
+                .into_owned();
+            reads -= 1;
+            let Some(code) = self.blob(&script, false).await else {
+                continue;
+            };
+            let first = i.saturating_sub(44);
+            let end = (i + 33).min(lines.len());
+            let host = lines[first..end].join("\n");
+            let cost = host.len() + code.len() + path.len() + script.len() + 256;
+            if cost > remaining || code.trim().is_empty() || code.len() > 12_000 {
+                continue;
+            }
+            remaining -= cost;
+            out.push([
+                Retrieved {
+                    path,
+                    start_line: first as u32 + 1,
+                    end_line: end as u32,
+                    content: host,
+                },
+                Retrieved {
+                    path: script,
+                    start_line: 1,
+                    end_line: code.lines().count() as u32,
+                    content: code,
+                },
+            ]);
+        }
+        out
+    }
+
     // Match exact tree entries. The indexer admits regular blobs and omits symlinks.
     async fn paths(&mut self, base: bool) -> Option<&BTreeSet<String>> {
         let head = self.head?;
@@ -224,6 +318,7 @@ impl Repository<'_> {
             .collect();
         let mut seen = HashSet::new();
         let mut remaining = config.content_bytes;
+        let trace = super::boundary(&self.diff.files);
         let mut sources = Vec::new();
         for f in &report.findings {
             for id in &f.evidence_ids {
@@ -245,9 +340,17 @@ impl Repository<'_> {
                 if last > lines.len() {
                     continue;
                 }
-                for margin in [24, 0] {
-                    let start = first.saturating_sub(margin);
-                    let end = last.saturating_add(margin).min(lines.len());
+                // Include nearby callers of a cited support type. A read
+                // ending halfway through its consumer loses the contract.
+                let support = loc.path != f.location.path && trace;
+                let margins: &[(usize, usize)] = if support {
+                    &[(16, 128), (16, 80), (24, 24), (0, 0)]
+                } else {
+                    &[(24, 24), (0, 0)]
+                };
+                for &(before, after) in margins {
+                    let start = first.saturating_sub(before);
+                    let end = last.saturating_add(after).min(lines.len());
                     let content = lines[start..end].join("\n") + "\n";
                     let cost = content.len() + loc.path.len() + 128;
                     if cost > remaining.min(8500) {
@@ -437,6 +540,48 @@ impl Repository<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prefer_changed_script_over_first_include() {
+        let lines = [
+            r#"include_str!("other.js")"#,
+            r#"include_str!("host.js")"#,
+            r#"include_str!("codec.js")"#,
+        ];
+        let mut diff = DiffSummary { files: vec![] };
+        assert_eq!(
+            preferred_script(&lines, "pkg/host.rs", &diff),
+            Some((1, "host.js"))
+        );
+        diff.files.push(crate::git::ChangedFile {
+            path: "pkg/codec.js".into(),
+            base_path: String::new(),
+            kind: "modified".into(),
+            unknown: false,
+            edits: vec![],
+            hunk_text: String::new(),
+            excerpt: String::new(),
+        });
+        assert_eq!(
+            preferred_script(&lines, "pkg/host.rs", &diff),
+            Some((2, "codec.js"))
+        );
+    }
+    #[test]
+    fn script_links_are_local_source_only() {
+        assert_eq!(
+            embedded_script(r#"execute(include_str!("script.py"))"#),
+            Some("script.py")
+        );
+        for path in [
+            "../script.py",
+            "/script.js",
+            "private.env",
+            "code/worker.ts",
+            "secret.pem",
+        ] {
+            assert!(embedded_script(&format!("include_str!(\"{path}\")")).is_none());
+        }
+    }
     #[test]
     fn tool_arguments_and_paths_are_restricted() {
         for p in [

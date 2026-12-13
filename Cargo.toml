@@ -1,6 +1,6 @@
 [package]
 name = "inkspect-engine"
-version = "0.3.6"
+version = "0.3.7"
 edition = "2021"
 rust-version = "1.94.1"
 description = "AI code reviews for local projects and GitHub pull requests, with your own model credentials."
@@ -16,6 +16,9 @@ name = "inkspect-engine"
 path = "src/main.rs"
 
 [dependencies]
+flate2 = "1"
+tar = { version = "0.4.46", default-features = false }
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "process", "fs", "time", "io-util", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }

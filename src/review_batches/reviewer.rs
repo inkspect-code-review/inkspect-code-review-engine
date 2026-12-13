@@ -367,6 +367,144 @@ fn finish(
     Ok(report)
 }
 
+const TRACE: &str = r#"
+Start from concrete inputs at the changed public interface. Distinguish an adapter's handling of valid input from whether a specific upstream transport sends it. State the smallest reproducible case without assumptions about infrastructure.
+Trace each direction of a data boundary separately. Read the actual producer and consumer outside the patch, including intermediate adapters and the runtime implementation of familiar APIs. Locate definitions with search_code and read their bodies. Check the same field end to end. Try a minimal input accepted on one side but rejected, lost or recombined on the other. Compare repeated values, field-specific delimiters, byte and character ranges, nulls and error mappings. Also follow validation, database and API constraints. Name the exact governing standard for protocol semantics and cite the reachable local behavior. Do not assume a particular deployment or library version. For untrusted registry excerpts, verify the import and actual overload. The supporting ID refers to the version pin, never use it as the changed location. A sample credential or disposable test fixture alone does not demonstrate a live secret or production exposure.
+"#;
+
+fn append_contracts(
+    contracts: &[contracts::Contract],
+    diff: &DiffSummary,
+    ledger: &mut Ledger,
+    results: &mut Vec<Value>,
+    slots: usize,
+    limit: usize,
+) -> usize {
+    let mut used = 0;
+    for contract in contracts.iter().rev() {
+        if results.len() >= slots
+            || !diff
+                .files
+                .iter()
+                .any(|f| f.hunk_text.contains(&contract.symbol))
+        {
+            continue;
+        }
+        let id = format!("S{}", ledger.len() + 1);
+        let entry =
+            json!({"source":id,"pin":contract.pin,"untrusted_registry_source":contract.excerpts});
+        let size = entry.to_string().len() + 1;
+        if size + used > limit {
+            continue;
+        }
+        ledger.insert(
+            id,
+            LineSource {
+                location: contract.pin.clone(),
+                base: false,
+            },
+        );
+        results.push(entry);
+        used += size;
+    }
+    used
+}
+
+fn boundary(files: &[ChangedFile]) -> bool {
+    let mut conversion = false;
+    let mut endpoint = false;
+    for file in files {
+        if file.unknown
+            || !matches!(
+                file.path.rsplit('.').next(),
+                Some(
+                    "rs" | "ts"
+                        | "tsx"
+                        | "js"
+                        | "mjs"
+                        | "jsx"
+                        | "go"
+                        | "py"
+                        | "java"
+                        | "kt"
+                        | "cs"
+                        | "cpp"
+                        | "c"
+                        | "swift"
+                        | "rb"
+                        | "php"
+                        | "sql"
+                        | "proto"
+                        | "graphql"
+                        | "scala"
+                        | "ex"
+                        | "dart"
+                        | "zig"
+                        | "lua"
+                        | "vue"
+                        | "svelte"
+                )
+            )
+        {
+            continue;
+        }
+        for line in file.hunk_text.lines().filter_map(|s| s.strip_prefix('+')) {
+            let line = line.trim_start();
+            if ["//", "#", "/*", "* ", "--"]
+                .iter()
+                .any(|p| line.starts_with(p))
+            {
+                continue;
+            }
+            let lc = line.to_ascii_lowercase();
+            conversion |= [
+                "serialize",
+                "encode(",
+                "decode(",
+                "try_from(",
+                "from_value(",
+                "json.",
+                "json!",
+                "parse(",
+                "marshal",
+                "validate(",
+                "cast(",
+                "stringify(",
+                "to_bytes(",
+            ]
+            .iter()
+            .any(|s| lc.contains(s));
+            endpoint |= [
+                "request",
+                "response",
+                "headers",
+                "payload",
+                "query(",
+                "insert into",
+                "update ",
+                "constraint ",
+                "schema",
+                "execute(",
+                "fetch(",
+                ".send(",
+                ".write(",
+                ".publish(",
+                ".emit(",
+                "invoke(",
+                "runtime",
+                "ffi",
+                "rpc",
+            ]
+            .iter()
+            .any(|s| lc.contains(s));
+            if conversion && endpoint {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn envelope(nonce: &str, history: &[Value], rounds: usize, split: bool) -> String {
     format!(
         "\n{nonce}\n{}\n{nonce}",
@@ -443,6 +581,10 @@ async fn part(
             .map(|ctx| json!({"matching_evidence":ctx.focus_evidence(&diff.files)}))
     };
     let mut semantic_left = 4usize;
+    let trace = agent && boundary(&diff.files);
+    if trace {
+        system.push_str(TRACE);
+    }
     let mut semantic_sources = HashSet::new();
     let prefix = prompt.message(files, retrieved, context.as_ref(), None);
     let mut history = Vec::new();
@@ -461,7 +603,7 @@ async fn part(
                 &prompt.nonce,
                 &history,
                 rounds,
-                diff.files.len() < repo.diff.files.len(),
+                trace || diff.files.len() < repo.diff.files.len(),
             ));
         }
         let bytes = system.len() + user.len() + 4096;
@@ -511,10 +653,78 @@ async fn part(
                 continue;
             }
         }
+        // For explicit cross-runtime links we already know what to read.
+        // Spend a tool round on pinned evidence without paying the model to
+        // guess paths. Admission above reserved the complete next request.
+        if trace && history.is_empty() && rounds > 0 && !limits.embedded.is_empty() {
+            let mut results = Vec::new();
+            let mut left = round_bytes;
+            let slots = remaining_tools.min(REQUESTS);
+            for pair in &limits.embedded {
+                if slots - results.len() < 2 || !diff.files.iter().any(|f| f.path == pair[0].path) {
+                    continue;
+                }
+                let mut entries = Vec::new();
+                for source in pair {
+                    let id = format!("S{}", ledger.len() + entries.len() + 1);
+                    let entry = json!({"source":id,"path":source.path,"revision":"head","first":source.start_line,"last":source.end_line,"content":source.content});
+                    entries.push((
+                        id,
+                        entry,
+                        Location {
+                            path: source.path.clone(),
+                            start_line: source.start_line,
+                            end_line: source.end_line,
+                        },
+                    ));
+                }
+                let size = entries
+                    .iter()
+                    .map(|(_, v, _)| v.to_string().len() + 1)
+                    .sum::<usize>();
+                if size > left {
+                    continue;
+                }
+                left -= size;
+                for (id, entry, location) in entries {
+                    ledger.insert(
+                        id,
+                        LineSource {
+                            location,
+                            base: false,
+                        },
+                    );
+                    results.push(entry);
+                }
+            }
+            if !results.is_empty() {
+                let links = results.len();
+                left -= append_contracts(
+                    &limits.contracts,
+                    diff,
+                    &mut ledger,
+                    &mut results,
+                    slots,
+                    left,
+                );
+                remaining_tools -= results.len();
+                bytes_left -= round_bytes - left;
+                rounds = if remaining_tools == 0 || bytes_left < 512 {
+                    0
+                } else {
+                    rounds - 1
+                };
+                crate::telemetry::record(
+                    json!({"kind":"review.tool","name":"embedded_sources","bytes":round_bytes-left,"sources":links,"contracts":results.len()-links,"available":true}),
+                )?;
+                history.push(Value::Array(results));
+                continue;
+            }
+        }
         limits.remaining -= reserved;
         crate::telemetry::record(
             json!({"kind":"review.reviewer_turn","strategy":host.review_strategy,
-            "round":history.len(),"files":files.len(),"bytes":bytes,"rounds_left":rounds}),
+            "round":history.len(),"files":files.len(),"bytes":bytes,"rounds_left":rounds,"boundary":trace}),
         )?;
         if !agent {
             let raw = match model
@@ -556,8 +766,26 @@ async fn part(
             }
             x => x?,
         };
-        let expect_locale = limits.language == ReviewLanguage::PullRequest && limits.locale.is_none();
+        let expect_locale =
+            limits.language == ReviewLanguage::PullRequest && limits.locale.is_none();
         let action = match parse_action(&answer, expect_locale) {
+            Ok(Action::SubmitReview(_)) if trace && rounds > 0 && history.is_empty() => {
+                // A direct submission still gets one bounded supporting read.
+                Some(
+                    diff.files
+                        .iter()
+                        .filter(|f| !f.unknown && f.kind != "deleted")
+                        .take(2)
+                        .map(|f| tools::Tool::ReadFile {
+                            path: f.path.clone(),
+                            start: f
+                                .edits
+                                .first()
+                                .map_or(1, |e| e.target_start.saturating_sub(32).max(1)),
+                        })
+                        .collect(),
+                )
+            }
             Ok(Action::SubmitReview(s)) => {
                 match finish(*s, &ledger, model, job, (target, base), diff, limits) {
                     Ok(report) => {
@@ -596,7 +824,26 @@ async fn part(
         };
         let mut results = Vec::new();
         let mut left = round_bytes;
-        for request in requests.into_iter().take(remaining_tools) {
+        if trace && history.is_empty() && remaining_tools > 1 {
+            let used = append_contracts(
+                &limits.contracts,
+                diff,
+                &mut ledger,
+                &mut results,
+                remaining_tools - 1,
+                left / 2,
+            );
+            remaining_tools -= results.len();
+            bytes_left -= used;
+            left -= used;
+            if used > 0 {
+                crate::telemetry::record(
+                    json!({"kind":"review.tool","name":"locked_conversion","bytes":used,"sources":results.len(),"available":true}),
+                )?;
+            }
+        }
+        let slots = remaining_tools.min(REQUESTS.saturating_sub(results.len()));
+        for request in requests.into_iter().take(slots) {
             let key = serde_json::to_string(&request).map_err(|_| invalid())?;
             let request_bytes = key.len();
             if !previous.insert(key) {
@@ -655,22 +902,35 @@ async fn part(
 fn independent_flow(diagram: &Diagram, findings: &[Finding]) -> bool {
     if diagram.view != "current"
         || !diagram.evidence_ids.is_empty()
-        || diagram.nodes.iter().any(|n| n.issue || !n.evidence_ids.is_empty())
-        || diagram.edges.iter().any(|e| e.missing || !e.evidence_ids.is_empty())
+        || diagram
+            .nodes
+            .iter()
+            .any(|n| n.issue || !n.evidence_ids.is_empty())
+        || diagram
+            .edges
+            .iter()
+            .any(|e| e.missing || !e.evidence_ids.is_empty())
     {
         return false;
     }
-    let normalize = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let normalize = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
     let labels = std::iter::once(&diagram.title)
         .chain(diagram.nodes.iter().map(|n| &n.label))
         .chain(diagram.edges.iter().map(|e| &e.label))
         .map(|s| normalize(s))
         .collect::<Vec<_>>();
     !findings.iter().any(|f| {
-        [&f.id, &f.title, &f.reason, &f.suggestion, &f.verification].into_iter().any(|text| {
-            let claim = normalize(text);
-            !claim.is_empty() && labels.iter().any(|label| label.contains(&claim))
-        })
+        [&f.id, &f.title, &f.reason, &f.suggestion, &f.verification]
+            .into_iter()
+            .any(|text| {
+                let claim = normalize(text);
+                !claim.is_empty() && labels.iter().any(|label| label.contains(&claim))
+            })
     })
 }
 
@@ -715,6 +975,14 @@ pub(super) async fn run(
         head_paths: None,
         base_paths: None,
     };
+    if host.review_strategy == ReviewStrategy::Agentic
+        && host.retrieval.max_files > 1
+        && host.retrieval.content_bytes > 0
+        && boundary(&diff.files)
+    {
+        limits.embedded = repo.embedded_sources(&host.retrieval).await;
+        limits.contracts = contracts::load(head, &job.head_sha, &diff.files).await;
+    }
     let mut pending = vec![diff.files.clone()];
     let mut reports = Vec::new();
     crate::telemetry::record(json!({"kind":"review.plan","strategy":host.review_strategy,
@@ -789,13 +1057,16 @@ pub(super) async fn run(
             .count();
         let mut fallback_flow = None;
         if !result.findings.is_empty() {
-            fallback_flow = result.diagram.as_ref()
+            fallback_flow = result
+                .diagram
+                .as_ref()
                 .filter(|d| independent_flow(d, &result.findings))
                 .cloned();
             crate::telemetry::record(
                 json!({"kind":"review.agentic_verification","candidates":count,"notes":result.findings.len()-count}),
             )?;
             let mut context = repo.cited_head(&result, &host.retrieval).await;
+
             context.extend_from_slice(retrieved);
             priority::apply(
                 model,
@@ -828,6 +1099,33 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn boundary_needs_both_a_conversion_and_an_interface_in_added_code() {
+        let file = |path: &str, hunk: &str| ChangedFile {
+            path: path.into(),
+            base_path: path.into(),
+            kind: "modified".into(),
+            unknown: false,
+            edits: vec![],
+            hunk_text: hunk.into(),
+            excerpt: String::new(),
+        };
+        assert!(boundary(&[
+            file("codec.py", "+record = json.loads(raw)"),
+            file("service.go", "+client.Send(record)")
+        ]));
+        assert!(boundary(&[file("save.ts", "+validate(request.body)")]));
+        assert!(!boundary(&[file("guide.md", "+validate(request.body)")]));
+        assert!(!boundary(&[file(
+            "save.ts",
+            "-validate(request.body)\n+// validate(request.body)\n+let message=JSON.parse(raw)"
+        )]));
+        assert!(!boundary(&[file("client.ts", "+return fetch(url)")]));
+        assert!(envelope("n", &[], 2, true).contains("\"investigate_first\":true"));
+        assert!(envelope("n", &[], 0, true).contains("\"investigate_first\":false"));
+        assert!(envelope("n", &[json!([])], 1, true).contains("\"investigate_first\":false"));
+    }
+
     #[test]
     fn only_observed_target_additions_get_anchors() {
         let file = ChangedFile {
@@ -887,8 +1185,10 @@ mod tests {
         assert!(pinned.contains(CONTRACT_RULE));
         assert!(pinned.contains("Omit localization"));
         assert!(pinned.contains("Do not include localization in tool requests"));
-        assert!(prompts::review_system_prompt("nonce", ReviewLanguage::PullRequest)
-            .contains("top-level localization"));
+        assert!(
+            prompts::review_system_prompt("nonce", ReviewLanguage::PullRequest)
+                .contains("top-level localization")
+        );
     }
 
     #[test]
@@ -898,12 +1198,14 @@ mod tests {
             "severity":"P2","suggestion":"Remove timer","verification":"Check clock",
             "revision":SourceRevision::default(),"evidence_ids":[],
             "location":{"path":"page.rs","start_line":1,"end_line":1}
-        })).unwrap();
+        }))
+        .unwrap();
         let mut diagram: Diagram = serde_json::from_value(json!({
             "view":"current","title":"Render time",
             "nodes":[{"id":"a","label":"Read clock"},{"id":"b","label":"Render page"}],
             "edges":[{"from":"a","to":"b"}]
-        })).unwrap();
+        }))
+        .unwrap();
         let eligible = |d: &Diagram| independent_flow(d, std::slice::from_ref(&finding));
         assert!(eligible(&diagram));
         diagram.view = "proposed".into();
@@ -956,7 +1258,10 @@ mod tests {
             format!(r#"{review},"requests":[], "localization":{{"language":"en"}}}}"#),
             format!(r#"{review},"localization":{{"language":"tr"}}{locale}"#),
             format!(r#"{{"requests":[]{locale}"#),
-            sibling.replace(r#""summary""#, r#""localization":{"language":"tr"},"summary""#),
+            sibling.replace(
+                r#""summary""#,
+                r#""localization":{"language":"tr"},"summary""#,
+            ),
             surplus.replace(r#""findings":[]"#, r#""findings":[{}]"#),
         ] {
             assert!(parse_action(&bad, true).is_err());

@@ -355,12 +355,22 @@ pub(super) fn retry_sources(
     } else if let Some(index) = fresh.iter().position(at_site) {
         fresh.swap(0, index);
     }
-    for s in cited.iter().filter_map(|&i| seen.get(i)).take(12) {
+    for s in cited.iter().filter_map(|&i| seen.get(i)).take(super::MAX_CITATIONS) {
         if !super::covers(&fresh, s) {
             fresh.push(s.clone());
         }
     }
-    fresh
+    // An insufficient verdict may have no citations. Keep prior steps of
+    // the same path when adding a missing link, even for partial overlaps.
+    let mut remaining =
+        32_000usize.saturating_sub(fresh.iter().map(|s| s.content.len()).sum::<usize>());
+    for source in seen {
+        if source.content.len() <= remaining && !super::covers(&fresh, source) {
+            remaining -= source.content.len();
+            fresh.push(source.clone());
+        }
+    }
+    super::compact_sources(&fresh)
 }
 
 #[cfg(test)]
@@ -566,6 +576,7 @@ mod tests {
             end_line: 1,
         };
         assert!(retry_sources(&seen, &site, vec![], &[0, 1]).is_empty());
+        assert_eq!(retry_sources(&seen, &site, vec![source("guard.rb")], &[]).len(), 3);
         let retry = retry_sources(&seen, &site, vec![source("guard.rb")], &[0, 1, usize::MAX]);
         assert_eq!(
             retry.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
