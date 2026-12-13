@@ -243,8 +243,9 @@ the duration of the review. Cache writes count toward provider usage.
 
 The model must cite an added-line ID for each finding. References to unknown
 sources are rejected. A source link establishes what the reviewer saw.
-It does not independently establish the model's diagnosis. This mode does
-not generate inline replacement patches or diagrams. Inspect
+It does not independently establish the model's diagnosis. The reviewer
+can include a structured diagram of the observed flow. Only verification
+can supply an inline replacement patch in Agentic mode. Inspect
 `review.reviewer_turn`, `review.tool`, `review.references_rejected` and
 `review.reviewer_complete` alongside `model.usage` when evaluating a run.
 
@@ -273,8 +274,13 @@ GitHub can anchor it. It does not request changes in the engine decision.
 
 The verifier looks for counterexamples and must support the trigger and
 decisive premise with exact source lines, including the changed location.
-For a disputed external contract it must cite evidence separate from the
-call site. One follow-up may repair a citation or supply newly found source.
+Stable language and platform rules can explain a local effect, such as a
+callback reading a captured value. The verifier must identify the rule
+and quote the relevant code. It must check possible recovery paths and
+avoid inferring missing logic from a partial excerpt. Version-specific
+behavior, library defaults, service responses and product requirements
+still need evidence independent of the call site.
+One follow-up may repair a citation or supply newly found source.
 Initial excerpt selection targets 12,000 bytes for P3, 20,000 for P2 and 32,000 for P0/P1.
 All requests share the review budget and host request limits.
 
@@ -297,9 +303,16 @@ can leave coverage incomplete. An unresolved citation on P0/P1 also blocks a
 clean decision. If a candidate is removed, the engine discards stale prose,
 alignment and scores. It can request a new assessment of the visible changes
 even with incomplete coverage. Only surviving findings can lower a score.
-When no findings survive and verification gaps remain, the engine omits both
-scores and records `review.scores_withheld`. The summary and diagram can still
-appear. Unavailable replacement scores stay blank.
+When verification gaps remain, the full report and GitHub summary label the
+scores as partial. Even a pair of 5/5 scores only describes the reviewed
+scope. Unavailable or invalid replacement scores stay blank. The coverage
+status and review decision remain separate from the scores.
+
+If reassessment omits the diagram, Agentic can reuse the original validated
+current flow. Proposed changes, issue markers, missing edges, evidence
+references and labels that copy a candidate claim disqualify that diagram.
+This fallback does not require another model call.
+
 Inspect `review.agentic_verification` and `review.finding_verified` alongside
 `model.usage` for counts and individual outcomes.
 
@@ -738,6 +751,9 @@ with a note and its own location. Every cited edit must pass validation.
 A single suggestion at an overlapping location must identify one remedy.
 A list of quality improvements can refer to a group of overlapping findings.
 Only retained findings supply the public reasons and suggestions.
+The score table and improvement prompt share the same explanation. When a
+reason and its location exceed 600 bytes, the engine uses the verified
+finding title. Grouped deductions include only whole entries.
 A score of 5 means there was no supported deduction in
 the reviewed changes. Check coverage separately.
 If the score pair cannot be validated after assessment, the report can omit

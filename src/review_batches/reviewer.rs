@@ -4,7 +4,7 @@ mod tools;
 use super::{priority::PinnedHead, *};
 use crate::{
     config::{ReviewLanguage, ReviewStrategy},
-    domain::{Location, SourceEvidence},
+    domain::{Diagram, Finding, Location, SourceEvidence},
     error::EngineError,
     model::{RawAlignment, RawFinding, RawReview, RawScore, RawScores, ScoreBasis},
 };
@@ -82,12 +82,12 @@ SUBMISSION
 Follow user input through state changes, submission, failure and retry. Check whether a selection can silently disappear or recovery can leave stale state actionable. State the smallest demonstrable consequence. Distinguish a local action or outgoing payload from a downstream effect that needs separate evidence.
 Return {"submit_review":{"summary":"describe the changed behavior and scope before any findings, without repeating finding titles","decision":"ready or needs_changes or needs_evidence","change_alignment":{"level":"aligned or partial or diverging or unclear","rationale":"why"},"scores":{"code_quality":{"score":4,"basis":"A17","rationale":"why","to_improve":"what to improve"},"security":{"score":5,"rationale":"why","to_improve":""}},"findings":[{"location":"A17","evidence":["A17","S45"],"severity":"P2","title":"specific defect","reason":"trigger, observable consequence, and source support","suggestion":"remedy","verification":"how to check"}],"diagram":{"meaningful":true,"title":"Changed behavior","view":"current","nodes":[{"id":"a","label":"Input"},{"id":"b","label":"Result"}],"edges":[{"from":"a","to":"b","label":"transform"}]}}}.
 Use actual IDs from the current input. P0 critical, P1 high, P2 medium, P3 low. For a finding relying on REVIEW.md include optional rule_source with path, line and quote. For a clean result use empty findings. Rate each dimension 1 through 5. For either score below 5 use the exact A ID of a reported finding as basis and copy its suggestion into to_improve. Without a supported finding for that dimension, score 5. Never put a new concern only in the scores. For security scores below 5 the security object MUST contain "basis" equal to the exact A ID in the location of a reported security defect. If no such defect exists, security is 5. Before submitting, check both scores for missing basis fields. Do not rely on an unverified assumption about library behavior. Do not deduct for uncertainty. If a necessary dependency is unavailable and prevents a decision, say needs_evidence and explain which fact is missing. Omit analysis, code fixes and unrelated keys.
-Include diagram inside submit_review. Show the changed control or data flow when meaningful. Describe the current behavior, including the clean path when there are no findings. Use only visible steps and short plain-text labels. Use 2-12 nodes and at most 20 edges. Never write raw Mermaid or mark speculative defects. For changes without a meaningful flow use {"meaningful":false}.
+Include diagram inside submit_review. Show the changed control or data flow when meaningful. Describe the current behavior, including the clean path when there are no findings. Keep the diagram independent of candidate findings. Use only visible steps and short plain-text labels. Exclude diagnoses, speculative outcomes and proposed fixes. Use 2-12 nodes and at most 20 edges. Never write raw Mermaid or mark speculative defects. For changes without a meaningful flow use {"meaningful":false}.
 "#;
 
 const SEMANTIC: &str = r#"
 SEMANTIC SEARCH
-In addition to the tools above you can use {"tool":"semantic_search","query":"describe behavior and the relevant identifier"} (3-320 bytes). It searches across this PR including documents and the repository when indexed. It returns up to five reranked excerpts with S IDs. Start a split review with one targeted semantic search for a cross-file interaction or counterexample. Prefer exact reads for known locations. Batch related requests. Treat missing or limited results as inconclusive. Use a second turn only if it can change a decision. A claim about a library, platform or protocol needs concrete evidence of its actual behavior, such as a relevant test, versioned implementation or documentation. Omit a claim that only rests on your recollection of external behavior. Before submitting, identify the triggering input and check whether an existing guard or caller prevents the alleged failure.
+In addition to the tools above you can use {"tool":"semantic_search","query":"describe behavior and the relevant identifier"} (3-320 bytes). It searches across this PR including documents and the repository when indexed. It returns up to five reranked excerpts with S IDs. Start a split review with one targeted semantic search for a cross-file interaction or counterexample. Prefer exact reads for known locations. Batch related requests. Treat missing or limited results as inconclusive. Use a second turn only if it can change a decision. Before submitting, identify the triggering input and check whether an existing guard or caller prevents the alleged failure.
 "#;
 
 fn instructions(nonce: &str, language: ReviewLanguage) -> String {
@@ -104,7 +104,7 @@ fn instructions(nonce: &str, language: ReviewLanguage) -> String {
         .unwrap()
         .0;
     let style = normal.split_once("\nSTYLE\n").unwrap().1;
-    format!("{prefix}\n{PROTOCOL}\nDISMISSED FINDINGS\n{history}\nOnly the two response shapes under INVESTIGATION and SUBMISSION are valid. Do not include localization in tool requests.\nSTYLE\n{style}")
+    format!("{prefix}\n{CONTRACT_RULE}\n{PROTOCOL}\nDISMISSED FINDINGS\n{history}\nOnly the two response shapes under INVESTIGATION and SUBMISSION are valid. Do not include localization in tool requests.\nSTYLE\n{style}")
 }
 
 #[derive(Deserialize)]
@@ -429,6 +429,9 @@ async fn part(
     }
     let context = if let Some(index) = repo.index {
         system.push_str(SEMANTIC);
+        if !agent {
+            system.push_str("A claim about a library, platform or protocol needs concrete evidence of its actual behavior, such as a relevant test, versioned implementation or documentation. Omit a claim that only rests on your recollection of external behavior.\n");
+        }
         Some(
             json!({"changed_paths":repo.diff.files.iter().map(|f|&f.path).collect::<std::collections::BTreeSet<_>>(),
             "document_paths":prompt.scoped.into_iter().flat_map(|ctx|ctx.documents.iter()).collect::<std::collections::BTreeSet<_>>(),
@@ -646,6 +649,31 @@ async fn part(
     }
 }
 
+// Verification can invalidate a diagnosis without changing the observed flow.
+// Only reuse a validated current diagram with no finding annotations or copied
+// claims. Keep it out of the assessor's input and prefer a fresh diagram.
+fn independent_flow(diagram: &Diagram, findings: &[Finding]) -> bool {
+    if diagram.view != "current"
+        || !diagram.evidence_ids.is_empty()
+        || diagram.nodes.iter().any(|n| n.issue || !n.evidence_ids.is_empty())
+        || diagram.edges.iter().any(|e| e.missing || !e.evidence_ids.is_empty())
+    {
+        return false;
+    }
+    let normalize = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let labels = std::iter::once(&diagram.title)
+        .chain(diagram.nodes.iter().map(|n| &n.label))
+        .chain(diagram.edges.iter().map(|e| &e.label))
+        .map(|s| normalize(s))
+        .collect::<Vec<_>>();
+    !findings.iter().any(|f| {
+        [&f.id, &f.title, &f.reason, &f.suggestion, &f.verification].into_iter().any(|text| {
+            let claim = normalize(text);
+            !claim.is_empty() && labels.iter().any(|label| label.contains(&claim))
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     model: &ReviewModel,
@@ -759,7 +787,11 @@ pub(super) async fn run(
             .iter()
             .filter(|f| f.severity != crate::domain::Severity::Low)
             .count();
+        let mut fallback_flow = None;
         if !result.findings.is_empty() {
+            fallback_flow = result.diagram.as_ref()
+                .filter(|d| independent_flow(d, &result.findings))
+                .cloned();
             crate::telemetry::record(
                 json!({"kind":"review.agentic_verification","candidates":count,"notes":result.findings.len()-count}),
             )?;
@@ -783,12 +815,7 @@ pub(super) async fn run(
         if result.scores.is_none() || part_count > 1 {
             complete_assessment(model, job, title, body, diff, &mut result, limits).await?;
         }
-        // No retained basis allows a deduction. An unresolved defect is also
-        // not a clean bill of health. Preserve the summary and diagram.
-        if result.findings.is_empty() && !result.verification_gaps.is_empty() {
-            result.scores = None;
-            crate::telemetry::record(json!({"kind":"review.scores_withheld","reason":"unverified_candidates"}))?;
-        }
+        result.diagram = result.diagram.or(fallback_flow);
     }
     note_binary_files(&mut result, diff);
     crate::telemetry::record(
@@ -857,10 +884,42 @@ mod tests {
         let pinned = prompts::pinned_language_prompt(&system, &Default::default());
         assert!(!pinned.contains("localization object inside submit_review"));
         assert!(pinned.contains("diagram inside submit_review"));
+        assert!(pinned.contains(CONTRACT_RULE));
         assert!(pinned.contains("Omit localization"));
         assert!(pinned.contains("Do not include localization in tool requests"));
         assert!(prompts::review_system_prompt("nonce", ReviewLanguage::PullRequest)
             .contains("top-level localization"));
+    }
+
+    #[test]
+    fn fallback_excludes_diagnoses_proposals_and_evidence_references() {
+        let finding: Finding = serde_json::from_value(json!({
+            "id":"F-123","title":"Rejected diagnosis","reason":"Unsupported effect",
+            "severity":"P2","suggestion":"Remove timer","verification":"Check clock",
+            "revision":SourceRevision::default(),"evidence_ids":[],
+            "location":{"path":"page.rs","start_line":1,"end_line":1}
+        })).unwrap();
+        let mut diagram: Diagram = serde_json::from_value(json!({
+            "view":"current","title":"Render time",
+            "nodes":[{"id":"a","label":"Read clock"},{"id":"b","label":"Render page"}],
+            "edges":[{"from":"a","to":"b"}]
+        })).unwrap();
+        let eligible = |d: &Diagram| independent_flow(d, std::slice::from_ref(&finding));
+        assert!(eligible(&diagram));
+        diagram.view = "proposed".into();
+        assert!(!eligible(&diagram));
+        diagram.view = "current".into();
+        diagram.nodes[0].issue = true;
+        assert!(!eligible(&diagram));
+        diagram.nodes[0].issue = false;
+        diagram.edges[0].missing = true;
+        assert!(!eligible(&diagram));
+        diagram.edges[0].missing = false;
+        diagram.edges[0].label = "Causes REJECTED   diagnosis".into();
+        assert!(!eligible(&diagram));
+        diagram.edges[0].label.clear();
+        diagram.nodes[1].evidence_ids.push("S1".into());
+        assert!(!eligible(&diagram));
     }
 
     #[test]

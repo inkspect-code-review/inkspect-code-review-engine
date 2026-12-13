@@ -32,13 +32,17 @@ pub fn attach_saved(report: &mut Report) -> crate::error::Result<()> {
     Ok(())
 }
 
+fn partial_review(report: &Report) -> bool {
+    !report.run.coverage_complete || report.decision == Decision::NeedsEvidence
+        || !report.verification_gaps.is_empty()
+}
+
 /// One source for CLI output, persisted reports, and both GitHub publishers.
 pub fn attach(report: &mut Report) {
     let labels = report.locale.labels();
     let full = markdown(report);
     let findings_only = report.run.status == "completed" && report.run.target.provider != "local"
-        && (report.decision == Decision::NeedsEvidence || !report.verification_gaps.is_empty()
-            || !report.run.coverage_complete);
+        && partial_review(report);
     let mut summary = if findings_only {
         render_markdown(report, false, true)
     } else {
@@ -157,10 +161,10 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
         }
     }
 
-    let no_findings_title = findings_only && report.findings.is_empty() && !omitted_findings;
-    let title = if no_findings_title {
-        headline(Decision::ReadyForReview, &report.locale)
-    } else if findings_only && report.decision == Decision::NeedsEvidence {
+    let partial = partial_review(report);
+    let empty_overview = findings_only && report.findings.is_empty() && !omitted_findings;
+    let title = if partial && (report.decision == Decision::ReadyForReview
+        || (findings_only && report.decision == Decision::NeedsEvidence)) {
         labels.review_summary.clone()
     } else {
         headline(report.decision, &report.locale)
@@ -204,6 +208,9 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
 
     if let Some(s) = &report.scores {
         b.push_str(&format!("### {}\n\n", labels.scores));
+        if partial && report.run.status == "completed" {
+            b.push_str(&format!("> {}\n\n", labels.partial_scores));
+        }
         b.push_str(&format!("| {} | {} | {} |\n| --- | :---: | --- |\n", labels.area, labels.score, labels.rationale));
         for (name, score) in [(&labels.quality, &s.code_quality), (&labels.security, &s.security)] {
             let area = name.replace(' ', "&nbsp;");
@@ -229,7 +236,7 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
         }
     }
 
-    if !findings_only && (!report.run.coverage_complete || report.run.status != "completed") {
+    if report.run.status != "completed" || (partial && report.scores.is_none()) {
         b.push_str(&format!("> {}\n\n", labels.incomplete));
     }
 
@@ -244,7 +251,7 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
     }
 
     if report.findings.is_empty() {
-        if !omitted_findings && !no_findings_title {
+        if !omitted_findings && !empty_overview {
             b.push_str(&format!("{}\n\n", labels.none));
         }
     } else {
@@ -282,7 +289,7 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
         b.push_str(&format!("> {}\n\n", md(&e.localized_note(&report.locale))));
     }
 
-    if !no_findings_title {
+    if !empty_overview {
         for note in &report.presentation_notes {
             b.push_str(&format!("> {}\n\n", md(note)));
         }
@@ -327,7 +334,7 @@ fn improvement_prompt(area: &str, s: &crate::domain::Score, locale: &crate::revi
     let mut prompt = fill(&labels.improve, &[("area", &name)]);
     prompt.push_str("\n\n");
     if !s.rationale.trim().is_empty() {
-        prompt.push_str(&format!("{}: {}\n\n", labels.context, sanitize_text(&s.rationale, 400)));
+        prompt.push_str(&format!("{}: {}\n\n", labels.context, sanitize_text(&s.rationale, usize::MAX)));
     }
     prompt.push_str(&format!("{}: {}", labels.task, sanitize_text(&s.to_improve, 500)));
 
@@ -576,6 +583,7 @@ mod tests {
         for (key, text) in [
             ("needs_changes", "Değişiklik gerekiyor"), ("intent", "PR amacıyla uyumu"),
             ("scores", "Puanlar"), ("quality", "Kod kalitesi"), ("context", "Bağlam"),
+            ("partial_scores", "Puanlar yalnızca incelenen değişiklikleri kapsar."),
             ("task", "Görev"), ("incomplete", "İnceleme kapsamı eksik"), ("findings", "Bulgular"),
             ("location", "Konum"), ("fix", "Düzeltme önerisi"), ("verification", "Doğrulama"),
             ("full_report", "Raporun tamamını aç"), ("footer", "İnceleyen: {brand} · {version}"),
@@ -607,7 +615,8 @@ mod tests {
         attach(&mut report);
         let stored: Report = serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
         let presentation = stored.presentation.as_ref().unwrap();
-        assert!(markdown(&stored).contains("İnceleme kapsamı eksik"));
+        assert!(markdown(&stored).contains("Puanlar yalnızca incelenen değişiklikleri kapsar."));
+        assert!(presentation.github_summary.contains("Puanlar yalnızca incelenen değişiklikleri kapsar."));
         assert!(!presentation.github_summary.contains("İnceleme kapsamı eksik"));
         let body = &presentation.github_summary;
         for label in ["## ⛔ Değişiklik gerekiyor", "PR amacıyla uyumu", "### Puanlar", "Kod&nbsp;kalitesi",
@@ -684,12 +693,27 @@ mod tests {
         let p = report.presentation.unwrap();
         assert!(p.github_summary.starts_with("## Review summary\n"));
         assert!(p.github_summary.contains("P3 × 1"));
+        assert!(p.github_summary.contains(&report.locale.labels().incomplete));
+        assert!(!p.github_summary.contains("### Scores"));
         assert_eq!(p.github_summary.matches("Duplicated limit").count(), 1);
         assert!(p.markdown.contains("Needs verification"));
     }
 
     #[test]
-    fn completed_partial_review_without_findings_keeps_verification_in_the_full_report() {
+    fn complete_review_without_gaps_keeps_the_clean_headline() {
+        let mut report = sample_report();
+        report.run.target.provider = "github".into();
+        let scores = report.scores.as_mut().unwrap();
+        scores.code_quality = scores.security.clone();
+        attach(&mut report);
+        let p = report.presentation.as_ref().unwrap();
+        assert!(p.github_summary.starts_with("## No blocking issues found\n"));
+        assert_eq!(p.github_summary.matches("5/5").count(), 2);
+        assert!(!p.github_summary.contains(&report.locale.labels().partial_scores));
+    }
+
+    #[test]
+    fn partial_review_labels_scores_but_keeps_gap_details_in_the_full_report() {
         let mut report = sample_report();
         report.run.target.provider = "github".into();
         report.run.coverage_complete = false;
@@ -704,12 +728,17 @@ mod tests {
         attach(&mut report);
         let p = report.presentation.as_ref().unwrap();
         let labels = report.locale.labels();
-        assert!(p.github_summary.starts_with(&format!("## {}", headline(Decision::ReadyForReview, &report.locale))));
+        assert!(p.github_summary.starts_with("## Review summary\n"));
+        assert!(!p.github_summary.contains(&labels.ready));
         assert!(!p.github_summary.contains(&labels.none));
         for section in ["Matches the PR goal.", "Tests do not cover the new path.", "No new external input.", "### Request flow", "```mermaid"] {
             assert!(p.github_summary.contains(section), "{section}");
         }
         assert!(!p.github_summary.contains(&labels.incomplete));
+        for body in [&p.github_summary, &p.markdown] {
+            assert!(body.contains(&format!("### Scores\n\n> {}\n\n| Area", labels.partial_scores)));
+            assert_eq!(body.matches(&labels.partial_scores).count(), 1);
+        }
         assert!(p.github_summary.contains(&labels.full_report));
         assert!(!p.github_summary.contains("Needs verification"));
         assert!(p.markdown.contains("examples/Dockerfile:12"));

@@ -20,6 +20,8 @@ pub struct Labels {
     pub diverging: String,
     pub unclear: String,
     pub scores: String,
+    #[serde(default)]
+    pub partial_scores: String,
     pub area: String,
     pub score: String,
     pub rationale: String,
@@ -110,7 +112,11 @@ impl TryFrom<RawLocale> for ReviewLocale {
             "und" | "zxx" => return Err("undetermined review language"),
             _ => raw
                 .labels
-                .map(|labels| {
+                .map(|mut labels| {
+                    // Older translated catalogs have only the general coverage notice.
+                    if labels.partial_scores.is_empty() {
+                        labels.partial_scores.clone_from(&labels.incomplete);
+                    }
                     let values = serde_json::to_value(&labels).unwrap();
                     let originals = serde_json::to_value(&*ENGLISH).unwrap();
                     for (key, original) in originals.as_object().unwrap() {
@@ -283,8 +289,11 @@ mod tests {
     fn custom_catalog_requires_plain_text_and_the_exact_placeholders() {
         let mut labels: serde_json::Value = serde_json::from_str(ENGLISH_CATALOG).unwrap();
         labels.as_object_mut().unwrap().remove("review_summary");
+        labels.as_object_mut().unwrap().remove("partial_scores");
+        labels["incomplete"] = json!("Couverture partielle.");
         let old: ReviewLocale = serde_json::from_value(json!({"language":"fr", "labels":labels})).unwrap();
         assert_eq!(old.labels().review_summary, "Inkspect");
+        assert_eq!(old.labels().partial_scores, "Couverture partielle.");
         labels["review_summary"] = json!("Résumé de la revue");
         labels["fix"] = json!("Correction proposée");
         labels["needs_changes"] = json!("Des changements sont nécessaires");

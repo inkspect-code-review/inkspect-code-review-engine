@@ -178,6 +178,66 @@ fn causal_location(diff: &DiffSummary, cause: &crate::model::ChangeEvidence) -> 
         .then_some(loc)
 }
 
+const SCORE_BYTES: usize = 600;
+
+/// Bound the displayed explanation once, before the table and prompt share it.
+/// A long unbroken sentence has no safe stopping point, so signal the omission.
+fn score_text(text: &str) -> String {
+    let clean = sanitize_text(text.trim(), usize::MAX);
+    if clean.len() <= SCORE_BYTES {
+        return clean;
+    }
+    let prefix = &clean[..clean.floor_char_boundary(SCORE_BYTES)];
+    for (i, c) in prefix.char_indices().rev() {
+        let end = i + c.len_utf8();
+        if matches!(c, '。' | '！' | '？' | '؟')
+            || (matches!(c, '.' | '!' | '?') && clean[end..].starts_with(char::is_whitespace))
+        {
+            return clean[..end].to_owned();
+        }
+    }
+    let short = &prefix[..prefix.floor_char_boundary(SCORE_BYTES - '…'.len_utf8())];
+    let end = short.rfind(char::is_whitespace).unwrap_or(short.len());
+    format!("{}…", short[..end].trim_end())
+}
+
+fn finding_rationale(finding: &Finding, line: u32, single: bool) -> String {
+    let location = format!(" ({}:{line})", finding.location.path);
+    if single {
+        let reason = sanitize_text(finding.reason.trim(), usize::MAX);
+        if reason.is_empty() {
+            return reason;
+        }
+        if reason.len() + location.len() <= SCORE_BYTES {
+            return format!("{reason}{location}");
+        }
+    }
+    // Prefer a complete verified title over a fragment of a long explanation.
+    let title = score_text(&finding.title);
+    if title.is_empty() || title.len() + location.len() > SCORE_BYTES {
+        return title;
+    }
+    format!("{title}{location}")
+}
+
+fn join_rationales(reasons: &[String]) -> String {
+    let mut text = String::new();
+    for (index, reason) in reasons.iter().enumerate() {
+        let separator = if index == 0 { "" } else { " · " };
+        let omitted = " · …";
+        let reserve = if index + 1 < reasons.len() { omitted.len() } else { 0 };
+        if index > 0 && text.len() + separator.len() + reason.len() + reserve > SCORE_BYTES {
+            if text.len() + omitted.len() <= SCORE_BYTES {
+                text.push_str(omitted);
+            }
+            break;
+        }
+        text.push_str(separator);
+        text.push_str(reason);
+    }
+    text
+}
+
 /// An explanation of a deduction must survive sanitization. PR deductions
 /// must point to a finding on a visible edit. Verification invalidates both
 /// scores whenever any candidate is removed.
@@ -195,7 +255,7 @@ pub(super) fn checked_scores(
             }));
             None
         };
-        let mut rationale = sanitize_text(&s.rationale, 400);
+        let mut rationale = score_text(&s.rationale);
         if !(1..=5).contains(&s.score) {
             return reject("score_range");
         }
@@ -266,15 +326,16 @@ pub(super) fn checked_scores(
                 let mut reasons = Vec::new();
                 let mut remedies = Vec::new();
                 for (f, line) in linked.values() {
-                    let reason = sanitize_text(if linked.len() == 1 { &f.reason } else { &f.title }, 400);
+                    let reason = finding_rationale(f, *line, linked.len() == 1);
                     let remedy = sanitize_text(&f.suggestion, 500);
                     if reason.trim().is_empty() || remedy.trim().is_empty() {
                         return reject("incomplete_score_finding");
                     }
-                    reasons.push(format!("{reason} ({}:{line})", f.location.path));
+                    reasons.push(reason);
                     remedies.push(remedy);
                 }
-                rationale = sanitize_text(&reasons.join(" · "), 600);
+                // Never split a path or a finding when grouping deductions.
+                rationale = join_rationales(&reasons);
                 to_improve = sanitize_text(&remedies.join(" "), 500);
             }
         }
@@ -716,6 +777,18 @@ mod tests {
             repository_id: "1".into(),
             revision_id: "abc".into(),
         }
+    }
+
+    #[test]
+    fn long_score_explanations_keep_complete_sentences_and_locations() {
+        let long = "ş".repeat(401);
+        assert_eq!(score_text(&format!("Safe in v1.2. {long}")), "Safe in v1.2.");
+        assert_eq!(score_text(&format!("変更なし。{long}")), "変更なし。");
+        let one = score_text(&long);
+        assert!(one.ends_with('…') && one.len() <= SCORE_BYTES);
+        let first = format!("{} (one.rs:1)", "A".repeat(310));
+        let second = format!("{} (two.rs:2)", "B".repeat(310));
+        assert_eq!(join_rationales(&[first.clone(), second]), format!("{first} · …"));
     }
 
     #[test]

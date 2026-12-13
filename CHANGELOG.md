@@ -7,6 +7,12 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.6](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.5...v0.3.6) — 2026-12-13
+
+- 2026-12-13 — Keep score explanations consistent in the score table and improvement prompt. Use a verified finding title when the full reason and location exceed the display limit.
+- 2026-12-13 — Distinguish stable platform semantics from external contracts in Agentic discovery and verification. Keep exact source checks for every priority.
+- 2026-12-13 — Keep an independent current-flow diagram when reassessment omits it. Label scores with partial verification in GitHub and full reports, including reviews with no confirmed findings.
+
 ## [0.3.5](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.4...v0.3.5) — 2026-12-12
 
 - 2026-12-12 — Search the repository index for missing verification evidence and follow unambiguous source references in documentation. Check excerpts against the reviewed commit.

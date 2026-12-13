@@ -14,6 +14,10 @@ use crate::retrieval::Retrieved;
 use crate::{prompts, review};
 use serde_json::{json, Value};
 
+// Keep discovery and verification consistent even without a semantic index.
+const CONTRACT_RULE: &str = r#"Trace the smallest observable effect from the supplied source. Stable, specified language and platform semantics can explain a local path without a separate repository test or specification. Examples include reading a snapshot versus subscribing to changes, a readiness callback that updates a flag without scheduling a redraw, and normal inline styles overriding normal author stylesheet rules. Identify the precise rule, reachable state and effect. For asynchronous paths, show a possible ordering and check recovery paths. Never infer absence from clipped code.
+Require independent evidence for version-specific behavior, browser policy, timing guarantees, library defaults, service responses and project requirements. Do not assume a fallback must provide the full experience. If the rule or environment is uncertain, seek evidence or leave the claim unconfirmed."#;
+
 /// Compare changed identifiers across the entire revision, including files in
 /// later batches. Keep the matching source lines, so consumers and definitions
 /// can be examined together regardless of which batch executes first.
@@ -1440,6 +1444,18 @@ mod tests {
         assert_eq!(good.code_quality.rationale, "Zero rejected (caller.rs:1)");
         assert_eq!(good.code_quality.to_improve, "Validate");
         assert!(good.security.to_improve.is_empty());
+        let mut detailed = findings.clone();
+        let reason = format!("{}The next request fails.", "A retry skips validation. ".repeat(17));
+        detailed[0]["reason"] = json!(reason);
+        let report = build(deduction.clone(), full.clone(), detailed.clone());
+        let expected = format!("{reason} (caller.rs:1)");
+        assert_eq!(report.scores.as_ref().unwrap().code_quality.rationale, expected);
+        let markdown = crate::render::markdown(&report);
+        assert!(markdown.contains(&format!("| {expected} |")));
+        assert!(markdown.contains(&format!("Context: {expected}\n")));
+        detailed[0]["reason"] = json!("A retry skips validation. ".repeat(30));
+        let short = build(deduction.clone(), full.clone(), detailed).scores.unwrap();
+        assert_eq!(short.code_quality.rationale, "Invalid input (caller.rs:1)");
         let mut ambiguous = findings.clone();
         let other = json!({"severity":"P3","title":"Repeated default","reason":"Duplicated",
             "suggestion":"Name the default.","verification":"Check","path":"caller.rs","start_line":1,"end_line":1});
@@ -2265,6 +2281,10 @@ mod tests {
                             "security":{"score":5,"rationale":"No exposure.","to_improve":[]}},
                         "change_alignment":{"level":"aligned","rationale":"Reviewed."}})
                 } else if let Some(c) = input.get("candidate") {
+                    let instructions = body["instructions"].as_str().unwrap();
+                    assert!(instructions.contains(CONTRACT_RULE));
+                    assert!(instructions.contains("external_contract=false"));
+                    assert!(instructions.contains("external_contract=true"));
                     let title = c["title"].as_str().unwrap();
                     assert!(checks.insert(title.to_string()));
                     let path = |p: &str| {
@@ -2305,6 +2325,8 @@ mod tests {
                         "reason":"rejectZero","suggestion":"use one","verification":"check"})
                     };
                     json!({"submit_review":{"summary":"Dropped summary","decision":"needs_changes",
+                        "diagram":{"meaningful":true,"title":"First flow","view":"current",
+                            "nodes":[{"id":"a","label":"Call"},{"id":"b","label":"Guard"}],"edges":[{"from":"a","to":"b"}]},
                         "scores":{"code_quality":{"score":1,"basis":"A2","rationale":"Dropped rationale","to_improve":"Dropped advice"},
                             "security":{"score":5,"rationale":"ok"}},
                         "findings":[claim("Dropped contradiction","P0","A2",json!([])),
@@ -2381,7 +2403,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agentic_unverified_only_keeps_flow_without_perfect_scores() {
+    async fn agentic_reassessment_keeps_independent_flow_and_scoped_scores() {
         check_reassessment(true).await;
     }
 
@@ -2393,6 +2415,9 @@ mod tests {
         provider.test_port = Some(listener.local_addr().unwrap().port());
         let model = ReviewModel::from_provider(provider, 4096);
         let server = std::thread::spawn(move || {
+            let flow = json!({"meaningful":true,"title":"Render time","view":"current",
+                "nodes":[{"id":"a","label":"Read clock"},{"id":"b","label":"Render page"}],
+                "edges":[{"from":"a","to":"b"}]});
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let (_, body) = read_request(&stream);
@@ -2407,20 +2432,21 @@ mod tests {
                     assert_eq!(input["changes"][0]["truncated"], true);
                     assert!(input["changes"][0]["diff"].as_str().unwrap().contains("+timestamp()"));
                     assert!(!text.contains("Rejected diagnosis"));
-                    json!({"summary":"The live page renders the timestamp.","decision":"ready","findings":[],
-                        "diagram":{"meaningful":true,"title":"Render time","view":"current",
-                            "nodes":[{"id":"a","label":"Read clock"},{"id":"b","label":"Render page"}],
-                            "edges":[{"from":"a","to":"b"}]},
+                    let mut assessment = json!({"summary":"The live page renders the timestamp.","decision":"ready","findings":[],
                         "scores":{"code_quality":{"score":5,"rationale":"The page renders the timestamp."},
                                   "security":{"score":5,"rationale":"Only a formatted time is exposed."}},
-                        "change_alignment":{"level":"aligned","rationale":"The page reads the clock on request."}})
+                        "change_alignment":{"level":"aligned","rationale":"The page reads the clock on request."}});
+                    if !agentic {
+                        assessment["diagram"] = flow.clone();
+                    }
+                    assessment
                 } else if agentic && input.get("candidate").is_some() {
                     json!({"status":"invalid"})
                 } else if agentic {
                     json!({"submit_review":{"summary":"Rejected diagnosis","decision":"needs_changes",
                         "scores":{"code_quality":{"score":1,"basis":"A1","rationale":"Rejected diagnosis","to_improve":"Remove clock."},
                           "security":{"score":5,"rationale":"OK"}},
-                        "diagram":{"meaningful":true,"title":"Rejected diagnosis","nodes":[{"id":"a","label":"a"},{"id":"b","label":"b"}],"edges":[{"from":"a","to":"b"}]},
+                        "diagram":flow,
                         "findings":[{"severity":"P2","title":"Rejected diagnosis","reason":"Not established","suggestion":"Check clock","verification":"Check it","location":"A1"}]}})
                 } else if input.get("candidate").is_some() {
                     json!({"status":"insufficient","external_contract":true,"premise":"Missing evidence",
@@ -2449,11 +2475,13 @@ mod tests {
         server.join().unwrap();
         crate::render::attach(&mut report);
         let body = &report.presentation.as_ref().unwrap().github_summary;
-        for expected in ["No blocking issues found","The live page renders the timestamp.","The page reads the clock on request."] {
+        for expected in ["## Review summary","The live page renders the timestamp.","The page reads the clock on request."] {
             assert!(body.contains(expected), "{expected}");
         }
-        assert_eq!(body.contains("5/5"), !agentic);
-        assert_eq!(report.scores.as_ref().map(|s| s.code_quality.score), (!agentic).then_some(5));
+        assert!(!body.contains("No blocking issues found"));
+        assert_eq!(body.matches("5/5").count(), 2);
+        assert_eq!(body.matches(&report.locale.labels().partial_scores).count(), 1);
+        assert_eq!(report.scores.as_ref().map(|s| s.code_quality.score), Some(5));
         assert!(!body.contains("4/5"));
         assert!(!body.contains("Inject the clock."));
         assert!(!body.contains("Rejected diagnosis"));

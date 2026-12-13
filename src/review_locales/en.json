@@ -11,6 +11,7 @@
   "diverging": "Diverging from stated intent",
   "unclear": "Unclear",
   "scores": "Scores",
+  "partial_scores": "Verification is incomplete. Scores reflect only the reviewed changes.",
   "area": "Area",
   "score": "Score",
   "rationale": "Rationale",
