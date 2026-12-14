@@ -1,4 +1,4 @@
-//! One paid request per verifier turn. Only the local worker can supply
+//! Each paid exchange is separately metered. Only the local worker can supply
 //! credentials and a destination. Never follow a redirect or replay a turn.
 use crate::{
     config::AgenticVerifier,
@@ -170,6 +170,16 @@ impl Transport {
         if !self.expected(&value) {
             return Err(invalid());
         }
+        if value["status"] == "incomplete"
+            && value["incomplete_details"]["reason"] == "max_output_tokens"
+        {
+            // Only a definitive, fully metered token cutoff can request a compact
+            // final answer. Discard all partial data before the CLI sees it.
+            return Ok((
+                json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}),
+                cost.ok_or_else(invalid)?,
+            ));
+        }
         if value["status"] != "completed" {
             return Err(err(Code::Model, "provider response incomplete or refused"));
         }
@@ -302,7 +312,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let client = Transport::connect(&config(), &url, "local-token").unwrap();
         let server = std::thread::spawn(move || {
-            for i in 0..4 {
+            for i in 0..5 {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -334,6 +344,10 @@ mod tests {
                     1 => value["status"] = json!("incomplete"),
                     2 => value["model"] = json!("other"),
                     3 => value["reasoning"]["effort"] = json!("low"),
+                    4 => {
+                        value["status"] = json!("incomplete");
+                        value["incomplete_details"] = json!({"reason":"max_output_tokens"});
+                    }
                     _ => (),
                 }
                 let header = if i == 0 {
@@ -345,7 +359,7 @@ mod tests {
                 write!(socket, "HTTP/1.1 200 OK\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
             }
         });
-        for i in 0..4 {
+        for i in 0..5 {
             let mut events = Vec::new();
             let request =
                 json!({"model":"test-model","reasoning":{"effort":"high"},"input":"private-input"});
@@ -355,7 +369,12 @@ mod tests {
                     Ok(())
                 })
                 .await;
-            if i == 0 {
+            if i == 4 {
+                let (cutoff, charged) = result.unwrap();
+                assert_eq!(cutoff["status"], "incomplete");
+                assert!(cutoff.get("output").is_none());
+                assert_eq!(charged, 30 * 3 + 15 * 10 + 60 + 10 * 5);
+            } else if i == 0 {
                 assert_eq!(result.unwrap().1, 30 * 3 + 15 * 10 + 60 + 10 * 5);
             } else {
                 assert_eq!(result.unwrap_err().code, Code::Model);

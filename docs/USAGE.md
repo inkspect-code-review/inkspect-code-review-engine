@@ -348,9 +348,12 @@ candidate descriptions, locations, severity, proposed P3 remedies and the
 changed file list. It reads the pinned base and head through three read-only
 tools, `Read`, `Grep` and `Glob`. The model uses high reasoning effort.
 The session can use up to ten inference calls and 64 tool calls within the
-review budget. The response allowance scales with the candidate count from
-3,400 to 32,768 tokens. No candidates means no CLI process. An oversized
-request or incomplete response cannot trigger a second session.
+review budget. The verifier leaves the output allowance to the provider
+unless a hard operator budget requires reserving the configured output limit.
+If the provider explicitly reports a metered output cutoff, the same session
+can request one compact final submission within the remaining budget.
+It discards the partial response and never retries ambiguous requests.
+No candidates means no CLI process.
 
 For each candidate, the model can confirm the finding, reject it as a false
 positive or leave it uncertain. The engine checks that the returned IDs and
@@ -362,11 +365,12 @@ A missing or unusable link does not change a verdict. Distinct confirmed
 findings remain separate even when their wording and source ranges overlap.
 A patch still has to match the original lines before it becomes a suggestion.
 
-A missing CLI or broken session produces `verifier_cli_unavailable`.
-A failed session never switches to the excerpt verifier. Missing results
-for P0 through P2 leave coverage incomplete. Inspect
-`review.verification_session` for the runner, candidate count, model requests
-and tool calls.
+When the CLI is required, a failed session or missing verdict fails the
+review before publication. An explicit uncertain verdict remains a valid
+result. Inspect `review.verification_session` for the runner, candidate count,
+model requests, tool calls, output cutoffs, completion and diagnostic code.
+GitHub headings use the Inkspect name and localized review outcome.
+A partial review cannot use the clean outcome heading.
 
 #### Excerpt verification without a CLI profile
 

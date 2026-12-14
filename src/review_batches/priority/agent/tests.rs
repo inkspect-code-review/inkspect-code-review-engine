@@ -121,10 +121,11 @@ impl Setup {
 
 async fn first_turn(start: Value) -> Result<Value> {
     assert_eq!(start["type"], "start");
+    assert!(start.get("max_output_tokens").is_none());
     Ok(json!({"type":"model","body":{
         "model":start["model"],"instructions":start["instructions"],"tools":start["tools"],
         "input":[{"role":"user","content":start["prompt"]}],"reasoning":{"effort":"high"},
-        "store":false,"stream":false,"tool_choice":"required","max_output_tokens":start["max_output_tokens"]
+        "store":false,"stream":false,"tool_choice":"required"
     }}))
 }
 
@@ -160,16 +161,19 @@ async fn cli_must_start_and_complete_the_same_metered_submission() {
                     return Ok(json!({"type":"tool","name":"Read","call_id":"r","arguments":{"path":"head/second.rs"}}));
                 }
                 Ok(json!({"type":"result","body":{"results":[answer("A","false_positive","head/first.rs")]}}))
-            }).await.unwrap();
+            }).await.err().expect("broken CLI must fail the review");
         assert_eq!(
             calls,
             usize::from(matches!(case, "altered" | "forged_tool"))
         );
-        assert_eq!(results[0].0, Status::Insufficient);
-        if case == "unavailable" {
-            assert_eq!(results[0].2, "verifier_cli_unavailable");
-        }
-        assert!(results[0].3);
+        assert_eq!(
+            results.code,
+            if case == "unavailable" {
+                Code::Container
+            } else {
+                Code::Model
+            }
+        );
     }
 }
 
@@ -451,7 +455,7 @@ async fn failures_are_not_retried_or_reported_as_clean() {
     let mut limits = RequestLimits::new(None, &setup.host);
     let mut optional = finding("second.rs");
     optional.severity = Severity::Low;
-    let mut report = setup.report(vec![optional, finding("first.rs")]);
+    let report = setup.report(vec![optional, finding("first.rs")]);
     let mut calls = 0;
     let results = run(
         &profile(),
@@ -470,26 +474,19 @@ async fn failures_are_not_retried_or_reported_as_clean() {
         first_turn,
     )
     .await
-    .unwrap();
+    .err()
+    .expect("a failed request must stop publication");
     assert_eq!(calls, 1);
-    apply_outcomes(
-        &setup.job,
-        &mut report,
-        &setup.diff,
-        VerificationMode::AgenticCli,
-        results,
-    )
-    .unwrap();
-    assert_eq!(report.decision, Decision::NeedsEvidence);
-    assert!(!report.run.coverage_complete);
-    assert_eq!(report.verification_gaps.len(), 1);
-    assert!(report.verification_gaps[0].blocking);
+    assert_eq!(
+        results.diagnostic_code(),
+        "review.verifier_invalid_response"
+    );
 }
 
 #[tokio::test]
 async fn all_candidates_share_one_cli_prompt_even_across_large_prs() {
     let setup = Setup::new();
-    for count in [0, 1, 7, 27, 161, 300] {
+    for count in [0, 1, 5, 7, 27, 161, 300] {
         let mut findings = vec![finding("first.rs"); count];
         for (index, f) in findings.iter_mut().enumerate() {
             f.title = format!("claim {index}");
@@ -512,11 +509,7 @@ async fn all_candidates_share_one_cli_prompt_even_across_large_prs() {
                     serde_json::from_str(request["input"][0]["content"].as_str().unwrap()).unwrap();
                 let claims = input["candidates"].as_array().unwrap();
                 assert_eq!(claims.len(), count);
-                assert_eq!(request["max_output_tokens"], output_allowance(count));
-                assert!((3400..=32768).contains(&output_allowance(count)));
-                if count > 6 {
-                    assert!(output_allowance(count) > 3400);
-                }
+                assert!(request.get("max_output_tokens").is_none());
                 let results: Vec<_> = claims
                     .iter()
                     .rev()
@@ -583,11 +576,9 @@ async fn oversized_candidate_list_is_never_split_or_silently_truncated() {
         async |_| panic!("unexpected partial CLI session"),
     )
     .await
-    .unwrap();
-    assert_eq!(results.len(), findings.len());
-    assert!(results
-        .iter()
-        .all(|r| r.0 == Status::Insufficient && r.2 == Code::ReviewBudget.as_str() && r.3));
+    .err()
+    .expect("oversized requests must stop publication");
+    assert_eq!(results.code, Code::ReviewBudget);
 }
 
 #[tokio::test]
@@ -613,13 +604,10 @@ async fn budgets_apply_to_the_whole_pr_even_when_only_optional_notes_remain() {
         first_turn,
     )
     .await
-    .unwrap();
+    .err()
+    .expect("cannot continue an exhausted session");
     assert_eq!(calls, 1);
-    assert!(results
-        .iter()
-        .all(|r| r.0 == Status::Insufficient && r.2 == Code::ReviewBudget.as_str()));
-    assert!(!results.last().unwrap().3);
-    assert!(results[0].3);
+    assert_eq!(results.code, Code::ReviewBudget);
     setup.host.budget_nano_usd = 100;
     setup.host.model_input_allowance = 50_000;
     setup.host.model_max_request_bytes = 50_000;
@@ -635,9 +623,106 @@ async fn budgets_apply_to_the_whole_pr_even_when_only_optional_notes_remain() {
             async |_| panic!("unapproved call"),
             first_turn,
         )
-        .await
-        .unwrap();
-        assert_eq!(results.len(), entries.len());
+        .await;
+        if entries.is_empty() {
+            assert!(results.unwrap().is_empty());
+        } else {
+            assert_eq!(results.err().unwrap().code, Code::ReviewBudget);
+        }
     }
     assert_eq!(limits.remaining, 100);
+}
+
+#[tokio::test]
+async fn managed_review_omits_output_limit_but_hard_budget_reserves_operator_limit() {
+    for overage in [true, false] {
+        let mut setup = Setup::new();
+        setup.host.allow_review_overage = overage;
+        setup.host.budget_nano_usd = 10_000_000;
+        setup.host.model_input_allowance = 100_000;
+        setup.host.model_max_request_bytes = 100_000;
+        setup.host.model_max_output_tokens = 10_000;
+        let mut limits = RequestLimits::new(None, &setup.host);
+        let mut called = false;
+        let result = run(
+            &profile(),
+            &[finding("first.rs")],
+            &setup.diff,
+            &mut limits,
+            &mut setup.repo(),
+            async |raw| {
+                called = true;
+                let body: Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(
+                    body.get("max_output_tokens").and_then(Value::as_u64),
+                    (!overage).then_some(10_000)
+                );
+                Err(err(Code::Model, "verification output truncated"))
+            },
+            first_turn,
+        )
+        .await;
+        assert!(called);
+        assert_eq!(limits.remaining < 10_000_000, !overage);
+        assert_eq!(
+            result.err().unwrap().diagnostic_code(),
+            "review.verifier_output_truncated"
+        );
+    }
+}
+
+#[tokio::test]
+async fn five_claims_survive_a_metered_cutoff_in_one_cli_session() {
+    let setup = Setup::new();
+    let findings = vec![finding("first.rs"); 5];
+    let mut repo = setup.repo();
+    let mut starts = 0;
+    let mut calls = 0;
+    let results = run(&profile(), &findings, &setup.diff,
+        &mut RequestLimits::new(None, &setup.host), &mut repo,
+        async |raw| {
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert!(req.get("max_output_tokens").is_none());
+            let prompt: Value = serde_json::from_str(req["input"][0]["content"].as_str().unwrap()).unwrap();
+            let candidates = prompt["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(),5);
+            calls += 1;
+            if calls == 1 {
+                return Ok((json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+                    "output":[call("bad","Read",json!({}))]}),100));
+            }
+            assert_eq!(req["tool_choice"]["name"], "StructuredOutput");
+            assert!(req["instructions"].as_str().unwrap().contains("Submit all verdicts"));
+            let results = candidates.iter().map(|c| answer(c["id"].as_str().unwrap(), "confirmed","head/first.rs")).collect::<Vec<_>>();
+            Ok((json!({"output":[call("final","StructuredOutput",json!({"results":results}))]}),100))
+        }, async |msg| {
+            if msg["type"]=="start" {
+                starts += 1;
+                return first_turn(msg).await;
+            }
+            assert_eq!(msg["body"]["output"][0]["call_id"],"final");
+            let body:Value=serde_json::from_str(msg["body"]["output"][0]["arguments"].as_str().unwrap()).unwrap();
+            Ok(json!({"type":"result","body":body}))
+        }).await.unwrap();
+    assert_eq!((calls, starts, results.len()), (2, 1, 5));
+    assert!(results.iter().all(|r| r.0 == Status::Confirmed));
+}
+
+#[tokio::test]
+async fn repeated_or_unfunded_cutoff_never_becomes_a_report() {
+    let setup = Setup::new();
+    for (cost, expected) in [(100, 2), (1000, 1)] {
+        let mut calls = 0;
+        let result = run(&profile(), &[finding("first.rs")], &setup.diff,
+            &mut RequestLimits::new(None, &setup.host), &mut setup.repo(),
+            async |_| {
+                calls += 1;
+                Ok((json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}),cost))
+            },first_turn).await;
+        assert_eq!(calls, expected);
+        assert_eq!(
+            result.err().unwrap().diagnostic_code(),
+            "review.verifier_output_truncated"
+        );
+    }
 }

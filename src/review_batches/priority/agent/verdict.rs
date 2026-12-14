@@ -132,17 +132,6 @@ struct Submission {
     results: Vec<Answer>,
 }
 
-pub(super) fn unavailable(f: &Finding, reason: &'static str) -> Outcome {
-    (
-        Status::Insufficient,
-        VerifiedLocations::default(),
-        reason,
-        f.severity != Severity::Low,
-        None,
-        None,
-    )
-}
-
 fn source_links(evidence: Value, observed: &impl Fn(bool, &Location) -> bool) -> VerifiedLocations {
     let mut sources = VerifiedLocations::default();
     let Value::Array(items) = evidence else {

@@ -18,19 +18,13 @@ use tools::Repository;
 
 const MAX_CALLS: usize = 10;
 const MAX_TOOLS: usize = 64;
-// Leave room for reasoning plus one compact verdict per candidate. This
-// limits the response, never the number of claims sent to the CLI.
-fn output_allowance(count: usize) -> usize {
-    2200usize
-        .saturating_add(count.saturating_mul(200))
-        .clamp(3400, 32_768)
-}
 
 #[derive(Default)]
 struct Ledger {
     spent: u128,
     calls: usize,
     tools: usize,
+    output_cutoffs: usize,
 }
 
 fn budget_error() -> crate::error::EngineError {
@@ -99,16 +93,10 @@ pub(super) async fn verify(
     limits: &mut RequestLimits<'_>,
     head: Option<&PinnedHead<'_>>,
 ) -> Result<Vec<Outcome>> {
-    let unavailable = |why| {
-        findings
-            .iter()
-            .map(|f| verdict::unavailable(f, why))
-            .collect()
-    };
     let Some(head) =
         head.filter(|_| host.retrieval.max_files > 0 && host.retrieval.content_bytes > 0)
     else {
-        return Ok(unavailable("input_unavailable"));
+        return Err(err(Code::Source, "verification source unavailable"));
     };
     if config.pricing.model != config.model_id
         || config.model_id.is_empty()
@@ -119,9 +107,7 @@ pub(super) async fn verify(
     {
         return Err(err(Code::QueueInvalid, "invalid verification profile"));
     }
-    let Ok(client) = transport::Transport::new(config) else {
-        return Ok(unavailable("verifier_unavailable"));
-    };
+    let client = transport::Transport::new(config)?;
     let mut repo = Repository::new(head, job, diff, &host.retrieval);
     run(
         config,
@@ -169,31 +155,16 @@ async fn run(
     } else {
         Err(budget_error())
     };
-    let outcomes = match result {
-        Ok(results) => {
-            // Restore discovery order after matching the verdicts by candidate id.
-            let mut ordered: Vec<_> = order.into_iter().zip(results).collect();
-            ordered.sort_unstable_by_key(|(index, _)| *index);
-            ordered.into_iter().map(|(_, result)| result).collect()
-        }
-        Err(e) if e.code == Code::Internal => return Err(e),
-        Err(e) => {
-            // Never split or retry a failed CLI session with a subset of claims.
-            let reason = match e.code {
-                Code::Container => "verifier_cli_unavailable",
-                _ => e.code.as_str(),
-            };
-            findings
-                .iter()
-                .map(|f| verdict::unavailable(f, reason))
-                .collect()
-        }
-    };
+    // A broken session is an operational failure, never a set of uncertain verdicts.
     telemetry::record(
         json!({"kind":"review.verification_session","runner":"claude_code","requests":ledger.calls,
-        "tools":ledger.tools,"candidates":findings.len()}),
+        "tools":ledger.tools,"candidates":findings.len(),"completed":result.is_ok(),
+        "output_cutoffs":ledger.output_cutoffs,
+        "error":result.as_ref().err().map(|e| e.diagnostic_code())}),
     )?;
-    Ok(outcomes)
+    let mut ordered: Vec<_> = order.into_iter().zip(result?).collect();
+    ordered.sort_unstable_by_key(|(index, _)| *index);
+    Ok(ordered.into_iter().map(|(_, result)| result).collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -211,9 +182,8 @@ async fn session(
     tools.push(verdict::definition(candidates.len()));
     let prompt = verdict::prompt(candidates, diff);
     let instructions = verdict::instructions();
-    let output_tokens = output_allowance(candidates.len());
     let mut reply = json!({"type":"start","model":config.model_id,"instructions":instructions,
-        "prompt":prompt["content"],"tools":tools,"max_output_tokens":output_tokens});
+        "prompt":prompt["content"],"tools":tools});
     if reply.to_string().len() > request_limit(limits) {
         return Err(budget_error());
     }
@@ -232,7 +202,7 @@ async fn session(
                     || body["tools"].as_array() != Some(&tools)
                     || body["instructions"] != instructions
                     || body["input"][0] != prompt
-                    || body["max_output_tokens"] != output_tokens
+                    || body.get("max_output_tokens").is_some()
                 {
                     return Err(invalid());
                 }
@@ -240,12 +210,43 @@ async fn session(
                 if finish {
                     body["tool_choice"] = json!({"type":"function","name":"StructuredOutput"});
                 }
-                let bytes = serde_json::to_vec(&body).map_err(|_| invalid())?;
-                space = request_limit(limits).saturating_sub(bytes.len() + 128);
-                ledger.reserve(config, limits, bytes.len(), output_tokens)?;
-                ledger.calls += 1;
-                let (mut response, cost) = send(bytes).await?;
-                ledger.spent = ledger.spent.saturating_add(cost);
+                // Let the provider allocate reasoning and output for the whole batch.
+                // Only an operator's hard monetary budget needs a per-call reservation.
+                let output_tokens =
+                    if let Some(host) = limits.budget.filter(|h| !h.allow_review_overage) {
+                        let cap = usize::try_from(host.model_max_output_tokens)
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .ok_or_else(budget_error)?;
+                        body["max_output_tokens"] = json!(cap);
+                        cap
+                    } else {
+                        0
+                    };
+                let mut response = loop {
+                    let bytes = serde_json::to_vec(&body).map_err(|_| invalid())?;
+                    space = request_limit(limits).saturating_sub(bytes.len() + 128);
+                    ledger.reserve(config, limits, bytes.len(), output_tokens)?;
+                    ledger.calls += 1;
+                    let (response, cost) = send(bytes).await?;
+                    ledger.spent = ledger.spent.saturating_add(cost);
+                    if response["status"] != "incomplete" {
+                        break response;
+                    }
+                    // The CLI is still waiting for this model turn. Do not send it
+                    // partial tool calls or start another session. Ask for a shorter
+                    // final submission only on a known, metered output cutoff.
+                    if response["incomplete_details"]["reason"] != "max_output_tokens" {
+                        return Err(invalid());
+                    }
+                    ledger.output_cutoffs += 1;
+                    if ledger.output_cutoffs > 1 || !ledger.can_start(config) {
+                        return Err(err(Code::Model, "verification output truncated"));
+                    }
+                    finish = true;
+                    body["tool_choice"] = json!({"type":"function","name":"StructuredOutput"});
+                    body["instructions"] = json!(format!("{instructions}\nThe previous response hit its output limit. Submit all verdicts now using the evidence already collected. Use one short reason and only decisive source ranges per candidate. Omit optional fixes and narrowing. Mark unresolved claims uncertain."));
+                };
                 let calls = response["output"].as_array_mut().ok_or_else(invalid)?;
                 // Only return tool requests to the CLI, never opaque model state.
                 calls.retain(|item| item["type"] == "function_call");

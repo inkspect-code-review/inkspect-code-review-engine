@@ -1126,6 +1126,9 @@ pub(super) async fn run(
         limits.contracts = contracts::load(head, &job.head_sha, &diff.files).await;
     }
     let profile = cli_profile(host, model);
+    if host.review_strategy == ReviewStrategy::Agentic && host.agentic_verifier.is_some() && profile.is_none() {
+        return Err(err(Code::QueueInvalid, "invalid verification profile"));
+    }
     let initial = if profile.is_some() && host.retrieval.content_bytes >= 512 {
         initial_context(&mut repo, title, host.retrieval.max_files).await
     } else {

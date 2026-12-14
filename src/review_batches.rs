@@ -2525,7 +2525,7 @@ mod tests {
         for expected in ["The live page renders the timestamp.","The page reads the clock on request."] {
             assert!(body.contains(expected), "{expected}");
         }
-        let headline = if agentic { "## Review summary" } else { "## No blocking issues found" };
+        let headline = if agentic { "## Inkspect · Needs verification" } else { "## Inkspect · No blocking issues found" };
         assert!(body.starts_with(headline));
         assert_eq!(body.matches("5/5").count(), 2);
         assert_eq!(body.matches(&report.locale.labels().partial_scores).count(), usize::from(agentic));

@@ -171,13 +171,14 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
 
     let partial = partial_review(report);
     let empty_overview = findings_only && report.findings.is_empty() && !omitted_findings;
-    let title = if partial && (report.decision == Decision::ReadyForReview
-        || (findings_only && report.decision == Decision::NeedsEvidence)) {
-        labels.review_summary.clone()
+    let decision = if partial && report.decision == Decision::ReadyForReview {
+        Decision::NeedsEvidence
     } else {
-        headline(report.decision, &report.locale)
+        report.decision
     };
-    b.push_str(&format!("## {title}\n\n"));
+    let title = headline(decision, &report.locale);
+    let brand = if report.run.target.provider == "github" { "Inkspect · " } else { "" };
+    b.push_str(&format!("## {brand}{title}\n\n"));
     b.push_str(&format!("{}: {}\n\n", if report.run.target.provider == "local" {&labels.snapshot} else {&labels.commit}, md(&report.run.target.revision_id)));
     // Verification can retract the original prose. If only the surviving
     // titles remain, show their distribution instead of repeating them above
@@ -392,7 +393,7 @@ fn summary_text(text: &str) -> String {
     for (i, part) in text.split('`').enumerate() {
         if i % 2 == 1 {
             if part.len() > 100 || !part.chars().any(|c| c.is_ascii_alphanumeric())
-                || !part.chars().all(|c| c.is_ascii_alphanumeric() || "_.$()".contains(c))
+                || !part.chars().all(|c| c.is_ascii_alphanumeric() || "_.$()-".contains(c))
             {
                 return md(text);
             }
@@ -750,7 +751,7 @@ mod tests {
         })).unwrap());
         attach(&mut report);
         let body = &report.presentation.as_ref().unwrap().github_summary;
-        assert!(body.starts_with("## Review summary\n"));
+        assert!(body.starts_with("## Inkspect · Needs verification\n"));
         let mut tail = body.as_str();
         for part in ["A change that does X and Y.", "### Scores", "4/5", "```mermaid", "### Findings", "#### P3"] {
             tail = tail.split_once(part).unwrap_or_else(|| panic!("missing {part}")).1;
@@ -761,12 +762,34 @@ mod tests {
         report.change_alignment = None;
         attach(&mut report);
         let p = report.presentation.unwrap();
-        assert!(p.github_summary.starts_with("## Review summary\n"));
+        assert!(p.github_summary.starts_with("## Inkspect · Needs verification\n"));
         assert!(p.github_summary.contains("P3 × 1"));
         assert!(p.github_summary.contains(&report.locale.labels().incomplete));
         assert!(!p.github_summary.contains("### Scores"));
         assert_eq!(p.github_summary.matches("Duplicated limit").count(), 1);
         assert!(p.markdown.contains("Needs verification"));
+    }
+
+    #[test]
+    fn github_heading_always_reports_the_outcome_including_partial_coverage() {
+        let mut report = sample_report();
+        report.run.target.provider = "github".into();
+        for (decision, complete, expected) in [
+            (Decision::ReadyForReview, true, "No blocking issues found"),
+            (Decision::ReadyForReview, false, "Needs verification"),
+            (Decision::NeedsEvidence, true, "Needs verification"),
+            (Decision::NeedsChanges, true, "Changes requested"),
+            (Decision::NeedsChanges, false, "Changes requested"),
+        ] {
+            report.decision = decision;
+            report.run.coverage_complete = complete;
+            attach(&mut report);
+            let presentation = report.presentation.as_ref().unwrap();
+            for body in [&presentation.github_summary, &presentation.markdown] {
+                assert!(body.starts_with(&format!("## Inkspect · {expected}\n")));
+                assert!(!body.contains("## Review summary"));
+            }
+        }
     }
 
     #[test]
@@ -777,7 +800,7 @@ mod tests {
         scores.code_quality = scores.security.clone();
         attach(&mut report);
         let p = report.presentation.as_ref().unwrap();
-        assert!(p.github_summary.starts_with("## No blocking issues found\n"));
+        assert!(p.github_summary.starts_with("## Inkspect · No blocking issues found\n"));
         assert_eq!(p.github_summary.matches("5/5").count(), 2);
         assert!(!p.github_summary.contains(&report.locale.labels().partial_scores));
     }
@@ -793,7 +816,7 @@ mod tests {
         attach(&mut report);
         let p = report.presentation.as_ref().unwrap();
         let labels = report.locale.labels();
-        assert!(p.github_summary.starts_with("## No blocking issues found\n"));
+        assert!(p.github_summary.starts_with("## Inkspect · No blocking issues found\n"));
         assert!(p.github_summary.contains(&report.summary));
         assert!(!p.github_summary.contains("Unverified timing assumption"));
         assert!(p.markdown.contains("Unverified timing assumption"));
@@ -811,6 +834,7 @@ mod tests {
         for unsafe_text in ["`unclosed", "```code```", "`<tag>`", "`@user`", "`[link](url)`"] {
             assert_eq!(summary_text(unsafe_text), md(unsafe_text));
         }
+        assert_eq!(summary_text("Use `server-bundle` with `node-handlers`."), "Use `server-bundle` with `node-handlers`.");
         assert_eq!(summary_text("@user `a_b` <tag>"), "@\u{200b}user `a_b` &lt;tag&gt;");
     }
 
@@ -830,7 +854,7 @@ mod tests {
         attach(&mut report);
         let p = report.presentation.as_ref().unwrap();
         let labels = report.locale.labels();
-        assert!(p.github_summary.starts_with("## Review summary\n"));
+        assert!(p.github_summary.starts_with("## Inkspect · Needs verification\n"));
         assert!(!p.github_summary.contains(&labels.ready));
         assert!(!p.github_summary.contains(&labels.none));
         for section in ["Matches the PR goal.", "Tests do not cover the new path.", "No new external input.", "### Request flow", "```mermaid"] {
@@ -842,7 +866,8 @@ mod tests {
             assert_eq!(body.matches(&labels.partial_scores).count(), 1);
         }
         assert!(p.github_summary.contains(&labels.full_report));
-        assert!(!p.github_summary.contains("Needs verification"));
+        assert_eq!(p.github_summary.matches("Needs verification").count(), 1);
+        assert!(!p.github_summary.contains("examples/Dockerfile:12"));
         assert!(p.markdown.contains("examples/Dockerfile:12"));
         assert!(!report.run.coverage_complete);
     }
