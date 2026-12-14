@@ -1,0 +1,643 @@
+use super::super::{apply_outcomes, tests::candidate, Severity, Status, VerificationMode};
+use super::*;
+use crate::{
+    domain::{Decision, SourceRevision},
+    git::ChangedFile,
+    review_focus::{Pricing, TokenRates},
+};
+
+fn profile() -> AgenticVerifier {
+    let rates = TokenRates {
+        input: 3,
+        output: 4,
+        read: 1,
+        write: 5,
+    };
+    AgenticVerifier {
+        model_id: "verifier".into(),
+        region: "test".into(),
+        start_nano_usd: 1000,
+        pricing: Pricing {
+            model: "verifier".into(),
+            standard: rates.clone(),
+            long_after: 100,
+            long: rates,
+        },
+    }
+}
+
+fn call(id: &str, name: &str, args: Value) -> Value {
+    json!({"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()})
+}
+
+fn answer(id: &str, verdict: &str, path: &str) -> Value {
+    json!({"id":id,"verdict":verdict,"external_contract":false,"reason":"Observed the handler",
+        "evidence":[{"path":path,"start":1,"end":1}]})
+}
+
+fn finding(path: &str) -> Finding {
+    let mut f = candidate();
+    f.id = path.to_owned();
+    f.location.path = path.into();
+    f.location.start_line = 1;
+    f.location.end_line = 1;
+    f.revision.revision_id = "head".into();
+    f
+}
+
+struct Setup {
+    host: HostConfig,
+    job: ReviewJob,
+    diff: DiffSummary,
+    head: PinnedHead<'static>,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let mut host: HostConfig =
+            serde_json::from_str(include_str!("../../../../examples/host.example.json")).unwrap();
+        assert!(host.agentic_verifier.is_none());
+        host.retrieval.max_files = 16;
+        host.retrieval.content_bytes = 20_000;
+        let job =
+            serde_json::from_str(include_str!("../../../../examples/job.example.json")).unwrap();
+        let diff = DiffSummary {
+            files: ["first.rs", "second.rs"]
+                .map(|path| ChangedFile {
+                    path: path.to_owned(),
+                    base_path: path.to_owned(),
+                    kind: "modified".into(),
+                    unknown: false,
+                    excerpt: String::new(),
+                    edits: vec![],
+                    hunk_text: "@@ -1 +1 @@\n-preserve()\n+discard()\n".into(),
+                })
+                .to_vec(),
+        };
+        Self {
+            host,
+            job,
+            diff,
+            head: PinnedHead {
+                dir: std::path::Path::new(""),
+                token: "",
+                policy: None,
+            },
+        }
+    }
+
+    fn repo(&self) -> Repository<'_> {
+        let mut repo = Repository::new(&self.head, &self.job, &self.diff, &self.host.retrieval);
+        repo.seed(false, "first.rs", "discard()\n");
+        repo.seed(false, "second.rs", "guard()\n");
+        repo.seed(true, "first.rs", "preserve()\n");
+        repo
+    }
+
+    fn report(&self, findings: Vec<Finding>) -> crate::domain::Report {
+        let mut report = crate::review::build_report(
+            "run",
+            &SourceRevision {
+                revision_id: "head".into(),
+                ..Default::default()
+            },
+            &SourceRevision {
+                revision_id: "base".into(),
+                ..Default::default()
+            },
+            "primary",
+            "discovery",
+            &self.diff,
+            serde_json::from_value(
+                json!({"summary":"placeholder","decision":"ready","findings":[]}),
+            )
+            .unwrap(),
+            None,
+        );
+        report.findings = findings;
+        report
+    }
+}
+
+async fn first_turn(start: Value) -> Result<Value> {
+    assert_eq!(start["type"], "start");
+    Ok(json!({"type":"model","body":{
+        "model":start["model"],"instructions":start["instructions"],"tools":start["tools"],
+        "input":[{"role":"user","content":start["prompt"]}],"reasoning":{"effort":"high"},
+        "store":false,"stream":false,"tool_choice":"required","max_output_tokens":start["max_output_tokens"]
+    }}))
+}
+
+#[tokio::test]
+async fn cli_must_start_and_complete_the_same_metered_submission() {
+    let setup = Setup::new();
+    for case in [
+        "unavailable",
+        "invented",
+        "altered",
+        "forged_tool",
+        "wrong_effort",
+    ] {
+        let mut calls = 0;
+        let findings = [finding("first.rs")];
+        let results = run(&profile(), &findings, &setup.diff, &mut RequestLimits::new(None, &setup.host),
+            &mut setup.repo(), async |_| {
+                calls += 1;
+                let response = if case == "forged_tool" {
+                    call("r", "Read", json!({"path":"head/first.rs"}))
+                } else {
+                    call("final", "StructuredOutput", json!({"results":[answer("A","confirmed","head/first.rs")]}))
+                };
+                Ok((json!({"output":[response]}),10))
+            }, async |msg| {
+                if case == "unavailable" { return Err(err(Code::Container, "test")); }
+                if msg["type"] == "start" && case != "invented" {
+                    let mut turn = first_turn(msg).await?;
+                    if case == "wrong_effort" { turn["body"]["reasoning"]["effort"] = json!("low"); }
+                    return Ok(turn);
+                }
+                if case == "forged_tool" {
+                    return Ok(json!({"type":"tool","name":"Read","call_id":"r","arguments":{"path":"head/second.rs"}}));
+                }
+                Ok(json!({"type":"result","body":{"results":[answer("A","false_positive","head/first.rs")]}}))
+            }).await.unwrap();
+        assert_eq!(
+            calls,
+            usize::from(matches!(case, "altered" | "forged_tool"))
+        );
+        assert_eq!(results[0].0, Status::Insufficient);
+        if case == "unavailable" {
+            assert_eq!(results[0].2, "verifier_cli_unavailable");
+        }
+        assert!(results[0].3);
+    }
+}
+
+#[tokio::test]
+async fn one_session_checks_two_claims_and_only_publishes_the_verified_fix() {
+    let setup = Setup::new();
+    let mut limits = RequestLimits::new(None, &setup.host);
+    let mut report = setup.report(vec![finding("first.rs"), finding("second.rs")]);
+    let mut sent = 0;
+    let mut turn = Value::Null;
+    let mut outputs = Vec::new();
+    let mut pending = Vec::new();
+    let results = run(&profile(),&report.findings,&setup.diff,&mut limits,&mut setup.repo(),async |body| {
+        sent += 1;
+        let body:Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["model"],"verifier");
+        assert_eq!(body["reasoning"]["effort"],"high");
+        assert_eq!(body["store"],false);
+        let input = body["input"].as_array().unwrap();
+        let initial:Value = serde_json::from_str(input[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(initial["candidates"].as_array().unwrap().len(),2);
+        assert_eq!(body["tools"].as_array().unwrap().len(),4);
+        if sent == 1 {
+            assert_eq!(input.len(),1);
+            assert_eq!(body["tool_choice"],"required");
+            Ok((json!({"output":[
+                {"type":"reasoning","text":"not part of the transcript"},
+                call("h","Read",json!({"path":"head/first.rs"})),
+                call("b","Read",json!({"path":"base/first.rs"})),
+                call("g","Grep",json!({"path":"head","query":"guard"}))
+            ]}),840))
+        } else {
+            assert_eq!(body["tool_choice"],"required");
+            assert_eq!(input.len(),7);
+            for (index,line) in ["discard()","preserve()","guard()"].into_iter().enumerate() {
+                assert_eq!(input[1+index]["call_id"],input[4+index]["call_id"]);
+                assert!(input[4+index]["output"].as_str().unwrap().contains(line));
+            }
+            let mut first = answer("A","confirmed","head/first.rs");
+            first["evidence"].as_array_mut().unwrap().push(json!({"path":"base/first.rs","start":1,"end":1}));
+            first["code_fix"] = json!({"original":["discard()"],"replacement":["preserve()"]});
+            let second = answer("B","false_positive","head/second.rs");
+            Ok((json!({"output":[call("final","StructuredOutput",json!({"results":[second,first]}))]}),210))
+        }
+    },async |frame| {
+        match frame["type"].as_str().unwrap() {
+            "start" => {
+                turn = first_turn(frame).await?;
+                return Ok(turn.clone());
+            }
+            "model_result" => {
+                pending = frame["body"]["output"].as_array().unwrap().clone();
+                if pending[0]["name"] == "StructuredOutput" {
+                    let submission:Value = serde_json::from_str(pending[0]["arguments"].as_str().unwrap()).unwrap();
+                    return Ok(json!({"type":"result","body":submission}));
+                }
+                assert_eq!(pending.len(),3);
+                turn["body"]["input"].as_array_mut().unwrap().extend(pending.clone());
+            }
+            "tool_result" => {
+                let tool = pending.pop().unwrap();
+                outputs.push(json!({"type":"function_call_output","call_id":tool["call_id"],
+                    "output":frame["body"].to_string()}));
+                if pending.is_empty() {
+                    turn["body"]["input"].as_array_mut().unwrap().extend(outputs.drain(..).rev());
+                    return Ok(turn.clone());
+                }
+            }
+            _ => panic!("unexpected frame"),
+        }
+        let tool = pending.last().unwrap();
+        let args:Value = serde_json::from_str(tool["arguments"].as_str().unwrap()).unwrap();
+        Ok(json!({"type":"tool","name":tool["name"],"call_id":tool["call_id"],"arguments":args}))
+    }).await.unwrap();
+    assert_eq!(sent, 2);
+    assert_eq!(results[1].0, Status::Contradicted);
+    apply_outcomes(
+        &setup.job,
+        &mut report,
+        &setup.diff,
+        VerificationMode::AgenticCli,
+        results,
+    )
+    .unwrap();
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].location.path, "first.rs");
+    assert_eq!(
+        report.findings[0].replacement_lines.as_ref().unwrap(),
+        &["preserve()"]
+    );
+    assert_eq!(report.evidence.len(), 2);
+    assert!(report
+        .evidence
+        .iter()
+        .any(|e| e.revision.revision_id == "base"));
+    assert!(report
+        .evidence
+        .iter()
+        .any(|e| e.revision.revision_id == "head"));
+    assert!(report.run.coverage_complete && report.verification_gaps.is_empty());
+    assert_eq!(report.decision, Decision::NeedsChanges);
+}
+
+#[test]
+fn invalid_ids_cannot_swap_or_silently_drop_a_candidate() {
+    let first = finding("first.rs");
+    let second = finding("second.rs");
+    let a = answer("A", "confirmed", "head/first.rs");
+    for invalid in [
+        json!([a]),
+        json!([a, a]),
+        json!([a, answer("C", "confirmed", "head/second.rs")]),
+        json!([a, answer("B", "unknown", "head/second.rs")]),
+        json!([a, {"id":"B"}]),
+    ] {
+        assert!(verdict::outcomes(
+            &json!({"results":invalid}).to_string(),
+            &[&first, &second],
+            |_, _| true
+        )
+        .is_none());
+    }
+}
+
+fn apply_cli(setup: &Setup, findings: Vec<Finding>, results: Value) -> crate::domain::Report {
+    let mut report = setup.report(findings);
+    let candidates: Vec<_> = report.findings.iter().collect();
+    let raw = json!({"results":results}).to_string();
+    let outcomes = verdict::outcomes(&raw, &candidates, |base, loc| {
+        !base && loc.path == "first.rs" && loc.end_line == 1
+    })
+    .unwrap();
+    apply_outcomes(
+        &setup.job,
+        &mut report,
+        &setup.diff,
+        VerificationMode::AgenticCli,
+        outcomes,
+    )
+    .unwrap();
+    report
+}
+
+#[test]
+fn bad_citations_never_change_verdicts_or_publish_unobserved_links() {
+    let setup = Setup::new();
+    for severity in [
+        Severity::Critical,
+        Severity::High,
+        Severity::Medium,
+        Severity::Low,
+    ] {
+        let mut first = finding("first.rs");
+        first.severity = severity;
+        let mut item = answer("A", "confirmed", "head/first.rs");
+        item["external_contract"] = json!(true);
+        item["code_fix"] = json!({"original":["stale()"], "replacement":["rewrite()"]});
+        item["evidence"] = json!([
+            {"path":"base/first.rs","start":1,"end":1},
+            {"path":"head/second.rs","start":1,"end":1},
+            {"path":"head/../first.rs","start":1,"end":1},
+            {"path":"head/first.rs","start":-1,"end":1},
+            {"path":"head/first.rs","start":1,"end":2},
+            {"path":"head/first.rs","start":1,"end":4294967295u32},
+            {"path":"head/first.rs","start":2,"end":1},
+            {"path":"first.rs"}, null
+        ]);
+        let mut report = apply_cli(
+            &setup,
+            vec![first, finding("second.rs")],
+            json!([
+                {"id":"B","verdict":"false_positive","evidence":false},item
+            ]),
+        );
+        assert_eq!(report.findings.len(), 1);
+        let f = &report.findings[0];
+        assert_eq!(f.severity, severity);
+        assert_eq!(f.location.path, "first.rs");
+        assert!(f.evidence_ids.is_empty() && report.evidence.is_empty());
+        assert!(f.replacement_lines.is_none());
+        assert!(report.run.coverage_complete && report.verification_gaps.is_empty());
+        assert_eq!(
+            report.decision,
+            if severity == Severity::Low {
+                Decision::ReadyForReview
+            } else {
+                Decision::NeedsChanges
+            }
+        );
+        crate::render::attach(&mut report);
+        let comments = report.presentation.unwrap().github_findings;
+        assert_eq!(comments.len(), 1);
+        assert!(comments["first.rs"].contains("Data loss"));
+        assert!(!comments["first.rs"].contains("suggestion\n"));
+    }
+}
+
+#[test]
+fn retain_valid_links_individually_without_requiring_anchor_or_contract_overlap() {
+    let setup = Setup::new();
+    let mut item = answer("A", "confirmed", "head/first.rs");
+    item["external_contract"] = json!(true);
+    let valid = item["evidence"][0].clone();
+    item["evidence"] = json!([{}, valid, valid, {"path":"head/second.rs","start":1,"end":1}]);
+    for _ in 0..25 {
+        item["evidence"].as_array_mut().unwrap().push(json!(null));
+    }
+    let report = apply_cli(&setup, vec![finding("second.rs")], json!([item]));
+    assert_eq!(report.findings[0].location.path, "second.rs");
+    assert_eq!(report.findings[0].evidence_ids.len(), 1);
+    assert_eq!(report.evidence.len(), 1);
+    assert_eq!(
+        report.evidence[0].location.as_ref().unwrap().path,
+        "first.rs"
+    );
+    assert!(report.run.coverage_complete && report.verification_gaps.is_empty());
+}
+
+#[test]
+fn explicit_uncertainty_remains_a_nonblocking_gap() {
+    let setup = Setup::new();
+    let report = apply_cli(
+        &setup,
+        vec![finding("first.rs")],
+        json!([answer("A", "uncertain", "head/unavailable.rs")]),
+    );
+    assert!(report.run.coverage_complete && report.findings.is_empty());
+    assert_eq!(report.verification_gaps.len(), 1);
+    assert!(!report.verification_gaps[0].blocking);
+}
+
+#[test]
+fn similar_confirmed_findings_are_not_merged_by_rust() {
+    let setup = Setup::new();
+    let mut first = finding("first.rs");
+    first.title = "Worker retry drops pending records after timeout".into();
+    first.reason = "Worker retry drops pending records whenever the callback runs after shutdown and the timer expires.".into();
+    first.suggestion = "Preserve pending records before starting the next worker retry.".into();
+    let mut other = first.clone();
+    other.title = "Worker retry drops pending records after cancellation".into();
+    other.id = "other".into();
+    let results = json!([
+        answer("A", "confirmed", "head/first.rs"),
+        answer("B", "confirmed", "head/first.rs")
+    ]);
+    let report = apply_cli(&setup, vec![first, other], results);
+    assert_eq!(report.findings.len(), 2);
+    assert_eq!(report.evidence.len(), 1);
+}
+
+#[test]
+fn narrowing_keeps_the_confirmed_claim_even_if_its_new_id_was_rejected() {
+    let setup = Setup::new();
+    let first = finding("first.rs");
+    let mut rejected = first.clone();
+    rejected.id = crate::review::finding_id(
+        &first.revision,
+        &first.location,
+        "Delayed retry",
+        "Timer is stale",
+    );
+    let mut item = answer("A", "confirmed", "head/first.rs");
+    item["narrowed"] = json!({"severity":"P2","title":"Delayed retry","reason":"Timer is stale",
+        "suggestion":"Reset the timer","verification":"Simulate expiry"});
+    item["code_fix"] = json!({"original":["discard()"],"replacement":["preserve()"]});
+    let report = apply_cli(
+        &setup,
+        vec![first, rejected],
+        json!([item, answer("B", "false_positive", "head/first.rs")]),
+    );
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].title, "Delayed retry");
+    assert!(report.findings[0].replacement_lines.is_none());
+}
+
+#[tokio::test]
+async fn failures_are_not_retried_or_reported_as_clean() {
+    let setup = Setup::new();
+    let mut limits = RequestLimits::new(None, &setup.host);
+    let mut optional = finding("second.rs");
+    optional.severity = Severity::Low;
+    let mut report = setup.report(vec![optional, finding("first.rs")]);
+    let mut calls = 0;
+    let results = run(
+        &profile(),
+        &report.findings,
+        &setup.diff,
+        &mut limits,
+        &mut setup.repo(),
+        async |body| {
+            calls += 1;
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let payload: Value =
+                serde_json::from_str(body["input"][0]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["candidates"][0]["path"], "first.rs");
+            Err(invalid())
+        },
+        first_turn,
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls, 1);
+    apply_outcomes(
+        &setup.job,
+        &mut report,
+        &setup.diff,
+        VerificationMode::AgenticCli,
+        results,
+    )
+    .unwrap();
+    assert_eq!(report.decision, Decision::NeedsEvidence);
+    assert!(!report.run.coverage_complete);
+    assert_eq!(report.verification_gaps.len(), 1);
+    assert!(report.verification_gaps[0].blocking);
+}
+
+#[tokio::test]
+async fn all_candidates_share_one_cli_prompt_even_across_large_prs() {
+    let setup = Setup::new();
+    for count in [0, 1, 7, 27, 161, 300] {
+        let mut findings = vec![finding("first.rs"); count];
+        for (index, f) in findings.iter_mut().enumerate() {
+            f.title = format!("claim {index}");
+            if index % 2 == 0 {
+                f.severity = Severity::Low;
+            }
+        }
+        let mut starts = 0;
+        let mut calls = 0;
+        let results = run(
+            &profile(),
+            &findings,
+            &setup.diff,
+            &mut RequestLimits::new(None, &setup.host),
+            &mut setup.repo(),
+            async |body| {
+                calls += 1;
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let input: Value =
+                    serde_json::from_str(request["input"][0]["content"].as_str().unwrap()).unwrap();
+                let claims = input["candidates"].as_array().unwrap();
+                assert_eq!(claims.len(), count);
+                assert_eq!(request["max_output_tokens"], output_allowance(count));
+                assert!((3400..=32768).contains(&output_allowance(count)));
+                if count > 6 {
+                    assert!(output_allowance(count) > 3400);
+                }
+                let results: Vec<_> = claims
+                    .iter()
+                    .rev()
+                    .map(|claim| {
+                        let verdict = if claim["severity"] == "P3" {
+                            "false_positive"
+                        } else {
+                            "confirmed"
+                        };
+                        answer(claim["id"].as_str().unwrap(), verdict, "head/first.rs")
+                    })
+                    .collect();
+                Ok((
+                    json!({"output":[call("final","StructuredOutput",json!({"results":results}))]}),
+                    50,
+                ))
+            },
+            async |message| {
+                if message["type"] == "start" {
+                    starts += 1;
+                    return first_turn(message).await;
+                }
+                let result: Value = serde_json::from_str(
+                    message["body"]["output"][0]["arguments"].as_str().unwrap(),
+                )
+                .unwrap();
+                Ok(json!({"type":"result","body":result}))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(starts, usize::from(count > 0));
+        assert_eq!(calls, starts);
+        assert_eq!(results.len(), count);
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(
+                result.0,
+                if index % 2 == 0 {
+                    Status::Contradicted
+                } else {
+                    Status::Confirmed
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn oversized_candidate_list_is_never_split_or_silently_truncated() {
+    let setup = Setup::new();
+    let mut limits = RequestLimits::new(None, &setup.host);
+    limits.byte_limit = Some(12_000);
+    let mut findings = vec![finding("first.rs"); 30];
+    for f in &mut findings {
+        f.reason = "detail ".repeat(100);
+    }
+    let results = run(
+        &profile(),
+        &findings,
+        &setup.diff,
+        &mut limits,
+        &mut setup.repo(),
+        async |_| panic!("unexpected provider call"),
+        async |_| panic!("unexpected partial CLI session"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(results.len(), findings.len());
+    assert!(results
+        .iter()
+        .all(|r| r.0 == Status::Insufficient && r.2 == Code::ReviewBudget.as_str() && r.3));
+}
+
+#[tokio::test]
+async fn budgets_apply_to_the_whole_pr_even_when_only_optional_notes_remain() {
+    let mut setup = Setup::new();
+    let c = profile();
+    let mut calls = 0;
+    let mut findings = vec![finding("first.rs"); 8];
+    findings[7].severity = Severity::Low;
+    let results = run(
+        &c,
+        &findings,
+        &setup.diff,
+        &mut RequestLimits::new(None, &setup.host),
+        &mut setup.repo(),
+        async |_| {
+            calls += 1;
+            Ok((
+                json!({"output":[call("read","Read",json!({"path":"head/first.rs"}))]}),
+                1000,
+            ))
+        },
+        first_turn,
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert!(results
+        .iter()
+        .all(|r| r.0 == Status::Insufficient && r.2 == Code::ReviewBudget.as_str()));
+    assert!(!results.last().unwrap().3);
+    assert!(results[0].3);
+    setup.host.budget_nano_usd = 100;
+    setup.host.model_input_allowance = 50_000;
+    setup.host.model_max_request_bytes = 50_000;
+    let mut limits = RequestLimits::new(None, &setup.host);
+    let mut repo = setup.repo();
+    for entries in [&findings[..], &findings[..0]] {
+        let results = run(
+            &c,
+            entries,
+            &setup.diff,
+            &mut limits,
+            &mut repo,
+            async |_| panic!("unapproved call"),
+            first_turn,
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.len(), entries.len());
+    }
+    assert_eq!(limits.remaining, 100);
+}

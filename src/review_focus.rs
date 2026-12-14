@@ -27,6 +27,16 @@ pub struct Pricing {
     pub long: TokenRates,
 }
 
+impl Pricing {
+    pub(crate) fn cost(&self, input: u64, output: u64, read: u64, write: u64) -> Option<u128> {
+        let rates = if input > self.long_after { &self.long } else { &self.standard };
+        let uncached = input.checked_sub(read)?.checked_sub(write)?;
+        [(uncached, rates.input), (output, rates.output), (read, rates.read), (write, rates.write)]
+            .into_iter()
+            .try_fold(0u128, |total, (tokens, rate)| total.checked_add(u128::from(tokens) * u128::from(rate)))
+    }
+}
+
 pub fn can_start(spend: Option<u128>, threshold: u64) -> bool {
     spend.is_some_and(|amount| amount < u128::from(threshold))
 }
@@ -61,23 +71,15 @@ fn measured(reader: impl BufRead, host: &HostConfig, model: &str) -> Option<u128
                 }
                 let input = v["input_tokens"].as_u64()?;
                 let output = v["output_tokens"].as_u64()?;
-                if let Some(pricing) = host
-                    .focus_pricing
-                    .as_ref()
-                    .filter(|p| p.model == model && v["measurement_source"] == "bedrock_converse")
-                {
-                    let rates = if input > pricing.long_after {
-                        &pricing.long
-                    } else {
-                        &pricing.standard
-                    };
+                let pricing = match v["measurement_source"].as_str() {
+                    Some("bedrock_responses") => Some(&host.agentic_verifier.as_ref()?.pricing),
+                    Some("bedrock_converse") => host.focus_pricing.as_ref().filter(|p| p.model == model),
+                    _ => None,
+                };
+                if let Some(pricing) = pricing {
                     let read = v["cached_input_tokens"].as_u64()?;
                     let write = v["cache_write_input_tokens"].as_u64()?;
-                    let uncached = input.checked_sub(read)?.checked_sub(write)?;
-                    total += u128::from(uncached) * u128::from(rates.input)
-                        + u128::from(output) * u128::from(rates.output)
-                        + u128::from(read) * u128::from(rates.read)
-                        + u128::from(write) * u128::from(rates.write);
+                    total = total.checked_add(pricing.cost(input, output, read, write)?)?;
                 } else {
                     if host.model_id != model
                         || host.input_nano_usd == 0

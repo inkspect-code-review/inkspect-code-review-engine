@@ -185,7 +185,10 @@ struct RequestLimits<'a> {
     // Agentic follow-on requests share the same ledger as discovery.
     agentic_verification: bool,
     contracts: Vec<contracts::Contract>,
+    verification_tools: usize,
     embedded: Vec<[Retrieved;2]>,
+    // Before-images are isolated from the searchable head, even for the same path.
+    base_sources: HashMap<String, Vec<Retrieved>>,
     evidence_queries: usize,
     byte_limit: Option<usize>,
     budget: Option<&'a HostConfig>,
@@ -200,7 +203,9 @@ impl<'a> RequestLimits<'a> {
             window,
             agentic_verification: false,
             contracts: Vec::new(),
+            verification_tools: 0,
             embedded: Vec::new(),
+            base_sources: HashMap::new(),
             evidence_queries: 0,
             byte_limit: None,
             language: host.review_language,
@@ -1216,7 +1221,7 @@ mod tests {
     async fn alternate_strategies_follow_the_protocol_and_validate_source_ids() {
         use crate::config::ReviewStrategy;
         assert_eq!(host().review_strategy, ReviewStrategy::Current);
-        for case in ["classic", "agent", "localized", "unknown", "last_turn", "duplicate", "bad_action", "bad_twice"] {
+        for case in ["classic", "agent", "localized", "unknown", "last_turn", "duplicate", "bad_action", "bad_twice", "early_hit", "early_miss", "early_unresolved"] {
             let mut cfg = host();
             if case == "localized" {
                 cfg.review_language = crate::config::ReviewLanguage::PullRequest;
@@ -1261,7 +1266,20 @@ mod tests {
                         } else {
                             assert!(user.contains("A1 +submit(0)"));
                             let state: Value = serde_json::from_str(user.lines().nth(4).unwrap()).unwrap();
-                            if case=="last_turn" {
+                            if case.starts_with("early_") {
+                                assert!(turn < 2);
+                                if turn == 0 {
+                                    assert_eq!(state["rounds_left"],2);
+                                } else {
+                                    assert_ne!(case, "early_miss");
+                                    assert_eq!(state["rounds_left"],0);
+                                    assert_eq!(state["untrusted_history"][0][0]["result"]["matches"][0]["content"],"rejectZero()\n");
+                                }
+                                let summary=if case=="early_miss" {"Cannot trace `noSuchMethod`."} else {"Check `rejectZero`."};
+                                let decision=if turn==1 && case=="early_hit" {"ready"} else {"needs_evidence"};
+                                json!({"submit_review":{"summary":summary,"decision":decision,"findings":[],
+                                    "scores":{"code_quality":{"score":5,"rationale":"Simple flow"},"security":{"score":5,"rationale":"No new input"}}}})
+                            } else if case=="last_turn" {
                                 assert_eq!(state["rounds_left"],0);
                                 json!({"submit_review":{"summary":"ready","decision":"ready","findings":[],
                                     "scores":{"code_quality":{"score":5,"rationale":"Simple flow"},"security":{"score":5,"rationale":"No new input"}},
@@ -1298,7 +1316,7 @@ mod tests {
                     write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
                     if turn
                         == match case {
-                            "classic" | "last_turn" => 1,
+                            "classic" | "last_turn" | "early_miss" => 1,
                             "duplicate" | "bad_action" => 4,
                             "agent" | "localized" | "bad_twice" => 3,
                             _ => 2,
@@ -1345,6 +1363,15 @@ mod tests {
             }
             let report = report.unwrap();
             match case {
+                "early_miss" | "early_unresolved" => {
+                    assert_eq!(report.decision, Decision::NeedsEvidence);
+                    assert!(!report.run.coverage_complete);
+                    assert!(report.verification_gaps[0].blocking);
+                }
+                "early_hit" => {
+                    assert_eq!(report.decision, Decision::ReadyForReview);
+                    assert!(report.run.coverage_complete && report.verification_gaps.is_empty());
+                }
                 "last_turn" => {
                     assert_eq!(report.decision, Decision::ReadyForReview);
                     assert_eq!(report.diagram.unwrap().title, "Submit value");
@@ -1544,6 +1571,10 @@ mod tests {
         // verifier and its responses. Count actual Converse requests.
         for (case, expected_calls, confirmed, blocking) in [
             ("lookup", 2, true, false),
+            ("read_source", 2, true, false),
+            ("contract", 2, true, false),
+            ("contract_wrong_quote", 2, false, false),
+            ("contract_miss", 1, false, false),
             ("absent", 1, false, false),
             ("hint", 1, true, false),
             ("repair", 2, true, false),
@@ -1551,12 +1582,14 @@ mod tests {
             ("budget", 1, false, true),
             ("invalid", 1, false, true),
         ] {
-            let literal = if case == "absent" {
+            let literal = if matches!(case, "absent" | "contract_miss") {
                 "ABSENT_VALUE"
             } else {
                 "LIMIT_MISSING"
             };
-            let hint = !matches!(case, "lookup" | "absent");
+            let contract = case.starts_with("contract");
+            let tool = contract || case == "read_source";
+            let hint = !tool && !matches!(case, "lookup" | "absent");
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -1590,6 +1623,14 @@ mod tests {
                     .unwrap();
                     let verdict = if case == "invalid" {
                         json!({"unexpected":"schema"})
+                    } else if tool && i == 0 {
+                        let action = if contract {
+                            json!({"tool":"lookup_contract","library":"fixture","symbol":literal})
+                        } else {
+                            json!({"tool":"read_source","path":"guard.rb","term":"LIMIT_MISSING"})
+                        };
+                        json!({"status":"insufficient","external_contract":true,"premise":"Check behavior",
+                            "missing_fact":"Which inputs are accepted?","evidence_request":action,"evidence":[]})
                     } else if i == 0 && !hint {
                         assert!(input["sources"]
                             .as_array()
@@ -1599,14 +1640,14 @@ mod tests {
                         json!({"status":"insufficient","external_contract":true,"premise":"Missing guard","missing_fact":"Which case fails?",
                             "missing_terms":[literal],"evidence":[]})
                     } else {
-                        if !hint {
+                        if !hint && !tool {
                             assert_eq!(input["evidence_sought"]["literals"], json!([literal]));
-                        } else if i == 1 {
+                        } else if !tool && i == 1 {
                             assert_eq!(input["citation_error"], "quote_not_found");
                             assert!(!input.to_string().contains("fabricated"));
                         }
                         assert_eq!(input["sources"][1]["path"], "guard.rb");
-                        let quote = if case == "still_wrong" || (i == 0 && case != "hint") {
+                        let quote = if matches!(case, "still_wrong" | "contract_wrong_quote") || (i == 0 && case != "hint") {
                             "fabricated"
                         } else {
                             "raise LIMIT_MISSING"
@@ -1662,6 +1703,7 @@ mod tests {
                 host.output_nano_usd = 0;
             }
             let mut limits = RequestLimits::new(None, &host);
+            limits.agentic_verification = tool;
             priority::apply(
                 &model,
                 &host,
@@ -2480,12 +2522,13 @@ mod tests {
         server.join().unwrap();
         crate::render::attach(&mut report);
         let body = &report.presentation.as_ref().unwrap().github_summary;
-        for expected in ["## Review summary","The live page renders the timestamp.","The page reads the clock on request."] {
+        for expected in ["The live page renders the timestamp.","The page reads the clock on request."] {
             assert!(body.contains(expected), "{expected}");
         }
-        assert!(!body.contains("No blocking issues found"));
+        let headline = if agentic { "## Review summary" } else { "## No blocking issues found" };
+        assert!(body.starts_with(headline));
         assert_eq!(body.matches("5/5").count(), 2);
-        assert_eq!(body.matches(&report.locale.labels().partial_scores).count(), 1);
+        assert_eq!(body.matches(&report.locale.labels().partial_scores).count(), usize::from(agentic));
         assert_eq!(report.scores.as_ref().map(|s| s.code_quality.score), Some(5));
         assert!(!body.contains("4/5"));
         assert!(!body.contains("Inject the clock."));

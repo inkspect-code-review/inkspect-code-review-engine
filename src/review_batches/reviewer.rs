@@ -7,6 +7,7 @@ use crate::{
     domain::{Diagram, Finding, Location, SourceEvidence},
     error::EngineError,
     model::{RawAlignment, RawFinding, RawReview, RawScore, RawScores, ScoreBasis},
+    retrieval::pull::semantic::Hit,
 };
 use serde::Deserialize;
 
@@ -79,9 +80,10 @@ Review the entire supplied change as a single reviewer. Trace changed producer a
 Each added line is prefixed by an engine source ID like A17. Repeated IDs mark one contiguous group. S IDs refer to supporting reads, including base reads. Only A IDs can anchor a finding. Cite supporting sources by ID. Do not copy code into the response.
 When investigate_first is true, use this first turn to trace the highest-impact interaction outside this part of the diff. Request supporting code or tests. On later turns with rounds_left positive, investigate any remaining consequential uncertainties together. Return exactly {"requests":[{"tool":"read_file","path":"src/path","start":1},{"tool":"find_references","query":"identifier"}]} or, when investigate_first is false, submit the final review. STOP immediately after the closing brace. Never simulate a tool result, write a transcript or continue the conversation. The engine executes requests and sends you the observations in a separate turn. At most six requests per round. Use paths exactly as supplied. read_file, read_base, get_diff accept path and absolute positive start line. list_files filters paths by query substring. search_code searches a literal. find_references searches an exact identifier. read_tests looks for a literal in tests. related_code searches pinned index excerpts. These four searches accept query strings of 3-96 characters. Do not request secrets. No other operations. If rounds_left is zero submit the review now.
 SUBMISSION
+For dynamic lookups and dispatch, trace the incoming key through normalization, lookup, fallback and invocation. Check whether the runtime can select a member outside the declared entries, including inherited members, and whether extracting a function changes its receiver. Compare parallel adapters separately. Check independent causes even when failures share a symptom. Cite the producer, lookup and consumer for the smallest proven effect. Do not assume a key is reachable.
 Follow user input through state changes, submission, failure and retry. Check whether a selection can silently disappear or recovery can leave stale state actionable. State the smallest demonstrable consequence. Distinguish a local action or outgoing payload from a downstream effect that needs separate evidence.
 Return {"submit_review":{"summary":"describe the changed behavior and scope before any findings, without repeating finding titles","decision":"ready or needs_changes or needs_evidence","change_alignment":{"level":"aligned or partial or diverging or unclear","rationale":"why"},"scores":{"code_quality":{"score":4,"basis":"A17","rationale":"why","to_improve":"what to improve"},"security":{"score":5,"rationale":"why","to_improve":""}},"findings":[{"location":"A17","evidence":["A17","S45"],"severity":"P2","title":"specific defect","reason":"trigger, observable consequence, and source support","suggestion":"remedy","verification":"how to check"}],"diagram":{"meaningful":true,"title":"Changed behavior","view":"current","nodes":[{"id":"a","label":"Input"},{"id":"b","label":"Result"}],"edges":[{"from":"a","to":"b","label":"transform"}]}}}.
-Use actual IDs from the current input. P0 critical, P1 high, P2 medium, P3 low. For a finding relying on REVIEW.md include optional rule_source with path, line and quote. For a clean result use empty findings. Rate each dimension 1 through 5. For either score below 5 use the exact A ID of a reported finding as basis and copy its suggestion into to_improve. Without a supported finding for that dimension, score 5. Never put a new concern only in the scores. For security scores below 5 the security object MUST contain "basis" equal to the exact A ID in the location of a reported security defect. If no such defect exists, security is 5. Before submitting, check both scores for missing basis fields. Do not rely on an unverified assumption about library behavior. Do not deduct for uncertainty. If a necessary dependency is unavailable and prevents a decision, say needs_evidence and explain which fact is missing. Omit analysis, code fixes and unrelated keys.
+Use actual IDs from the current input. P0 critical, P1 high, P2 medium, P3 low. For a finding relying on REVIEW.md include optional rule_source with path, line and quote. For a clean result use empty findings. Rate each dimension 1 through 5. For either score below 5 use the exact A ID of a reported finding as basis and copy its suggestion into to_improve. Without a supported finding for that dimension, score 5. Never put a new concern only in the scores. For security scores below 5 the security object MUST contain "basis" equal to the exact A ID in the location of a reported security defect. If no such defect exists, security is 5. Before submitting, check both scores for missing basis fields. Do not rely on an unverified assumption about library behavior. Do not deduct for uncertainty. If a missing fact prevents a decision and rounds_left is positive, request its producer, consumer, declaration or relevant tests before submitting. Do this even when investigate_first is false. Use needs_evidence only when a specific missing fact still prevents assessment of the changed behavior. Explain the missing fact in the final sentence of the summary, naming the decisive identifier. An optional test, unproven hypothesis or unknown downstream deployment alone does not make a scoped review incomplete. Never mark an unresolved essential question as resolved merely because a search returned results. Omit analysis, code fixes and unrelated keys.
 Include diagram inside submit_review. Show the changed control or data flow when meaningful. Describe the current behavior, including the clean path when there are no findings. Keep the diagram independent of candidate findings. Use only visible steps and short plain-text labels. Exclude diagnoses, speculative outcomes and proposed fixes. Use 2-12 nodes and at most 20 edges. Never write raw Mermaid or mark speculative defects. For changes without a meaningful flow use {"meaningful":false}.
 "#;
 
@@ -505,6 +507,29 @@ fn boundary(files: &[ChangedFile]) -> bool {
     false
 }
 
+// Recover only a premature, finding-free submission. Never turn model
+// prose into evidence. Searches use the same pinned tools and quotas.
+fn missing_evidence_reads(summary: &str, semantic: bool) -> Vec<tools::Tool> {
+    let mut requests = Vec::new();
+    if crate::retrieval::indexer::contains_secret(summary) {
+        return requests;
+    }
+    let question = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    let tail = &question[question.ceil_char_boundary(question.len().saturating_sub(320))..];
+    if semantic && tail.len() >= 3 && tail.chars().any(char::is_alphanumeric) {
+        requests.push(tools::Tool::SemanticSearch { query: tail.to_owned() });
+    }
+    // Quoted symbols give an exact fallback even without a vector index.
+    for name in tail.rsplit('`').skip(1).step_by(2) {
+        let name = name.trim_end_matches("()");
+        if (3..=96).contains(&name.len()) && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            requests.push(tools::Tool::FindReferences { query: name.to_owned() });
+            break;
+        }
+    }
+    requests
+}
+
 fn envelope(nonce: &str, history: &[Value], rounds: usize, split: bool) -> String {
     format!(
         "\n{nonce}\n{}\n{nonce}",
@@ -531,6 +556,67 @@ fn cost(
     limits.reservation(count, size)
 }
 
+fn cli_profile<'a>(
+    host: &'a HostConfig,
+    model: &ReviewModel,
+) -> Option<&'a crate::config::AgenticVerifier> {
+    host.agentic_verifier.as_ref().filter(|_| {
+        host.review_strategy == ReviewStrategy::Agentic && model.provider() == "bedrock"
+    })
+}
+
+// Discovery supplies hypotheses. The independent CLI reads its own sources,
+// so a bad supporting id must not prevent a correctly located claim reaching it.
+fn keep_known_support(submission: &mut Submission, ledger: &Ledger) {
+    for claim in &mut submission.findings {
+        claim.evidence.retain(|id| ledger.contains_key(id));
+        claim.evidence.truncate(12);
+    }
+}
+
+fn initial_query(title: &str, files: &[ChangedFile]) -> String {
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    let safe = |s: &&str| !crate::retrieval::indexer::contains_secret(s);
+    for term in std::iter::once(title).filter(safe).flat_map(identifiers).take(12).chain(
+        files.iter().filter(|file| !file.unknown && safe(&file.path.as_str())).take(6).flat_map(|file| {
+            identifiers(&file.path).take(4).chain(
+                file.hunk_text.lines().filter_map(|line| line.strip_prefix('+'))
+                    .filter(safe).flat_map(identifiers).take(6),
+            )
+        }),
+    ) {
+        if term.len() <= 80 && seen.insert(term) {
+            terms.push(term);
+        }
+    }
+    crate::retrieval::bounded(&terms.join(" "), 320)
+}
+
+// One query per PR, even if the diff needs re-partitioning. The full diff
+// is already in the prompt. Retrieve additional pinned repository chunks.
+async fn initial_context(repo: &mut tools::Repository<'_>, title: &str, max: usize) -> Vec<Hit> {
+    let (Some(index), Some(head)) = (repo.index.filter(|i| i.has_repository()), repo.head) else {
+        return vec![];
+    };
+    if max == 0 || repo.queries_left == 0 {
+        return vec![];
+    }
+    let query = initial_query(title, &repo.diff.files);
+    if query.is_empty() || crate::retrieval::indexer::contains_secret(&query) {
+        return vec![];
+    }
+    repo.queries_left -= 1;
+    match index.evidence(&query, head, repo.job, &repo.related).await {
+        Ok(sources) => sources.into_iter().take(max.min(3))
+            .map(|source| Hit { source, diff: false }).collect(),
+        Err(_) => {
+            let _ = crate::telemetry::record(json!({"kind":"review.semantic_unavailable"}));
+            vec![]
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn part(
     model: &ReviewModel,
@@ -542,6 +628,7 @@ async fn part(
     limits: &mut RequestLimits<'_>,
     repo: &mut tools::Repository<'_>,
     retrieved: &[Retrieved],
+    initial: &[Hit],
 ) -> Result<Option<Report>> {
     let job = prompt.job;
     let agent = host.review_strategy == ReviewStrategy::Agentic;
@@ -565,7 +652,7 @@ async fn part(
     if let Some(locale) = &limits.locale {
         system = prompts::pinned_language_prompt(&system, locale);
     }
-    let context = if let Some(index) = repo.index {
+    let mut context = if let Some(index) = repo.index {
         system.push_str(SEMANTIC);
         if !agent {
             system.push_str("A claim about a library, platform or protocol needs concrete evidence of its actual behavior, such as a relevant test, versioned implementation or documentation. Omit a claim that only rests on your recollection of external behavior.\n");
@@ -586,7 +673,7 @@ async fn part(
         system.push_str(TRACE);
     }
     let mut semantic_sources = HashSet::new();
-    let prefix = prompt.message(files, retrieved, context.as_ref(), None);
+    let mut prefix = prompt.message(files, retrieved, context.as_ref(), None);
     let mut history = Vec::new();
     let mut previous = HashSet::new();
     let mut rounds = if agent && host.retrieval.max_files > 0 && host.retrieval.content_bytes > 0 {
@@ -596,6 +683,34 @@ async fn part(
     };
     let mut bytes_left = host.retrieval.content_bytes.min(ROUND_BYTES * ROUNDS);
     let mut remaining_tools = host.retrieval.max_files.min(REQUESTS * ROUNDS);
+    if !initial.is_empty() {
+        let mut extended = ledger.clone();
+        let support = tools::semantic_results(initial, &mut extended, bytes_left.min(8192));
+        if extended.len() > ledger.len() {
+            context.get_or_insert_with(|| json!({}))["matching_evidence"] = support;
+            let enriched = prompt.message(files, retrieved, context.as_ref(), None);
+            let extra = enriched.len().saturating_sub(prefix.len());
+            // Supplementary sources must never force a split or displace the diff.
+            let size = system.len() + enriched.len() + 5120;
+            if extra <= bytes_left && limits.window.is_none_or(|cap| size <= cap)
+                && matches!(cost(limits, host, None, size, 0), Ok(Some(_))) {
+                for i in ledger.len()+1..=extended.len() {
+                    let source = &extended[&format!("S{i}")];
+                    semantic_sources.insert(SourceEvidence::from_location(job, target, source.location.clone()).id);
+                }
+                bytes_left -= extra;
+                remaining_tools = remaining_tools.saturating_sub(extended.len() - ledger.len());
+                semantic_left -= 1;
+                if remaining_tools == 0 {
+                    rounds = 0;
+                }
+                crate::telemetry::record(json!({"kind":"review.initial_context",
+                    "sources":extended.len()-ledger.len(),"bytes":extra}))?;
+                ledger = extended;
+                prefix = enriched;
+            }
+        }
+    }
     loop {
         let mut user = prefix.clone();
         if agent {
@@ -768,6 +883,7 @@ async fn part(
         };
         let expect_locale =
             limits.language == ReviewLanguage::PullRequest && limits.locale.is_none();
+        let mut early = None;
         let action = match parse_action(&answer, expect_locale) {
             Ok(Action::SubmitReview(_)) if trace && rounds > 0 && history.is_empty() => {
                 // A direct submission still gets one bounded supporting read.
@@ -786,7 +902,19 @@ async fn part(
                         .collect(),
                 )
             }
-            Ok(Action::SubmitReview(s)) => {
+            Ok(Action::SubmitReview(s)) if history.is_empty() && rounds > 0
+                && s.decision == "needs_evidence" && s.findings.is_empty() => {
+                let requests = missing_evidence_reads(
+                    &s.summary,
+                    repo.index.is_some_and(|i| i.has_repository()) && repo.queries_left > 0,
+                );
+                early = Some(s);
+                Some(requests)
+            }
+            Ok(Action::SubmitReview(mut s)) => {
+                if cli_profile(host, model).is_some() {
+                    keep_known_support(&mut s, &ledger);
+                }
                 match finish(*s, &ledger, model, job, (target, base), diff, limits) {
                     Ok(report) => {
                         if !semantic_sources.is_empty() {
@@ -822,6 +950,7 @@ async fn part(
             history.push(json!({"error":"invalid_action","required":"submit_review"}));
             continue;
         };
+        let initial_sources = ledger.len();
         let mut results = Vec::new();
         let mut left = round_bytes;
         if trace && history.is_empty() && remaining_tools > 1 {
@@ -858,10 +987,11 @@ async fn part(
                         &mut ledger,
                         left.saturating_sub(request_bytes + 64).min(12_000),
                         &mut semantic_left,
+                        early.as_ref().map(|_| retrieved),
                     )
                     .await
                 }
-                _ => repo.execute(&request, &mut ledger).await,
+                _ => repo.execute(&request, &mut ledger, left.saturating_sub(request_bytes + 64)).await,
             };
             let entry = json!({"request":request,"result":result});
             let size = entry.to_string().len() + 1;
@@ -887,7 +1017,18 @@ async fn part(
             bytes_left -= size;
             results.push(entry);
         }
-        rounds = if results.is_empty() || remaining_tools == 0 || bytes_left < 512 {
+        let recovering = early.is_some();
+        if let Some(submission) = early {
+            let fresh = ledger.len() - initial_sources;
+            crate::telemetry::record(json!({"kind":"review.early_evidence_lookup","sources":fresh}))?;
+            if fresh == 0 {
+                // Retain the original uncertainty. A miss must not trigger
+                // another billable turn with the same context.
+                return finish(*submission, &ledger, model, job, (target, base), diff, limits).map(Some);
+            }
+        }
+        // Automatic recovery gets a final assessment only, never another search loop.
+        rounds = if recovering || results.is_empty() || remaining_tools == 0 || bytes_left < 512 {
             0
         } else {
             rounds - 1
@@ -972,6 +1113,7 @@ pub(super) async fn run(
         queries_left: host.retrieval.queries.min(16),
         searches: HashMap::new(),
         lookup: Default::default(),
+        opened: BTreeMap::new(),
         head_paths: None,
         base_paths: None,
     };
@@ -983,6 +1125,12 @@ pub(super) async fn run(
         limits.embedded = repo.embedded_sources(&host.retrieval).await;
         limits.contracts = contracts::load(head, &job.head_sha, &diff.files).await;
     }
+    let profile = cli_profile(host, model);
+    let initial = if profile.is_some() && host.retrieval.content_bytes >= 512 {
+        initial_context(&mut repo, title, host.retrieval.max_files).await
+    } else {
+        vec![]
+    };
     let mut pending = vec![diff.files.clone()];
     let mut reports = Vec::new();
     crate::telemetry::record(json!({"kind":"review.plan","strategy":host.review_strategy,
@@ -991,6 +1139,7 @@ pub(super) async fn run(
         let scope = DiffSummary { files };
         if let Some(report) = part(
             model, host, &prompt, &scope, target, base, limits, &mut repo, retrieved,
+            if reports.is_empty() { &initial } else { &[] },
         )
         .await?
         {
@@ -1065,21 +1214,15 @@ pub(super) async fn run(
             crate::telemetry::record(
                 json!({"kind":"review.agentic_verification","candidates":count,"notes":result.findings.len()-count}),
             )?;
-            let mut context = repo.cited_head(&result, &host.retrieval).await;
-
-            context.extend_from_slice(retrieved);
-            priority::apply(
-                model,
-                host,
-                job,
-                &mut result,
-                diff,
-                &context,
-                scoped,
-                limits,
-                head,
-            )
-            .await?;
+            // Independent sessions read the pinned trees on demand. Avoid a
+            // second round of retrieval or forwarding discovery's selections.
+            if let Some(profile) = profile {
+                priority::apply_agent(profile, host, job, &mut result, diff, limits, head).await?;
+            } else {
+                let mut context = repo.cited_sources(&result, &host.retrieval, &mut limits.base_sources).await;
+                context.extend_from_slice(retrieved);
+                priority::apply(model, host, job, &mut result, diff, &context, scoped, limits, head).await?;
+            }
         }
         // Assess the visible edits even with a coverage gap, without
         // restoring discarded claims or retrying for a diagram alone.
@@ -1099,6 +1242,54 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_evidence_queries_preserve_the_question_within_tool_limits() {
+        let summary = format!("{} Can `runTask()` restart a pending task?", "ş".repeat(400));
+        let requests = missing_evidence_reads(&summary, true);
+        assert!(matches!(&requests[0],tools::Tool::SemanticSearch{query}
+            if query.len() <= 320 && query.ends_with("pending task?")));
+        assert!(matches!(&requests[1],tools::Tool::FindReferences{query} if query=="runTask"));
+        assert!(missing_evidence_reads("No symbol",false).is_empty());
+        assert!(missing_evidence_reads("github_pat_hidden `example`",true).is_empty());
+    }
+
+    #[test]
+    fn initial_prompt_includes_repository_sources_diff_and_knowledge() {
+        let file = ChangedFile {
+            path: "src/records.rs".into(), base_path: "src/records.rs".into(),
+            kind: "modified".into(), unknown: false, edits: vec![],
+            hunk_text: "@@ -1 +1 @@\n-old()\n+retryRecord()\n".into(), excerpt: String::new(),
+        };
+        let query = initial_query("Update github_pat_secret", std::slice::from_ref(&file));
+        assert!(query.contains("retryRecord") && !query.contains("secret"));
+        let mut ledger = Ledger::new();
+        let annotated = annotated(&file, &mut ledger);
+        let hits = [Hit {
+            source: Retrieved { path: "caller.rs".into(), start_line: 2, end_line: 2,
+                content: "dispatchRecord()".into() }, diff: false,
+        }];
+        let links = json!({"matching_evidence":tools::semantic_results(&hits, &mut ledger, 8192)});
+        let mut job: ReviewJob = serde_json::from_str(include_str!("../../examples/job.example.json")).unwrap();
+        job.workspace_knowledge.push(crate::config::KnowledgePassage {
+            title: "Retry policy".into(), content: "Retries preserve state".into(), always_include: true,
+        });
+        let prompt = Prompt { job: &job, title: "Update", body: "", nonce:"test".into(), notes:json!([]), scoped:None };
+        let message = prompt.message(&[annotated], &[], Some(&links), None);
+        for text in ["retryRecord()", "dispatchRecord()", "Retries preserve state", "A1", "S2"] {
+            assert!(message.contains(text), "missing {text}");
+        }
+        let mut submission: Submission = serde_json::from_value(json!({
+            "summary":"Retry","decision":"needs_changes","findings":[{
+                "location":"A1","evidence":["unseen","S2"],"title":"Data loss",
+                "reason":"Retry loses state","suggestion":"Preserve state","verification":"Retry","severity":"P1"
+            }]
+        })).unwrap();
+        keep_known_support(&mut submission, &ledger);
+        assert_eq!(submission.findings[0].evidence, ["S2"]);
+        assert!(anchor(&ledger, "S2").is_none());
+        assert!(anchor(&ledger, "A1").is_some());
+    }
+
     #[test]
     fn boundary_needs_both_a_conversion_and_an_interface_in_added_code() {
         let file = |path: &str, hunk: &str| ChangedFile {

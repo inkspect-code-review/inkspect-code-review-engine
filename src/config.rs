@@ -32,12 +32,26 @@ pub enum ReviewStrategy {
     Agentic,
 }
 
+/// Operator-selected Responses model for independent verification. Only
+/// available through a worker's authenticated loopback model transport.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgenticVerifier {
+    pub model_id: String,
+    pub region: String,
+    pub pricing: crate::review_focus::Pricing,
+    /// Stop starting calls after this much verifier spend across the entire PR.
+    pub start_nano_usd: u64,
+}
+
 /// Operator-owned configuration. Loaded once at startup from a trusted file
 /// and/or environment; a job can never override any of it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
     #[serde(default)]
     pub review_strategy: ReviewStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agentic_verifier: Option<AgenticVerifier>,
     #[serde(default)]
     pub review_language: ReviewLanguage,
     #[serde(default)]

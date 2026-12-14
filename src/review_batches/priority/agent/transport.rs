@@ -1,0 +1,380 @@
+//! One paid request per verifier turn. Only the local worker can supply
+//! credentials and a destination. Never follow a redirect or replay a turn.
+use crate::{
+    config::AgenticVerifier,
+    error::{err, Code, Result},
+    review_focus::Pricing,
+    telemetry,
+};
+use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+pub(super) const MAX_REQUEST: usize = 490_000;
+const MAX_RESPONSE: usize = 1024 * 1024;
+
+pub(super) struct Transport {
+    client: reqwest::Client,
+    url: String,
+    cli_url: String,
+    authorization: HeaderValue,
+    model: String,
+    region: String,
+    pricing: Pricing,
+}
+
+impl Transport {
+    pub(super) fn new(config: &AgenticVerifier) -> Result<Self> {
+        Self::connect(
+            config,
+            &std::env::var("AWS_ENDPOINT_URL_BEDROCK_RUNTIME").unwrap_or_default(),
+            &std::env::var("AWS_BEARER_TOKEN_BEDROCK").unwrap_or_default(),
+        )
+    }
+
+    fn connect(config: &AgenticVerifier, endpoint: &str, token: &str) -> Result<Self> {
+        let unavailable = || err(Code::Model, "provider client unavailable");
+        let port = endpoint
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|port| *port > 0 && endpoint == format!("http://127.0.0.1:{port}"))
+            .ok_or_else(unavailable)?;
+        if !(1..=8192).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(unavailable());
+        }
+        let mut authorization =
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| unavailable())?;
+        authorization.set_sensitive(true);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .no_gzip()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|_| unavailable())?;
+        Ok(Self {
+            client,
+            url: format!("http://127.0.0.1:{port}/openai/v1/responses"),
+            cli_url: format!("http://127.0.0.1:{port}/verifier/claude-code"),
+            authorization,
+            model: config.model_id.clone(),
+            region: config.region.clone(),
+            pricing: config.pricing.clone(),
+        })
+    }
+
+    fn expected(&self, value: &Value) -> bool {
+        value["model"] == self.model && value["reasoning"]["effort"] == "high"
+    }
+
+    /// The local broker owns the isolated CLI process. This exchange is
+    /// never a paid request. The CLI has no provider or repository credentials.
+    pub(super) async fn cli(&self, message: Value) -> Result<Value> {
+        let unavailable = || err(Code::Container, "verification CLI unavailable");
+        let body = serde_json::to_vec(&message).map_err(|_| unavailable())?;
+        if body.len() > 1_200_000 {
+            return Err(unavailable());
+        }
+        let mut response = self
+            .client
+            .post(&self.cli_url)
+            .header(AUTHORIZATION, self.authorization.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| unavailable())?;
+        if !response.status().is_success() {
+            return Err(unavailable());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+            if chunk.len() > 600_000 - bytes.len() {
+                return Err(unavailable());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| unavailable())
+    }
+
+    pub(super) async fn send(&self, body: Vec<u8>) -> Result<(Value, u128)> {
+        self.exchange(body, telemetry::record).await
+    }
+
+    async fn exchange(
+        &self,
+        body: Vec<u8>,
+        mut record: impl FnMut(Value) -> Result<()>,
+    ) -> Result<(Value, u128)> {
+        let invalid = || err(Code::Model, "invalid provider response");
+        if body.len() > MAX_REQUEST
+            || !serde_json::from_slice::<Value>(&body).is_ok_and(|v| self.expected(&v))
+        {
+            return Err(err(Code::Model, "invalid verifier request"));
+        }
+        let id = telemetry::next_id();
+        let mut receipt = json!({
+            "kind":"model.started", "id":id, "phase":"priority_verification",
+            "model":self.model, "region":self.region, "measurement_source":"bedrock_responses",
+        });
+        record(receipt.clone())?;
+        let mut response = self
+            .client
+            .post(&self.url)
+            .header(AUTHORIZATION, self.authorization.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| err(Code::Model, "provider request failed"))?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| err(Code::Model, "provider response interrupted"))?
+        {
+            if chunk.len() > MAX_RESPONSE - bytes.len() {
+                return Err(err(Code::Model, "provider response too large"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let parsed = serde_json::from_slice::<Value>(&bytes);
+        let rejected = || err(Code::Model, "provider rejected the request");
+        let success = response.status().is_success();
+        let value = parsed.map_err(|_| if success { invalid() } else { rejected() })?;
+        // Settle measured tokens even for truncated, refused or unexpected
+        // completions. Never include provider prose, output, or tools in the journal.
+        let cost = if let Some((input, output, read, write)) = usage(&value["usage"]) {
+            let request_id = response
+                .headers()
+                .get("x-amzn-requestid")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| valid_id(s))
+                .or_else(|| value["id"].as_str().filter(|s| valid_id(s)));
+            receipt["kind"] = json!("model.usage");
+            receipt["request_id"] = json!(request_id);
+            receipt["input_tokens"] = json!(input);
+            receipt["output_tokens"] = json!(output);
+            receipt["cached_input_tokens"] = json!(read);
+            receipt["cache_write_input_tokens"] = json!(write);
+            receipt["uncached_input_tokens"] = json!(input - read - write);
+            record(receipt)?;
+            self.pricing.cost(input, output, read, write)
+        } else {
+            None
+        };
+        if !success {
+            return Err(rejected());
+        }
+        if !self.expected(&value) {
+            return Err(invalid());
+        }
+        if value["status"] != "completed" {
+            return Err(err(Code::Model, "provider response incomplete or refused"));
+        }
+        Ok((value, cost.ok_or_else(invalid)?))
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    (1..=256).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_:/.".contains(&b))
+}
+
+fn usage(value: &Value) -> Option<(u64, u64, u64, u64)> {
+    let input = value["input_tokens"].as_u64()?;
+    let output = value["output_tokens"].as_u64()?;
+    let details = &value["input_tokens_details"];
+    if (!details.is_null() && !details.is_object()) || input == 0 {
+        return None;
+    }
+    let read = match details.get("cached_tokens") {
+        Some(v) => v.as_u64()?,
+        None => 0,
+    };
+    // Different Responses versions use aliases for the same write count.
+    // A duplicated field must agree, and is never billed twice.
+    let mut write = None;
+    for field in [
+        details.get("cache_write_tokens"),
+        details.get("cache_creation_tokens"),
+        details.get("cache_creation_input_tokens"),
+        value.get("cache_creation_input_tokens"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let count = field.as_u64()?;
+        if write.replace(count).is_some_and(|prev| prev != count) {
+            return None;
+        }
+    }
+    let write = write.unwrap_or(0);
+    input.checked_sub(read)?.checked_sub(write)?;
+    Some((input, output, read, write))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review_focus::TokenRates;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+    };
+
+    fn config() -> AgenticVerifier {
+        let rates = TokenRates {
+            input: 3,
+            output: 10,
+            read: 1,
+            write: 5,
+        };
+        AgenticVerifier {
+            model_id: "test-model".into(),
+            region: "test-region".into(),
+            pricing: Pricing {
+                model: "test-model".into(),
+                standard: rates.clone(),
+                long_after: 200,
+                long: rates,
+            },
+            start_nano_usd: 1_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_explicit_local_endpoints_and_expected_requests_are_allowed() {
+        let local = "http://127.0.0.1:1234";
+        for endpoint in [
+            "",
+            "http://localhost:1234",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:1234@example.com",
+            "http://127.0.0.1:1234/",
+            "http://127.0.0.1:1234?url=x",
+            "https://example.com",
+        ] {
+            assert!(Transport::connect(&config(), endpoint, "local-token").is_err());
+        }
+        assert!(Transport::connect(&config(), local, "").is_err());
+        let client = Transport::connect(&config(), local, "local-token").unwrap();
+        for body in [
+            vec![0; MAX_REQUEST + 1],
+            br#"{"model":"test-model","reasoning":{"effort":"low"}}"#.to_vec(),
+            br#"{"model":"other","reasoning":{"effort":"high"}}"#.to_vec(),
+        ] {
+            assert!(client
+                .exchange(body, |_| panic!("must not start"))
+                .await
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn optional_cache_counters_are_counted_once_or_rejected() {
+        let mut v = json!({"input_tokens":10,"output_tokens":2});
+        assert_eq!(usage(&v), Some((10, 2, 0, 0)));
+        v["cache_creation_input_tokens"] = json!(5);
+        assert_eq!(usage(&v), Some((10, 2, 0, 5)));
+        for name in [
+            "cache_write_tokens",
+            "cache_creation_tokens",
+            "cache_creation_input_tokens",
+        ] {
+            v["input_tokens_details"] = json!({name:5,"cached_tokens":3});
+            assert_eq!(usage(&v), Some((10, 2, 3, 5)));
+            v["input_tokens_details"][name] = json!(4);
+            assert!(usage(&v).is_none());
+        }
+        v["input_tokens_details"] = json!({"cached_tokens":6});
+        assert!(usage(&v).is_none());
+        v["input_tokens_details"] = json!({"cached_tokens":"3"});
+        assert!(usage(&v).is_none());
+    }
+
+    #[tokio::test]
+    async fn paid_turns_are_metered_before_accepting_the_verdict() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = Transport::connect(&config(), &url, "local-token").unwrap();
+        let server = std::thread::spawn(move || {
+            for i in 0..4 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line, "POST /openai/v1/responses HTTP/1.1\r\n");
+                let mut headers = std::collections::HashMap::new();
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    headers.insert(name.to_lowercase(), value.trim().to_string());
+                }
+                assert_eq!(headers["authorization"], "Bearer local-token");
+                let mut body = vec![0; headers["content-length"].parse().unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                let mut value = json!({
+                    "id":"resp_id","model":"test-model","reasoning":{"effort":"high"},
+                    "status":"completed","output":"private-output",
+                    "usage":{"input_tokens":100,"output_tokens":15,
+                             "input_tokens_details":{"cached_tokens":60,"cache_write_tokens":10}}
+                });
+                match i {
+                    1 => value["status"] = json!("incomplete"),
+                    2 => value["model"] = json!("other"),
+                    3 => value["reasoning"]["effort"] = json!("low"),
+                    _ => (),
+                }
+                let header = if i == 0 {
+                    "x-amzn-requestid: native-id\r\n"
+                } else {
+                    ""
+                };
+                let text = value.to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+            }
+        });
+        for i in 0..4 {
+            let mut events = Vec::new();
+            let request =
+                json!({"model":"test-model","reasoning":{"effort":"high"},"input":"private-input"});
+            let result = client
+                .exchange(request.to_string().into_bytes(), |v| {
+                    events.push(v);
+                    Ok(())
+                })
+                .await;
+            if i == 0 {
+                assert_eq!(result.unwrap().1, 30 * 3 + 15 * 10 + 60 + 10 * 5);
+            } else {
+                assert_eq!(result.unwrap_err().code, Code::Model);
+            }
+            assert_eq!(events.len(), 2);
+            let (start, usage) = (&events[0], &events[1]);
+            assert_eq!(start["kind"], "model.started");
+            assert_eq!(start["phase"], "priority_verification");
+            assert_eq!(start["id"], usage["id"]);
+            assert_eq!(usage["kind"], "model.usage");
+            assert_eq!(usage["measurement_source"], "bedrock_responses");
+            assert_eq!(
+                usage["request_id"],
+                if i == 0 { "native-id" } else { "resp_id" }
+            );
+            assert_eq!(usage["uncached_input_tokens"], 30);
+            let journal = serde_json::to_string(&events).unwrap();
+            assert!(!journal.contains("private-") && !journal.contains("local-token"));
+        }
+        server.join().unwrap();
+    }
+}

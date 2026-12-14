@@ -80,7 +80,7 @@ impl<'a> Pair<'a> {
                         .unwrap_or(usize::MAX);
                 }
             }
-            Check::from_verdict(verdict, self.originals[i], [a, b][i])
+            Check::from_verdict(verdict, self.originals[i], [a, b][i], self.originals[i].len())
         })
     }
 }

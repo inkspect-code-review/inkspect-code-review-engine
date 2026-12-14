@@ -35,7 +35,10 @@ fn same(a: &Finding, b: &Finding, evidence: &BTreeMap<String, SourceEvidence>) -
     // A shared helper or a common test plan alone is not evidence that
     // two problems have the same cause. Require intersecting source quotes
     // in the changed file and agreement on the diagnosis AND remedy.
-    let cites = |id: &String| evidence.get(id)?.location.as_ref();
+    let cites = |id: &String| {
+        let record = evidence.get(id)?;
+        (record.revision == a.revision).then_some(record.location.as_ref()?)
+    };
     let shared = a.evidence_ids.iter().filter_map(cites).any(|x| {
         overlaps(x, &a.location)
             && b.evidence_ids

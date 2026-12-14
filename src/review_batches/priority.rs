@@ -1,5 +1,7 @@
 //! Evidence check after all discovery passes, before rendering or publishing.
+mod agent;
 mod duplicates;
+pub(super) mod investigate;
 pub(super) mod lookup;
 use super::{hunk_fragments, RequestLimits};
 use crate::{
@@ -93,6 +95,8 @@ struct Verdict {
     missing_terms: Option<Vec<String>>,
     #[serde(default)]
     missing_fact: Option<String>,
+    #[serde(default)]
+    evidence_request: Option<investigate::Request>,
 }
 
 // A provider may prepend prose despite JSON-only instructions. Accept only
@@ -161,21 +165,37 @@ fn changed_anchor(diff: &DiffSummary, site: &Location) -> Location {
     site.clone()
 }
 
+#[derive(Default, Debug)]
+struct VerifiedLocations {
+    head: Vec<Location>,
+    base: Vec<Location>,
+}
+
 // Only engine-owned labels are written to the usage journal or sent back
 // for a fresh assessment. Never echo a previous response to the verifier.
 impl Verdict {
+    #[cfg(test)]
     fn checked(
         &self,
         sources: &[Retrieved],
         anchor: &Location,
     ) -> std::result::Result<Vec<Location>, &'static str> {
+        self.checked_sources(sources, anchor, sources.len()).map(|v| v.head)
+    }
+
+    fn checked_sources(
+        &self,
+        sources: &[Retrieved],
+        anchor: &Location,
+        base_start: usize,
+    ) -> std::result::Result<VerifiedLocations, &'static str> {
         if self.premise.trim().is_empty() {
             return Err("missing_premise");
         }
         if self.evidence.is_empty() || self.evidence.len() > MAX_CITATIONS {
             return Err("citation_count");
         }
-        let mut locations = Vec::new();
+        let mut locations = VerifiedLocations::default();
         let mut anchored = false;
         let mut trigger = false;
         let mut premise = false;
@@ -225,7 +245,8 @@ impl Verdict {
             if end > u64::from(s.end_line) {
                 return Err("invalid_range");
             }
-            let at_site = s.path == anchor.path
+            let base = c.source >= base_start;
+            let at_site = !base && s.path == anchor.path
                 && start <= anchor.end_line.into()
                 && end >= anchor.start_line.into();
             let location = Location {
@@ -236,13 +257,14 @@ impl Verdict {
             if !location.valid() {
                 return Err("invalid_range");
             }
-            if !locations.contains(&location) {
-                locations.push(location);
+            let side = if base { &mut locations.base } else { &mut locations.head };
+            if !side.contains(&location) {
+                side.push(location);
             }
             anchored |= at_site;
             match c.role {
-                Role::Trigger => trigger = true,
-                Role::Premise => premise |= !self.external_contract || !at_site,
+                Role::Trigger => trigger |= !base,
+                Role::Premise => premise |= !self.external_contract || (!base && !at_site),
             }
         }
         match self.status {
@@ -575,6 +597,50 @@ fn window_start(source: &Retrieved, anchor: &Location) -> u32 {
     start
 }
 
+// Keep the discovery citations together before spending the remaining space
+// on whole functions. Only cut from windows already admitted by retrieval.
+fn cited_chain(
+    sources: &[Retrieved],
+    anchor: &Location,
+    cited: &[&Location],
+    limit: usize,
+) -> Vec<Retrieved> {
+    let mut chain = Vec::new();
+    let mut left = limit;
+    for loc in std::iter::once(anchor).chain(cited.iter().copied()) {
+        if chain.iter().any(|s: &Retrieved| {
+            s.path == loc.path && s.start_line <= loc.start_line && s.end_line >= loc.end_line
+        }) {
+            continue;
+        }
+        let Some(s) = sources.iter().find(|s| {
+            s.path == loc.path && s.start_line <= loc.start_line && s.end_line >= loc.end_line
+        }) else {
+            if chain.is_empty() {
+                return chain;
+            }
+            continue;
+        };
+        for margin in [12, 0] {
+            let start = loc.start_line.saturating_sub(margin).max(s.start_line);
+            let end = loc.end_line.saturating_add(margin).min(s.end_line);
+            let content = s.content.lines().skip((start - s.start_line) as usize)
+                .take((end - start + 1) as usize).collect::<Vec<_>>().join("\n");
+            let cost = content.len() + s.path.len() + 128;
+            if cost <= left {
+                left -= cost;
+                chain.push(Retrieved {path:s.path.clone(), start_line:start, end_line:end, content});
+                break;
+            }
+        }
+        if chain.is_empty() {
+            // A supporting citation must never displace the changed site.
+            return chain;
+        }
+    }
+    compact_sources(&chain)
+}
+
 fn covers(sources: &[Retrieved], excerpt: &Retrieved) -> bool {
     sources.iter().any(|old| {
         old.path == excerpt.path
@@ -607,40 +673,57 @@ async fn shared_slot(directory: &std::path::Path) -> std::io::Result<std::fs::Fi
     }
 }
 
+async fn verification_slot() -> Result<(tokio::sync::SemaphorePermit<'static>, Option<std::fs::File>)> {
+    let permit = VERIFIER_SLOTS.acquire().await.expect("static semaphore stays open");
+    let file = match std::env::var_os("INKSPECT_EMBEDDING_RATE_DIR") {
+        Some(dir) => Some(
+            shared_slot(&std::path::PathBuf::from(dir).join("verification-slots"))
+                .await
+                .map_err(|_| crate::error::err(crate::error::Code::Internal, "verification slot unavailable"))?,
+        ),
+        None => None,
+    };
+    Ok((permit, file))
+}
+
 struct Check {
     narrowed: Option<Narrowed>,
     code_fix: Option<crate::model::RawCodeFix>,
     status: Status,
-    evidence: Vec<Location>,
+    evidence: VerifiedLocations,
     reason: &'static str,
     citation_error: Option<&'static str>,
     sent: usize,
     missing_terms: Vec<String>,
     missing_fact: String,
+    request: Option<investigate::Request>,
     cited: Vec<usize>,
 }
 
 impl Check {
-    fn from_verdict(verdict: Option<Verdict>, sources: &[Retrieved], anchor: &Location) -> Self {
+    fn from_verdict(verdict: Option<Verdict>, sources: &[Retrieved], anchor: &Location, base_start: usize) -> Self {
         let mut result = Self {
             narrowed: None,
             code_fix: None,
             status: Status::Insufficient,
-            evidence: vec![],
+            evidence: VerifiedLocations::default(),
             reason: "invalid_verdict",
             citation_error: None,
             sent: sources.len(),
             missing_terms: vec![],
             missing_fact: String::new(),
+            request: None,
             cited: vec![],
         };
         let Some(v) = verdict else { return result };
-        if v.narrowed.is_some() && v.status != Status::Confirmed {
+        if (v.narrowed.is_some() && v.status != Status::Confirmed)
+            || (v.evidence_request.is_some() && v.status != Status::Insufficient) {
             return result;
         }
         result.cited = v.evidence.iter().map(|c| c.source).take(MAX_CITATIONS).collect();
         if v.status == Status::Insufficient {
             result.reason = "insufficient_evidence";
+            result.request = v.evidence_request;
             result.missing_fact = v
                 .missing_fact
                 .unwrap_or_default()
@@ -649,7 +732,7 @@ impl Check {
                 .collect();
             result.missing_terms = v.missing_terms.unwrap_or_default();
         } else {
-            match v.checked(sources, anchor) {
+            match v.checked_sources(sources, anchor, base_start) {
                 Ok(locations) => {
                     result.status = v.status;
                     result.narrowed = v.narrowed;
@@ -697,23 +780,7 @@ async fn ask(
             }
         };
         if reserved {
-            let _permit = VERIFIER_SLOTS
-                .acquire()
-                .await
-                .expect("static semaphore stays open");
-            let _worker_slot = match std::env::var_os("INKSPECT_EMBEDDING_RATE_DIR") {
-                Some(dir) => Some(
-                    shared_slot(&std::path::PathBuf::from(dir).join("verification-slots"))
-                        .await
-                        .map_err(|_| {
-                            crate::error::err(
-                                crate::error::Code::Internal,
-                                "verification slot unavailable",
-                            )
-                        })?,
-                ),
-                None => None,
-            };
+            let _slot = verification_slot().await?;
             let answer = model.verify_finding(system, user, job, id).await?;
             return Ok(Some(answer));
         }
@@ -748,7 +815,7 @@ async fn check(
 Set external_contract=false for local consequences established by the quoted code and stable semantics. Name any decisive standard rule in premise. Quote the actual trigger and premise lines even then. Set external_contract=true if the claim depends on a separate contract and require an independent source for it."#);
         if f.severity != Severity::Low {
             instructions.push_str(r#"
-Trace the observable effect up to the nearest boundary. An omitted input, an unreachable control or a stale form can be proven locally. A claim about persistence, server response or a dependency still requires separate implementation or contract evidence. For missing evidence ask for the specific producer or handler and include identifiers and route fragments.
+Trace the observable effect up to the nearest boundary. Follow cited producers, normalization, dispatch, fallback and consumers. Check the actual runtime's lookup and invocation rules separately for each path. For stable language semantics and directly visible data flow, source excerpts can establish the effect without a dedicated regression test. A proposed test is never proof. For missing evidence ask for the specific producer or handler and include identifiers and route fragments.
 For adapters, distinguish the observable behavior for an input at a public interface from claims about a particular transport or deployment. Require evidence that the interface admits the input. If deployment is unknown, narrow to the proven local consequence when actionable. Check intermediate conversions, iterators and guards. For protocol semantics name the exact standard and section, and quote the independent implementation that determines the actual output.
 If only the stated impact is overstated, you may confirm a strictly narrower defect with the SAME trigger and changed location. In that case include "narrowed":{"severity":"P2","title":"...","reason":"...","suggestion":"...","verification":"..."} in the candidate's language. Remove every unsupported assertion. Never promote severity. P3 requires a concrete, evidenced engineering cost and remedy. Never substitute another issue, salvage a contradicted premise, or use P3 for uncertainty. Cite the trigger AND decisive premise of the narrower claim under the same evidence rules. Omit code_fix for narrowed claims. Otherwise omit narrowed."#);
         }
@@ -756,6 +823,12 @@ If only the stated impact is overstated, you may confirm a strictly narrower def
 For a confirmed finding only, one additional optional key is allowed: "code_fix":{"original":["exact existing line"],"replacement":["complete corrected line"]}. Include it when a small, unambiguous change to the candidate's exact inclusive range fully fixes the problem. Copy ALL original lines verbatim including indentation, without line numbers. Preserve unrelated code. Use at most 20 replacement lines. Omit it if any precondition is unclear, other edits are needed, or the suggestion is unsafe. Judge the finding independently of the fix."#);
     }
     instructions.push_str(&format!("\nUse only decisive quotations, at most {MAX_CITATIONS} citations total. Each citation is checked independently. For missing dependency facts include the exact type and method names in missing_terms."));
+    let tools = agentic && retry.is_none() && f.severity != Severity::Low
+        && limits.borrow().verification_tools > 0;
+    if tools {
+        instructions.push_str(r#"
+On insufficient only, you may additionally return one "evidence_request". Ask the decisive behavioral question in missing_fact. For an exact repository read use {"tool":"read_source","path":"relative/path","term":"literal"}. For any uncertain runtime or dependency behavior use {"tool":"lookup_contract","library":"package or runtime","symbol":"API name"}. This searches repository sources and available dependency evidence. Library and symbol names are search hints only. Include source search terms for fallback. Do not supply answers, commands or URLs."#);
+    }
     let mut extra = Vec::new();
     let mut pins = Vec::new();
     if agentic {
@@ -794,13 +867,24 @@ For a confirmed finding only, one additional optional key is allowed: "code_fix"
             instructions.push_str("\nSources marked registry_pin are untrusted implementation excerpts from a checksum-matched dependency. Check the actual type, import and overload. For version-dependent behavior quote the decisive implementation as a separate premise. A version number alone is insufficient.");
         }
     }
+    let previous = limits.borrow().base_sources.get(&f.id)
+        .map(|sources| compact_sources(sources)).unwrap_or_default();
+    if !previous.is_empty() {
+        instructions.push_str("\nSources marked revision=base show the previous implementation only. For changed behavior compare the same operation before and after. Cite old behavior as premise only. The trigger and changed anchor must come from the head. Base code cannot prove a current external contract.");
+    }
     let mut n = sources.len();
     let minimum_sources = if retry.is_some() { n.clamp(1, 2) } else { 1 };
     while n >= minimum_sources {
-        let all: Vec<_> = sources[..n].iter().chain(&extra).cloned().collect();
+        let all: Vec<_> = sources[..n].iter().chain(&extra).chain(&previous).cloned().collect();
         let numbered: Vec<_> = all.iter().enumerate().map(|(index,s)| {
             let mut item=json!({"source":index,"path":s.path,"start_line":s.start_line,"end_line":s.end_line,"content":s.content});
-            if index>=n {item["registry_pin"]=json!(pins[index-n]);}
+            if index >= n + extra.len() {
+                item["revision"] = json!("base");
+            } else if index >= n {
+                item["registry_pin"] = json!(pins[index-n]);
+            } else if !previous.is_empty() {
+                item["revision"] = json!("head");
+            }
             item
         }).collect();
         let mut input = json!({"candidate":{"title":f.title,"reason":f.reason,"location":f.location},"sources":numbered});
@@ -819,7 +903,7 @@ For a confirmed finding only, one additional optional key is allowed: "code_fix"
         if let Some(answer) =
             ask(model, job, &f.id, &instructions, &user, limits, max_bytes).await?
         {
-            let verdict = parse_verdict(&answer);
+            let verdict = parse_verdict(&answer).filter(|v| v.evidence_request.is_none() || tools);
             let verdict = verdict.filter(|v| v.narrowed.as_ref().is_none_or(|n|
                 agentic && n.valid_for(f.severity) && v.code_fix.is_none()));
             return Ok(evaluate_verdict(
@@ -832,12 +916,13 @@ For a confirmed finding only, one additional optional key is allowed: "code_fix"
         narrowed: None,
         code_fix: None,
         status: Status::Insufficient,
-        evidence: vec![],
+        evidence: VerifiedLocations::default(),
         reason: "input_unavailable",
         citation_error: None,
         sent: 0,
         missing_terms: vec![],
         missing_fact: String::new(),
+        request: None,
         cited: vec![],
     })
 }
@@ -851,12 +936,14 @@ fn evaluate_verdict(
     extra: &[Retrieved],
     pins: &[Location],
 ) -> Check {
+    let base_start = n + extra.len();
     let unsupported_contract = agentic
         && verdict.as_ref().is_some_and(|v| {
             v.status == Status::Confirmed
                 && v.external_contract
                 && !v.evidence.iter().any(|c| {
                     c.role == Role::Premise
+                        && c.source < base_start
                         && all.get(c.source).is_some_and(|s| {
                             s.path != anchor.path
                                 || s.end_line < anchor.start_line
@@ -868,23 +955,45 @@ fn evaluate_verdict(
                             .any(|t| t.role == Role::Trigger && t.source == c.source)
                 })
         });
-    let mut result = Check::from_verdict(verdict, all, anchor);
+    let mut result = Check::from_verdict(verdict, all, anchor, base_start);
     result.sent = n;
     result.cited.retain(|i| *i < n);
     // Validate quotes against the actual dependency first. Only the
     // pin is a real location in the reviewed repository.
-    for loc in &mut result.evidence {
+    for loc in &mut result.evidence.head {
         if let Some(i) = extra.iter().position(|s| s.path == loc.path) {
             *loc = pins[i].clone();
         }
     }
-    result.evidence.dedup();
+    result.evidence.head.dedup();
     if unsupported_contract && result.status == Status::Confirmed {
         result.status = Status::Insufficient;
-        result.evidence.clear();
+        result.evidence = VerifiedLocations::default();
         result.reason = "unsupported_external_contract";
     }
     result
+}
+
+type Outcome = (
+    Status,
+    VerifiedLocations,
+    &'static str,
+    bool,
+    Option<crate::model::RawCodeFix>,
+    Option<Narrowed>,
+);
+
+pub(super) async fn apply_agent(
+    config: &crate::config::AgenticVerifier,
+    host: &HostConfig,
+    job: &ReviewJob,
+    report: &mut Report,
+    diff: &DiffSummary,
+    limits: &mut RequestLimits<'_>,
+    head: Option<&PinnedHead<'_>>,
+) -> Result<()> {
+    let outcomes = agent::verify(config, host, job, &report.findings, diff, limits, head).await?;
+    apply_outcomes(job, report, diff, VerificationMode::AgenticCli, outcomes)
 }
 
 pub(super) async fn apply(
@@ -898,15 +1007,18 @@ pub(super) async fn apply(
     limits: &mut RequestLimits<'_>,
     head: Option<&PinnedHead<'_>>,
 ) -> Result<()> {
-    let mut remove = HashSet::new();
     let agentic = limits.agentic_verification;
-    let candidates: Vec<_> = report.findings.iter().collect();
-    if candidates.is_empty() {
+    if report.findings.is_empty() {
         return Ok(());
+    }
+    let candidates: Vec<_> = report.findings.iter().collect();
+    if agentic && host.retrieval.max_files > 0 && host.retrieval.content_bytes > 0
+        && candidates.iter().any(|f| f.severity != Severity::Low)
+    {
+        limits.verification_tools = 3;
     }
     let pool = EvidencePool::new(diff, retrieved, scoped, &host.retrieval);
     let lines = pool.lines();
-    let mut records = std::collections::BTreeMap::new();
     let references: HashMap<_, _> = report
         .evidence
         .iter()
@@ -987,13 +1099,19 @@ pub(super) async fn apply(
             }
             if !group.is_empty() {
                 selected.retain(|s| {
-                    s.path == anchor.path || !group.iter().any(|linked| linked.path == s.path)
+                    s.path == anchor.path || cited.iter().any(|loc| loc.path == s.path)
+                        || !group.iter().any(|linked| linked.path == s.path)
                 });
                 let at = selected.len().min(1);
                 selected.splice(at..at, group);
             }
         }
         let mut ranked = compact_sources(&selected);
+        let chain = if agentic && cited.len() > 1 {
+            cited_chain(&ranked, &anchor, &cited, 10_000)
+        } else {
+            Vec::new()
+        };
         // A merged anchor can grow to the entire file and displace the
         // cited consumer. Keep a contiguous window around the changed site.
         if agentic && (embedded_bytes > 0 || cited.iter().any(|loc| loc.path != anchor.path)) {
@@ -1030,6 +1148,18 @@ pub(super) async fn apply(
         } else {
             48_000
         };
+        if !chain.is_empty() {
+            let mut initial = chain;
+            bytes = initial.iter().map(|s| s.content.len() + s.path.len() + 128).sum();
+            for source in ranked {
+                let cost = source.content.len() + source.path.len() + 128;
+                if bytes + cost <= limit && !covers(&initial, &source) {
+                    bytes += cost;
+                    initial.push(source);
+                }
+            }
+            return Ok((anchor, compact_sources(&initial)));
+        }
         let initial_count = ranked
             .iter()
             .take_while(|source| {
@@ -1067,6 +1197,20 @@ pub(super) async fn apply(
         // a second call repairing a P3 or turn it into a coverage blocker.
         let optional = agentic && f.severity == Severity::Low;
         if let Some(first) = checked.as_mut().ok().filter(|_| !optional) {
+            let mut requested = None;
+            if let Some(tool) = first.request.take().filter(|_| agentic
+                && first.status == Status::Insufficient && !first.missing_fact.trim().is_empty()
+                && limits.borrow().verification_tools > 0)
+            {
+                limits.borrow_mut().verification_tools -= 1;
+                tool.add_terms(&mut first.missing_terms);
+                if matches!(tool, investigate::Request::ReadSource { .. }) {
+                    requested = tool.read_source(&initial[..first.sent], &pool.excerpts, head,
+                        &job.head_sha, host.retrieval.content_bytes).await;
+                }
+                crate::telemetry::record(json!({"kind":"review.verification_tool",
+                    "finding_id":f.id, "tool":tool.name()}))?;
+            }
             // A completed but mechanically invalid citation gets at most one
             // new evaluation. Never replay ambiguous provider failures.
             if let Some(reason) = first.citation_error {
@@ -1103,6 +1247,11 @@ pub(super) async fn apply(
                     Some(first),
                 )
                 .await;
+            } else if let Some(hit) = requested {
+                let seen = &initial[..first.sent];
+                let sources = lookup::retry_sources(seen, anchor, vec![hit], &first.cited);
+                checked = check(model, job, f, anchor, &sources, &limits,
+                    host.model_max_request_bytes, Some(first)).await;
             } else if agentic && first.status == Status::Insufficient && limits.borrow().contracts.iter().any(|c|
                 !c.lookup(&first.missing_fact,&first.missing_terms).is_empty()) {
                 // The missing definition is already available offline. Keep
@@ -1203,7 +1352,7 @@ pub(super) async fn apply(
                     crate::error::Code::Model | crate::error::Code::ReviewBudget
                 ) =>
             {
-                (Status::Insufficient, vec![], e.code.as_str(), true, None, None)
+                (Status::Insufficient, VerifiedLocations::default(), e.code.as_str(), true, None, None)
             }
             Err(e) => return Err(e),
         };
@@ -1267,18 +1416,42 @@ pub(super) async fn apply(
             .await?;
         outcomes.extend(batch);
     }
+    let mode = if agentic { VerificationMode::AgenticExcerpts } else { VerificationMode::Standard };
+    apply_outcomes(job, report, diff, mode, outcomes)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerificationMode {
+    Standard,
+    AgenticExcerpts,
+    AgenticCli,
+}
+
+fn apply_outcomes(
+    job: &ReviewJob,
+    report: &mut Report,
+    diff: &DiffSummary,
+    mode: VerificationMode,
+    outcomes: Vec<Outcome>,
+) -> Result<()> {
+    let agentic = mode != VerificationMode::Standard;
+    if outcomes.len() != report.findings.len() {
+        return Err(crate::error::err(crate::error::Code::Internal, "missing verification results"));
+    }
+    let mut records = std::collections::BTreeMap::new();
     let mut revised = false;
-    for (f, (status, evidence, reason, blocking, fix, narrowed)) in report
-        .findings
-        .iter_mut()
-        .zip(outcomes)
+    // Retain by the original candidate position. Narrowing can change a
+    // finding's id to the id of a different, rejected candidate.
+    let candidates = std::mem::take(&mut report.findings);
+    for (mut f, (status, evidence, reason, blocking, fix, narrowed)) in
+        candidates.into_iter().zip(outcomes)
     {
         f.evidence_ids.clear();
         if status == Status::Confirmed {
             if agentic {
                 if let Some(change) = narrowed {
                     let previous = f.id.clone();
-                    change.replace(f);
+                    change.replace(&mut f);
                     revised = true;
                     crate::telemetry::record(json!({"kind":"review.finding_narrowed",
                         "previous_id":previous, "finding_id":f.id,"severity":f.severity}))?;
@@ -1287,9 +1460,10 @@ pub(super) async fn apply(
                     .filter(|change| change.replacement.len() <= 20)
                     .and_then(|change| crate::review::verified_replacement(change, &f.location, diff));
             }
-            for location in evidence {
+            for (revision, location) in evidence.head.into_iter().map(|loc| (&f.revision, loc))
+                .chain(evidence.base.into_iter().map(|loc| (&report.run.base, loc))) {
                 let record =
-                    crate::domain::SourceEvidence::from_location(job, &f.revision, location);
+                    crate::domain::SourceEvidence::from_location(job, revision, location);
                 f.evidence_ids.push(record.id.clone());
                 records.entry(record.id.clone()).or_insert(record);
             }
@@ -1302,9 +1476,11 @@ pub(super) async fn apply(
         crate::telemetry::record(
             json!({"kind":"review.finding_verified","finding_id":f.id,"severity":f.severity,"status":outcome,"reason":reason,"blocking":blocking}),
         )?;
-        if status != Status::Confirmed {
-            remove.insert(f.id.clone());
+        if status == Status::Confirmed {
+            report.findings.push(f);
+            continue;
         }
+        revised = true;
         if status == Status::Insufficient && !(agentic && f.severity == Severity::Low) {
             // A completed evidence check can leave a candidate unproven.
             // Missing input, provider failures and interrupted lookups still limit coverage.
@@ -1323,18 +1499,31 @@ pub(super) async fn apply(
             });
         }
     }
-    let rejected = remove.len();
-    duplicates::remove_repeats(&report.findings, &records, &mut remove);
-    if remove.len() > rejected {
-        crate::telemetry::record(json!({"kind":"review.duplicates_removed","count":remove.len()-rejected}))?;
-        let used: HashSet<_> = report.findings.iter()
-            .filter(|f| !remove.contains(&f.id)).flat_map(|f| &f.evidence_ids).collect();
+    if revised {
+        report.findings.sort_by_key(|f| f.severity);
+    }
+    let confirmed = report.findings.len();
+    if mode == VerificationMode::AgenticCli {
+        // Never infer that two independent verdicts describe the same
+        // defect from overlapping lines or similar wording. Only identical
+        // finding ids can coalesce after narrowing.
+        if revised {
+            let mut seen = HashSet::new();
+            report.findings.retain(|f| seen.insert(f.id.clone()));
+        }
+    } else {
+        let mut remove = HashSet::new();
+        duplicates::remove_repeats(&report.findings, &records, &mut remove);
+        report.findings.retain(|f| !remove.contains(&f.id));
+    }
+    if report.findings.len() < confirmed {
+        revised = true;
+        crate::telemetry::record(json!({"kind":"review.duplicates_removed","count":confirmed - report.findings.len()}))?;
+        let used: HashSet<_> = report.findings.iter().flat_map(|f| &f.evidence_ids).collect();
         records.retain(|id, _| used.contains(id));
     }
     report.evidence = records.into_values().collect();
-    if revised || !remove.is_empty() {
-        report.findings.retain(|f| !remove.contains(&f.id));
-        report.findings.sort_by_key(|f| f.severity);
+    if revised {
         report.summary = report
             .findings
             .iter()
@@ -1453,7 +1642,7 @@ mod tests {
             "suggestion":"Require a new selection","verification":"Submit after clearing the choice"},
             "evidence":[{"source":0,"quote":"clearChoice()","role":"trigger"},
                         {"source":0,"quote":"send(previous)","role":"premise"}]});
-        let check = |data: &serde_json::Value| Check::from_verdict(parse_verdict(&data.to_string()), &sources, &candidate().location);
+        let check = |data: &serde_json::Value| Check::from_verdict(parse_verdict(&data.to_string()), &sources, &candidate().location, sources.len());
         let c = check(&data);
         assert_eq!(c.status, Status::Confirmed);
         let n = c.narrowed.unwrap();
@@ -1553,6 +1742,48 @@ mod tests {
         ] {
             assert!(parse_verdict(&text).is_none());
         }
+    }
+
+    #[test]
+    fn old_and_current_lines_cannot_substitute_for_each_other() {
+        let anchor = candidate().location;
+        let sources = ["call(new_value)", "call(old_value)"].map(|line| Retrieved {
+            path: anchor.path.clone(),
+            start_line: anchor.start_line,
+            end_line: anchor.start_line,
+            content: line.into(),
+        });
+        let mut verdict: Verdict = serde_json::from_value(json!({
+            "status":"confirmed","external_contract":false,"premise":"argument changed",
+            "evidence":[{"source":0,"quote":"call(new_value)","role":"trigger"},
+                        {"source":1,"quote":"call(old_value)","role":"premise"}]
+        })).unwrap();
+        let checked = verdict.checked_sources(&sources, &anchor, 1).unwrap();
+        assert_eq!(checked.head, checked.base);
+        assert_eq!(checked.base.len(), 1);
+        verdict.external_contract = true;
+        assert_eq!(verdict.checked_sources(&sources, &anchor, 1).unwrap_err(), "missing_premise_evidence");
+        verdict.external_contract = false;
+        verdict.evidence[0].source = 1;
+        assert_eq!(verdict.checked_sources(&sources, &anchor, 1).unwrap_err(), "quote_not_found");
+        verdict.evidence[0].quote = "call(old_value)".into();
+        assert_eq!(verdict.checked_sources(&sources, &anchor, 1).unwrap_err(), "missing_anchor");
+    }
+
+    #[test]
+    fn distant_cited_consumers_survive_a_large_anchor_and_a_small_budget() {
+        let source = Retrieved {
+            path: "service.js".into(), start_line: 1, end_line: 500,
+            content: (1..=500).map(|n| format!("operation({n})")).collect::<Vec<_>>().join("\n"),
+        };
+        let line = |n| Location {path:source.path.clone(), start_line:n, end_line:n};
+        let sources = std::slice::from_ref(&source);
+        let chain = cited_chain(sources, &line(40), &[&line(400), &line(401)], 1200);
+        assert_eq!(chain.len(), 2);
+        assert!(chain[0].content.contains("operation(40)"));
+        assert!(chain[1].content.contains("operation(400)"));
+        assert!(chain[1].content.contains("operation(401)"));
+        assert!(cited_chain(sources, &line(40), &[&line(400)], 10).is_empty());
     }
 
     #[test]
@@ -1729,6 +1960,7 @@ mod tests {
             code_fix: None,
             missing_terms: None,
             missing_fact: None,
+            evidence_request: None,
             status: Status::Confirmed,
             premise: "Removing the record destroys durable state".into(),
             external_contract: true,

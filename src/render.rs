@@ -34,7 +34,7 @@ pub fn attach_saved(report: &mut Report) -> crate::error::Result<()> {
 
 fn partial_review(report: &Report) -> bool {
     !report.run.coverage_complete || report.decision == Decision::NeedsEvidence
-        || !report.verification_gaps.is_empty()
+        || report.verification_gaps.iter().any(|gap| gap.blocking)
 }
 
 /// One source for CLI output, persisted reports, and both GitHub publishers.
@@ -42,7 +42,9 @@ pub fn attach(report: &mut Report) {
     let labels = report.locale.labels();
     let full = markdown(report);
     let findings_only = report.run.status == "completed" && report.run.target.provider != "local"
-        && partial_review(report);
+        // Keep diagnostic details in the full report, including optional
+        // checks that do not affect the coverage of this review.
+        && (partial_review(report) || !report.verification_gaps.is_empty());
     let mut summary = if findings_only {
         render_markdown(report, false, true)
     } else {
@@ -99,13 +101,19 @@ fn finding_comment(f: &Finding, labels: &Labels, evidence: &[crate::domain::Sour
 
 fn source_references(finding: &Finding, labels: &Labels, evidence: &[crate::domain::SourceEvidence]) -> Option<String> {
     if finding.evidence_ids.is_empty() { return None; }
-    let revision: String = finding.revision.revision_id.chars().take(12).collect();
-    let mut text = fill(&labels.verified, &[("revision", &md(&revision))]);
-    for record in evidence.iter().filter(|e| finding.evidence_ids.contains(&e.id)) {
-        let Some(loc) = &record.location else {continue};
-        text.push_str(&format!("\n- {}:{}–{}", md(&loc.path), loc.start_line, loc.end_line));
+    let mut sources: Vec<_> = evidence.iter().filter(|e| finding.evidence_ids.contains(&e.id))
+        .filter_map(|e| Some((&e.revision, e.location.as_ref()?))).collect();
+    sources.sort_by_key(|(r, _)| (*r != &finding.revision, &r.revision_id));
+    let mut groups = Vec::new();
+    for group in sources.chunk_by(|a, b| a.0 == b.0) {
+        let short: String = group[0].0.revision_id.chars().take(12).collect();
+        let mut text = fill(&labels.verified, &[("revision", &md(&short))]);
+        for (_, loc) in group {
+            text.push_str(&format!("\n- {}:{}–{}", md(&loc.path), loc.start_line, loc.end_line));
+        }
+        groups.push(text);
     }
-    Some(text)
+    (!groups.is_empty()).then(|| groups.join("\n\n"))
 }
 
 fn rule_link(finding: &Finding) -> Option<String> {
@@ -186,7 +194,7 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
             .collect::<Vec<_>>();
         b.push_str(&format!("{}\n\n", counts.join(" · ")));
     } else if !findings_only || (report.summary.trim() != title && report.summary.trim() != labels.needs_evidence && report.summary.trim() != labels.none) {
-        b.push_str(&md(&report.summary));
+        b.push_str(&summary_text(&report.summary));
         b.push_str("\n\n");
     }
 
@@ -374,6 +382,36 @@ fn severity_label(s: Severity) -> &'static str {
     }
 }
 
+/// Keep short inline identifiers readable. All other model Markdown,
+/// including unmatched delimiters, follows the normal escaping rules.
+fn summary_text(text: &str) -> String {
+    if !text.contains('`') || text.contains("``") || text.matches('`').count() % 2 != 0 {
+        return md(text);
+    }
+    let mut output = String::new();
+    for (i, part) in text.split('`').enumerate() {
+        if i % 2 == 1 {
+            if part.len() > 100 || !part.chars().any(|c| c.is_ascii_alphanumeric())
+                || !part.chars().all(|c| c.is_ascii_alphanumeric() || "_.$()".contains(c))
+            {
+                return md(text);
+            }
+            output.push('`');
+            output.push_str(part);
+            output.push('`');
+        } else {
+            if part.starts_with(char::is_whitespace) && !output.is_empty() {
+                output.push(' ');
+            }
+            output.push_str(&md(part));
+            if part.ends_with(char::is_whitespace) && !output.ends_with(' ') {
+                output.push(' ');
+            }
+        }
+    }
+    output.trim().to_string()
+}
+
 /// Escape Markdown control characters, strip separator dashes (product style:
 /// no dash characters in output), and collapse to a single line.
 fn md(text: &str) -> String {
@@ -467,6 +505,38 @@ mod tests {
             verification_gaps: Vec::new(),
             diagram: None,
             presentation_notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn before_and_after_evidence_have_distinct_revision_labels() {
+        let job: crate::config::ReviewJob = serde_json::from_str(include_str!("../examples/job.example.json")).unwrap();
+        let mut report = sample_report();
+        let mut finding = Finding {
+            evidence_terms: vec![], replacement_lines: None, id: "F-1".into(),
+            title: "Changed call".into(), severity: Severity::Medium,
+            reason: "Receiver lost.".into(), suggestion: "Preserve receiver.".into(),
+            verification: "Check call.".into(), advisory: None, rule_source: None,
+            revision: job.target_revision(),
+            location: Location { path: "new.js".into(), start_line: 1, end_line: 1 },
+            evidence_ids: vec![],
+        };
+        let mut base = finding.revision.clone();
+        base.revision_id = job.base_sha.clone();
+        let mut old = finding.location.clone();
+        old.path = "old.js".into();
+        report.evidence = vec![
+            SourceEvidence::from_location(&job, &base, old),
+            SourceEvidence::from_location(&job, &finding.revision, finding.location.clone()),
+        ];
+        finding.evidence_ids = report.evidence.iter().map(|e| e.id.clone()).collect();
+        report.findings.push(finding);
+        attach(&mut report);
+        let rendered = report.presentation.unwrap();
+        for text in [&rendered.markdown, &rendered.github_findings[&report.findings[0].id]] {
+            let (head, base) = text.split_once("Verified in 000000000000.").unwrap();
+            assert!(head.contains("Verified in 111111111111.") && !head.contains("old.js"));
+            assert!(base.contains("old.js"));
         }
     }
 
@@ -710,6 +780,38 @@ mod tests {
         assert!(p.github_summary.starts_with("## No blocking issues found\n"));
         assert_eq!(p.github_summary.matches("5/5").count(), 2);
         assert!(!p.github_summary.contains(&report.locale.labels().partial_scores));
+    }
+
+    #[test]
+    fn optional_gap_does_not_label_a_completed_review_as_partial() {
+        let mut report = sample_report();
+        report.run.target.provider = "github".into();
+        report.summary = "Pause on `playing` after `play()`.".into();
+        report.verification_gaps.push(VerificationGap {
+            reason: "Unverified timing assumption".into(), blocking: false,
+        });
+        attach(&mut report);
+        let p = report.presentation.as_ref().unwrap();
+        let labels = report.locale.labels();
+        assert!(p.github_summary.starts_with("## No blocking issues found\n"));
+        assert!(p.github_summary.contains(&report.summary));
+        assert!(!p.github_summary.contains("Unverified timing assumption"));
+        assert!(p.markdown.contains("Unverified timing assumption"));
+        for text in [&p.github_summary, &p.markdown] {
+            assert!(!text.contains(&labels.partial_scores));
+            assert!(!text.contains(&labels.incomplete));
+        }
+        report.verification_gaps[0].blocking = true;
+        attach(&mut report);
+        assert!(report.presentation.as_ref().unwrap().github_summary.contains(&report.locale.labels().partial_scores));
+    }
+
+    #[test]
+    fn summary_escapes_non_identifier_markdown_and_mentions() {
+        for unsafe_text in ["`unclosed", "```code```", "`<tag>`", "`@user`", "`[link](url)`"] {
+            assert_eq!(summary_text(unsafe_text), md(unsafe_text));
+        }
+        assert_eq!(summary_text("@user `a_b` <tag>"), "@\u{200b}user `a_b` &lt;tag&gt;");
     }
 
     #[test]

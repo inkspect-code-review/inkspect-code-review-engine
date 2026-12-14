@@ -295,7 +295,7 @@ impl Lookup {
     }
 }
 
-fn add_window(
+pub(super) fn add_window(
     out: &mut Vec<Retrieved>,
     bytes: &mut usize,
     seen: &[Retrieved],

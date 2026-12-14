@@ -7,6 +7,15 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.8](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.7...v0.3.8) — 2026-12-14
+
+- 2026-12-14 — Send all findings from a full Agentic review to one independent Claude Code session when configured. Include bounded repository context up front and keep model verdicts independent of citation and patch formatting. Test tool permissions, spending limits, source links and final rendering.
+- 2026-12-14 — Find multiple uses and nearby dependencies of a symbol in Agentic reviews. Search opened head files even when a partial clone's earlier search missed them. Keep source IDs and excerpts within the existing tool budget.
+- 2026-12-14 — Request evidence before a first-turn Agentic abstention. For an early submission with no findings, search for missing repository context within the existing allowance. Preserve unresolved decisions on misses and test recovery, misses and repeated uncertainty.
+- 2026-12-14 — Keep optional verification gaps in the full report without marking completed, covered reviews as incomplete. Preserve simple inline identifiers in summaries and test both blocking and nonblocking messages.
+- 2026-12-14 — Let Agentic verifiers request a targeted source read or search for library behavior using existing repository and dependency evidence on the normal retry. Document and test both requests.
+- 2026-12-14 — Compare changed dispatch and fallback behavior in Agentic reviews. Keep cited callers and consumers together during verification and check previous implementation quotes against the pinned base revision separately from current source.
+
 ## [0.3.7](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.6...v0.3.7) — 2026-12-13
 
 - 2026-12-13 — Prioritize changed embedded scripts and reuse verified dependency methods for missing evidence. Allow up to 20 independently checked citations for multi-step findings.

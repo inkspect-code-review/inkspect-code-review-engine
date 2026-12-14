@@ -202,7 +202,7 @@ default to `current`. The two experimental strategies require
 |---|---|
 | `current` | Standard pipeline with optional focus passes, independent verification and final assessment when needed. |
 | `classic` | One model call per fitting diff, with retrieved context and deterministic validation. This is a new baseline using the current prompt and report format. |
-| `agentic` | One reviewer per fitting diff. It requests evidence and proposes findings. A fresh call checks each candidate, including nonblocking suggestions, before publication. |
+| `agentic` | One reviewer per fitting diff. It requests evidence and proposes findings. An independent verifier checks candidates, including nonblocking suggestions, before publication. |
 
 Both experiments keep the normal exclusions, repository rules and any required
 index preparation. When using the eager retrieval path, an explicitly
@@ -225,6 +225,13 @@ or search tests and previously retrieved excerpts. Searches are bounded and
 may miss references. Tests are read as source. No commands from the reviewer
 are executed. A tool result is untrusted data.
 
+Reference searches can return multiple ranges from one file. They prefer
+definitions and uses over imports and comments. They can also include a
+same-file helper or getter used by the matching definition. These are
+lexical hints. Check the actual call path before relying on a match.
+The reviewer searches files already opened at the pinned head even when
+an earlier local search could only see part of the repository.
+
 For a split review with tools available, the prompt asks the reviewer to
 investigate an interaction across files before submitting. If the model
 continues a valid request with a simulated result, the engine discards the
@@ -233,6 +240,17 @@ If an action is malformed and another turn has already been budgeted, the
 engine requests one final submission using only the actual observations
 and records `review.submission_retry`. This consumes a remaining turn.
 Invalid final submissions fail the review.
+
+When an essential fact is missing, the reviewer should request evidence
+before submitting. If it immediately returns `needs_evidence` with no
+findings outside the boundary investigation below, the engine can use the
+last 320 bytes of its summary as a repository search query and look up a
+quoted identifier. The semantic lookup excludes raw PR diff hits and
+uses the existing query budget. The engine records
+`review.early_evidence_lookup` with the number of supporting excerpts.
+A miss keeps the original decision. New excerpts allow one final
+assessment within the existing turn limit. A remaining essential gap
+still marks the review incomplete.
 
 Single-part Agentic reviews also request an investigation when added code
 contains both a data conversion and a service, storage or runtime boundary.
@@ -247,6 +265,39 @@ When multiple scripts are included, a changed sibling takes precedence,
 then one matching the host file stem. A host and script pair can satisfy
 the initial investigation without a separate model call to choose paths.
 The evidence still consumes a tool round and its byte and file allowances.
+
+With repository retrieval enabled, the first excerpt-based Agentic verification call
+for a P0–P2 candidate can request a specific missing fact. For example,
+the model can ask how a library handles duplicate keys.
+
+```json
+{
+  "status": "insufficient",
+  "premise": "The result depends on how duplicate object keys are decoded.",
+  "external_contract": true,
+  "evidence": [],
+  "missing_fact": "Which value does this decoder retain by default?",
+  "missing_terms": ["json.loads", "object_pairs_hook"],
+  "evidence_request": {
+    "tool": "lookup_contract",
+    "library": "CPython",
+    "symbol": "json.loads"
+  }
+}
+```
+
+- `read_source` takes a repository-relative `path` and literal `term`.
+  The verifier reads a small window of new lines from the filtered head.
+- `lookup_contract` takes a `library` and `symbol` in any language.
+  Both are search hints for repository sources, cached dependency
+  implementations and semantic retrieval where available. The model must
+  cite the changed code and independent evidence for disputed behavior.
+  The tool does not download packages or consult external websites.
+
+The verifier can spend up to three explicit tool requests per review and
+one per eligible finding. New evidence uses the existing second verification
+turn. P3 still receives only one check. The journal records the tool name
+in `review.verification_tool` without logging the question or answer.
 
 For optional offline Rust evidence, set `INKSPECT_CRATE_CACHE` to an absolute
 directory of trusted, read-only crates.io archives named `name-version.crate`.
@@ -277,8 +328,8 @@ and spending headroom for another turn before offering tools. On eligible
 Bedrock hosts the immutable user prefix can be cached in the user role for
 the duration of the review. Cache writes count toward provider usage.
 
-The model must cite an added-line ID for each finding. References to unknown
-sources are rejected. A source link establishes what the reviewer saw.
+The model must cite an added-line ID for each finding. Unknown source
+IDs cannot produce links. A source link establishes what the reviewer saw.
 It does not independently establish the model's diagnosis. The reviewer
 can include a structured diagram of the observed flow. Only verification
 can supply an inline replacement patch in Agentic mode. Inspect
@@ -286,6 +337,38 @@ can supply an inline replacement patch in Agentic mode. Inspect
 `review.reviewer_complete` alongside `model.usage` when evaluating a run.
 
 ### Independent checks in Agentic reviews
+
+#### One CLI session per full review
+
+A trusted host can supply an `agentic_verifier` profile and a compatible
+local broker for full Agentic reviews. After combining the review parts,
+the engine sends every candidate together, ordered by severity, to one
+Claude Code print-mode session. The CLI receives
+candidate descriptions, locations, severity, proposed P3 remedies and the
+changed file list. It reads the pinned base and head through three read-only
+tools, `Read`, `Grep` and `Glob`. The model uses high reasoning effort.
+The session can use up to ten inference calls and 64 tool calls within the
+review budget. The response allowance scales with the candidate count from
+3,400 to 32,768 tokens. No candidates means no CLI process. An oversized
+request or incomplete response cannot trigger a second session.
+
+For each candidate, the model can confirm the finding, reject it as a false
+positive or leave it uncertain. The engine checks that the returned IDs and
+verdicts match the complete candidate list and the metered response. Each
+JSON entry requests a short reason and decisive source ranges. A confirmed
+finding may include a safe replacement or a narrower diagnosis. The engine publishes
+only source links that correspond to complete lines returned in the session.
+A missing or unusable link does not change a verdict. Distinct confirmed
+findings remain separate even when their wording and source ranges overlap.
+A patch still has to match the original lines before it becomes a suggestion.
+
+A missing CLI or broken session produces `verifier_cli_unavailable`.
+A failed session never switches to the excerpt verifier. Missing results
+for P0 through P2 leave coverage incomplete. Inspect
+`review.verification_session` for the runner, candidate count, model requests
+and tool calls.
+
+#### Excerpt verification without a CLI profile
 
 Every P0, P1 and P2 candidate can affect the review decision. Each gets its
 own fresh request to the configured review model. The verifier sees the
@@ -339,10 +422,11 @@ can leave coverage incomplete. An unresolved citation on P0/P1 also blocks a
 clean decision. If a candidate is removed, the engine discards stale prose,
 alignment and scores. It can request a new assessment of the visible changes
 even with incomplete coverage. Only surviving findings can lower a score.
-When verification gaps remain, the full report and GitHub summary label the
-scores as partial. Even a pair of 5/5 scores only describes the reviewed
-scope. Unavailable or invalid replacement scores stay blank. The coverage
-status and review decision remain separate from the scores.
+The full report and GitHub summary label scores as partial when coverage
+is incomplete, a gap is blocking, or the decision requires more evidence.
+Nonblocking gaps remain in the full report without triggering that warning
+on their own. Scores describe the reviewed scope, which can be just the
+latest changes on a follow-up. Unavailable or invalid scores stay blank.
 
 If reassessment omits the diagram, Agentic can reuse the original validated
 current flow. Proposed changes, issue markers, missing edges, evidence
@@ -352,7 +436,7 @@ This fallback does not require another model call.
 Inspect `review.agentic_verification` and `review.finding_verified` alongside
 `model.usage` for counts and individual outcomes.
 
-After verification the engine compares overlapping findings from the same
+After excerpt verification the engine compares overlapping findings from the same
 revision. It checks for shared source evidence, similar diagnoses and similar
 remedies. Matching candidates retain the higher severity and, at equal severity,
 the wider location. The journal records the number removed in
@@ -360,6 +444,14 @@ the wider location. The journal records the number removed in
 The final assessment sees the remaining findings.
 
 ### PR vector reuse and on-demand search
+
+With a CLI verifier and a repository index, Agentic spends one available
+query before discovery to find additional source context for the first part.
+The query uses the PR title, changed paths and added identifiers. Up to three
+reranked, head-checked chunks fit within an 8 KiB allowance alongside the
+diff, repository rules and selected workspace knowledge. The engine skips
+supplementary context when space is tight. `review.initial_context` records
+the number of sources and bytes included. Further searches remain on demand.
 
 The review collection caches document vectors by tenant, repository,
 embedding model, schema and exact input (path and diff fragment including
