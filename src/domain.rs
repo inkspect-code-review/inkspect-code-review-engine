@@ -90,7 +90,10 @@ pub struct Finding {
     pub severity: Severity,
     pub reason: String,
     pub suggestion: String,
-    /// Complete replacement lines for this exact location, when verified against the diff.
+    /// Only present when the verified inline edit differs from the diagnostic range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion_location: Option<Location>,
+    /// Complete replacement lines for suggestion_location or, by default, location.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement_lines: Option<Vec<String>>,
     pub verification: String,

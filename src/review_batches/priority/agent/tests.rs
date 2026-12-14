@@ -318,6 +318,21 @@ fn apply_cli(setup: &Setup, findings: Vec<Finding>, results: Value) -> crate::do
 }
 
 #[test]
+fn cli_can_expand_the_edit_but_cannot_replace_unrelated_lines() {
+    let mut setup = Setup::new();
+    setup.diff.files[0].hunk_text = "@@ -1 +1,2 @@\n-preserve()\n+discard()\n+finish()\n".into();
+    for (start, original) in [(1, vec!["discard()", "finish()"]), (2, vec!["finish()"])] {
+        let mut item = answer("A", "confirmed", "head/first.rs");
+        item["code_fix"] = json!({"start_line":start,"original":original,"replacement":["preserve()"]});
+        let report = apply_cli(&setup, vec![finding("first.rs")], json!([item]));
+        let f = &report.findings[0];
+        assert_eq!(f.location.end_line, 1);
+        assert_eq!(f.replacement_lines.is_some(), start == 1);
+        assert_eq!(f.suggestion_location.as_ref().map(|loc| loc.end_line), (start == 1).then_some(2));
+    }
+}
+
+#[test]
 fn independent_ratings_are_required_only_for_confirmed_claims() {
     let candidate = finding("first.rs");
     let schema = verdict::definition(1);

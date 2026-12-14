@@ -79,6 +79,7 @@ impl Narrowed {
         f.verification = self.verification;
         f.id = crate::review::finding_id(&f.revision, &f.location, &f.title, &f.reason);
         f.rule_source = None;
+        f.suggestion_location = None;
         f.replacement_lines = None;
     }
 }
@@ -823,7 +824,7 @@ For adapters, distinguish the observable behavior for an input at a public inter
 If only the stated impact is overstated, you may confirm a strictly narrower defect with the SAME trigger and changed location. In that case include "narrowed":{"severity":"P2","title":"...","reason":"...","suggestion":"...","verification":"..."} in the candidate's language. Remove every unsupported assertion. Never promote severity. P3 requires a concrete, evidenced engineering cost and remedy. Never substitute another issue, salvage a contradicted premise, or use P3 for uncertainty. Cite the trigger AND decisive premise of the narrower claim under the same evidence rules. Omit code_fix for narrowed claims. Otherwise omit narrowed."#);
         }
         instructions.push_str(r#"
-For a confirmed finding only, one additional optional key is allowed: "code_fix":{"original":["exact existing line"],"replacement":["complete corrected line"]}. Include it when a small, unambiguous change to the candidate's exact inclusive range fully fixes the problem. Copy ALL original lines verbatim including indentation, without line numbers. Preserve unrelated code. Use at most 20 replacement lines. Omit it if any precondition is unclear, other edits are needed, or the suggestion is unsafe. Judge the finding independently of the fix."#);
+For a confirmed finding only, one additional optional key is allowed: "code_fix":{"start_line":7,"original":["exact existing line"],"replacement":["complete corrected line"]}. Include it whenever a single safe GitHub suggestion fully fixes the problem. Select the smallest contiguous target range in the diff overlapping the candidate, including adjacent lines if needed. Set start_line to its 1-based first line. Copy ALL original lines verbatim including indentation, without line numbers. Preserve unrelated code. Use at most 20 replacement lines. Omit it if any precondition is unclear, other edits are needed, or the suggestion is unsafe. Judge the finding independently of the fix."#);
     }
     instructions.push_str(&format!("\nUse only decisive quotations, at most {MAX_CITATIONS} citations total. Each citation is checked independently. For missing dependency facts include the exact type and method names in missing_terms."));
     let tools = agentic && retry.is_none() && f.severity != Severity::Low
@@ -1467,9 +1468,12 @@ fn apply_outcomes(
                     crate::telemetry::record(json!({"kind":"review.finding_narrowed",
                         "previous_id":previous, "finding_id":f.id,"severity":f.severity}))?;
                 }
-                f.replacement_lines = fix
+                let (edit, lines) = fix
                     .filter(|change| change.replacement.len() <= 20)
-                    .and_then(|change| crate::review::verified_replacement(change, &f.location, diff));
+                    .and_then(|change| crate::review::verified_suggestion(change, &f.location, diff))
+                    .unzip();
+                f.suggestion_location = edit.filter(|range| range != &f.location);
+                f.replacement_lines = lines;
             }
             for (revision, location) in evidence.head.into_iter().map(|loc| (&f.revision, loc))
                 .chain(evidence.base.into_iter().map(|loc| (&report.run.base, loc))) {
@@ -1635,7 +1639,7 @@ mod tests {
             advisory: None,
             verification: String::new(),
             suggestion: String::new(),
-            replacement_lines: None,
+            suggestion_location: None, replacement_lines: None,
             rule_source: None,
             revision: SourceRevision::default(),
             evidence_ids: vec![],

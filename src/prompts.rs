@@ -107,7 +107,7 @@ All fields are required unless marked optional. findings[].code_fix is optional.
       "evidence_terms": ["optional literal identifier of a caller, guard, implementation or test needed to check the claim"],
       "rule_source": { "path": "applicable REVIEW.md path (optional object)", "line": 1, "quote": "exact rule line" },
       "verification": "how a human can confirm the issue and the fix",
-      "code_fix": { "original": ["exact selected source line"], "replacement": ["complete replacement line"] }
+      "code_fix": { "start_line": 1, "original": ["exact selected source line"], "replacement": ["complete replacement line"] }
     }
   ],
   "diagram": {
@@ -120,7 +120,7 @@ All fields are required unless marked optional. findings[].code_fix is optional.
 }
 
 INLINE CODE FIXES
-Choose the smallest meaningful inclusive target-side range showing the issue. Include code_fix only when replacing that exact range fully fixes the issue. Copy each selected target line, including indentation, into original, without diff markers. Supply the complete replacement as an array of source lines, preserving whitespace. An empty array deletes the selected lines. Omit code_fix for uncertain fixes, changes requiring edits elsewhere, or when either array would reveal a secret. Do not include explanations, patch markers, Markdown wrappers or placeholders in the replacement.
+Choose the smallest meaningful inclusive target-side range showing the issue. Include code_fix whenever one safe GitHub suggestion fully fixes the issue. Use the smallest contiguous target range in the diff overlapping the finding, including adjacent lines if needed. Set code_fix.start_line to its 1-based first line. Copy each selected target line, including indentation, into original, without diff markers. Supply the complete replacement as an array of source lines, preserving whitespace. An empty array deletes the selected lines. Omit code_fix for uncertain fixes, changes requiring edits elsewhere, or when either array would reveal a secret. Do not include explanations, patch markers, Markdown wrappers or placeholders in the replacement.
 
 SOURCE EVIDENCE
 When a finding depends on another definition, suggest up to four distinctive literal code identifiers for read-only source lookup in evidence_terms. Omit when the edited lines suffice. Never include credentials or personal data. If the symptom is outside the diff, cite the causal edit in change_evidence with its exact added line. Omit quotes containing sensitive values.

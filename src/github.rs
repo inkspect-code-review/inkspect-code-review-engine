@@ -219,7 +219,9 @@ fn inline_review(run_id: &str, findings: &[Finding], presentation: &crate::domai
 }
 
 fn inline_comment(run_id: &str, finding: &Finding, patch: &str, body: &str) -> Option<serde_json::Value> {
-    let loc = &finding.location;
+    let has_patch = finding.replacement_lines.is_some() && body.lines().any(|line|
+        line.starts_with("```") && line.trim_start_matches('`') == "suggestion");
+    let loc = finding.suggestion_location.as_ref().filter(|_| has_patch).unwrap_or(&finding.location);
     crate::git::selected_lines(patch, loc.start_line, loc.end_line)?;
     let mut comment = serde_json::json!({
         "path": loc.path,
@@ -349,9 +351,34 @@ mod tests {
     }
 
     #[test]
+    fn edit_range_is_independent_of_finding_identity() {
+        for (start, end, edit, original, last) in [
+            (9, 9, 8, vec!["keep", "    wrong();"], 9),
+            (9, 10, 10, vec!["    finish();"], 10),
+        ] {
+            let plain = review(start, end, Value::Null);
+            let report = review(start, end, json!({"start_line":edit, "original":original,
+                "replacement":["    correct();"]}));
+            let finding = &report.findings[0];
+            assert_eq!(finding.id, plain.findings[0].id);
+            assert_eq!(finding.location, plain.findings[0].location);
+            let body = &report.presentation.as_ref().unwrap().github_findings[&finding.id];
+            assert!(body.contains("```suggestion"));
+            let comment = inline_comment("test", finding, PATCH, body).unwrap();
+            assert_eq!(comment["line"], last);
+            assert_eq!(comment.get("start_line").and_then(Value::as_i64), (edit != last).then_some(edit));
+        }
+    }
+
+    #[test]
     fn invalid_or_absent_edits_preserve_the_prose_finding() {
         for (end, fix) in [
             (9, Value::Null),
+            (9, json!({"start_line":10,"original":["    finish();"],"replacement":[]})),
+            (9, json!({"start_line":8,"original":["keep","wrong();"],"replacement":[]})),
+            (9, json!({"start_line":9,"original":[],"replacement":["insert"]})),
+            (9, json!({"start_line":4294967295u32,"original":["one","two"],"replacement":[]})),
+            (9, json!({"start_line":9,"original":["    wrong();"],"replacement":["github_pat_example"]})),
             (9, json!({"original":["wrong();"],"replacement":["fixed();"]})),
             (9, json!({"original":["    wrong();"],"replacement":["    wrong();"]})),
             (9, json!({"original":["    wrong();"],"replacement":"prose"})),

@@ -88,19 +88,30 @@ pub fn verified_resolutions(
     }).cloned().collect()
 }
 
-pub(crate) fn verified_replacement(
+pub(crate) fn verified_suggestion(
     fix: crate::model::RawCodeFix, location: &Location, diff: &DiffSummary,
-) -> Option<Vec<String>> {
-    if fix.original == fix.replacement
+) -> Option<(Location, Vec<String>)> {
+    if fix.original.is_empty() || fix.original == fix.replacement
+        || crate::retrieval::indexer::contains_secret(&fix.original.join("\n"))
+        || crate::retrieval::indexer::contains_secret(&fix.replacement.join("\n"))
         || fix.replacement.iter().map(|line| line.len() + 1).sum::<usize>() > 58_000
         || fix.replacement.iter().any(|line| line.chars().any(|c| c.is_control() && c != '\t'))
     {
         return None;
     }
-    let matches_source = diff.files.iter().filter(|f| f.path == location.path && !f.unknown)
-        .any(|f| crate::git::selected_lines(&f.hunk_text, location.start_line, location.end_line)
+    // A replacement may need adjacent lines. Keep the diagnosis and its ID
+    // intact, and bind the edit to one overlapping range in the same hunk.
+    let mut target = location.clone();
+    if let Some(start) = fix.start_line {
+        let end = start.checked_add(u32::try_from(fix.original.len() - 1).ok()?)?;
+        if start > location.end_line || end < location.start_line { return None; }
+        target.start_line = start;
+        target.end_line = end;
+    }
+    let matches_source = diff.files.iter().filter(|f| f.path == target.path && !f.unknown)
+        .any(|f| crate::git::selected_lines(&f.hunk_text, target.start_line, target.end_line)
             .is_some_and(|lines| lines == fix.original));
-    matches_source.then_some(fix.replacement)
+    matches_source.then_some((target, fix.replacement))
 }
 
 /// Keep historical PR code available as evidence without opening unrelated
@@ -412,6 +423,8 @@ pub fn build_report(
             rf.rule_source = None;
         }
         let id = finding_id(target, &loc, &rf.title, &rf.reason);
+        let (edit, replacement_lines) = rf.code_fix
+            .and_then(|fix| verified_suggestion(fix, &loc, diff)).unzip();
         findings.push(Finding {
             evidence_terms: rf.evidence_terms.unwrap_or_default(),
             rule_source: job.and_then(|j| {
@@ -424,9 +437,8 @@ pub fn build_report(
             severity: rf.severity,
             reason: rf.reason,
             suggestion: rf.suggestion,
-            replacement_lines: rf
-                .code_fix
-                .and_then(|fix| verified_replacement(fix, &loc, diff)),
+            suggestion_location: edit.filter(|range| range != &loc),
+            replacement_lines,
             verification: rf.verification,
             revision: target.clone(),
             location: loc,

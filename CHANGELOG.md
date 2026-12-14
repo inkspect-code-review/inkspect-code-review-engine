@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.14](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.13...v0.3.14) — 2026-12-14
+
+- 2026-12-14 — Support native GitHub suggestions on a verified edit range overlapping the finding while preserving its identity and evidence.
+
 ## [0.3.13](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.12...v0.3.13) — 2026-12-14
 
 - 2026-12-14 — Verify claimed fixes against the current revision and preserve independent severity assessment for deferred findings and accepted risks.

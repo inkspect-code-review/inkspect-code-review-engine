@@ -59,6 +59,8 @@ pub struct ChangeEvidence {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawCodeFix {
+    /// If omitted, original must cover the exact finding location.
+    pub start_line: Option<u32>,
     pub original: Vec<String>,
     pub replacement: Vec<String>,
 }

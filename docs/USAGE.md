@@ -401,7 +401,11 @@ Base reads cannot serve as current head evidence.
 The existing Agentic verification call may propose an optional `code_fix`
 for a confirmed finding. A self-contained replacement of at most 20 lines
 appears as a GitHub suggestion only if the original lines match the complete
-reported range in the diff, including indentation. A missing, malformed or
+edit range in a single diff hunk, including indentation. The optional
+`code_fix.start_line` and number of original lines select an overlapping
+range in the same file. Without a start line the edit must match the full
+finding range. A different verified range is exported as `suggestion_location`
+without changing the finding ID or diagnostic location. A missing, malformed or
 stale edit leaves the finding visible without an actionable patch. The engine
 does not execute the change or claim that repository tests passed.
 

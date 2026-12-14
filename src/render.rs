@@ -529,7 +529,7 @@ mod tests {
         let job: crate::config::ReviewJob = serde_json::from_str(include_str!("../examples/job.example.json")).unwrap();
         let mut report = sample_report();
         let mut finding = Finding {
-            evidence_terms: vec![], replacement_lines: None, id: "F-1".into(),
+            evidence_terms: vec![], suggestion_location: None, replacement_lines: None, id: "F-1".into(),
             title: "Changed call".into(), severity: Severity::Medium,
             reason: "Receiver lost.".into(), suggestion: "Preserve receiver.".into(),
             verification: "Check call.".into(), advisory: None, rule_source: None,
@@ -623,7 +623,7 @@ mod tests {
         report.run.review_notes.push(crate::config::ReviewNote { author: "@someone".into(), body: "Focus on validation".into() });
         report.diagram = Some(Diagram { direction: Default::default(), title: "Flow".into(), view: "current".into(), evidence_ids: vec![],
             nodes: vec![DiagramNode { id: "injected-id".into(), decision: true, label: "a\"] --> evil[\"b".into(), issue: false, evidence_ids: vec![] }], edges: vec![] });
-        report.findings.push(Finding { evidence_terms: vec![], replacement_lines: None, id: "F-1".into(), title: "<b>@user</b>".into(), severity: Severity::Medium,
+        report.findings.push(Finding { evidence_terms: vec![], suggestion_location: None, replacement_lines: None, id: "F-1".into(), title: "<b>@user</b>".into(), severity: Severity::Medium,
             reason: "A bug".into(), suggestion: "Fix it".into(), verification: "Check it".into(), advisory: None, rule_source: None,
             revision: SourceRevision::default(), location: Location { path: "math.ts".into(), start_line: 3, end_line: 3 }, evidence_ids: vec![] });
         attach(&mut report);
@@ -694,7 +694,7 @@ mod tests {
             evidence_terms: vec![],
             id: "F-1".into(), title: "Eksik kontrol".into(), severity: Severity::High,
             reason: "Süre kontrol edilmiyor.".into(), suggestion: "Süreyi kontrol edin.".into(),
-            verification: "Süresi dolan oturumu deneyin.".into(), replacement_lines: Some(vec!["checkExpiry();".into()]),
+            verification: "Süresi dolan oturumu deneyin.".into(), suggestion_location: None, replacement_lines: Some(vec!["checkExpiry();".into()]),
             location: Location { path: "session.ts".into(), start_line: 2, end_line: 2 },
             revision: Default::default(), evidence_ids: vec![], advisory: None, rule_source: None,
         });
@@ -753,7 +753,7 @@ mod tests {
         report.decision = Decision::NeedsEvidence;
         report.run.coverage_complete = false;
         report.findings.push(Finding {
-            evidence_terms: vec![], replacement_lines: None, id: "F-1".into(),
+            evidence_terms: vec![], suggestion_location: None, replacement_lines: None, id: "F-1".into(),
             title: "Duplicated limit".into(), severity: Severity::Low,
             reason: "Limits must stay in sync.".into(), suggestion: "Share one constant.".into(),
             verification: "Check both limits.".into(), advisory: None, rule_source: None,
@@ -890,7 +890,7 @@ mod tests {
     #[test]
     fn oversized_summary_preserves_full_report_and_never_claims_no_findings() {
         let mut report = sample_report();
-        report.findings.push(Finding { evidence_terms: vec![], replacement_lines: None, id: "F-large".into(), title: "Large finding".into(), severity: Severity::Medium,
+        report.findings.push(Finding { evidence_terms: vec![], suggestion_location: None, replacement_lines: None, id: "F-large".into(), title: "Large finding".into(), severity: Severity::Medium,
             reason: "界".repeat(30_000), suggestion: "Fix".into(), verification: "Test".into(), advisory: None, rule_source: None,
             revision: SourceRevision::default(), location: Location { path: "math.ts".into(), start_line: 1, end_line: 1 }, evidence_ids: vec![] });
         attach(&mut report);
