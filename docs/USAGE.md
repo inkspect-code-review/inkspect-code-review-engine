@@ -342,10 +342,9 @@ can supply an inline replacement patch in Agentic mode. Inspect
 
 A trusted host can supply an `agentic_verifier` profile and a compatible
 local broker for full Agentic reviews. After combining the review parts,
-the engine sends every candidate together, ordered by severity, to one
-Claude Code print-mode session. The CLI receives
-candidate descriptions, locations, severity, proposed P3 remedies and the
-changed file list. It reads the pinned base and head through three read-only
+the engine sends every candidate together, ordered by source location, to one
+Claude Code print-mode session. The CLI receives descriptions, locations,
+proposed remedies and the changed file list. Discovery ratings are withheld. It reads the pinned base and head through three read-only
 tools, `Read`, `Grep` and `Glob`. The model uses high reasoning effort.
 The session can use up to ten inference calls and 64 tool calls within the
 review budget. The verifier leaves the output allowance to the provider
@@ -358,7 +357,13 @@ No candidates means no CLI process.
 For each candidate, the model can confirm the finding, reject it as a false
 positive or leave it uncertain. The engine checks that the returned IDs and
 verdicts match the complete candidate list and the metered response. Each
-JSON entry requests a short reason and decisive source ranges. A confirmed
+JSON entry requests a short reason, decisive source ranges and a final
+`severity` (P0–P3 for confirmed findings, null otherwise). Missing or invalid
+confirmed ratings stop publication. The verifier rates the demonstrated
+consequence independently. P2 requires a material failure. P3 includes
+limited behavioral defects and concrete maintenance or testing costs.
+A severity change alone updates the ordering and decision without a new
+assessment call. A confirmed
 finding may include a safe replacement or a narrower diagnosis. The engine publishes
 only source links that correspond to complete lines returned in the session.
 A missing or unusable link does not change a verdict. Distinct confirmed
@@ -639,7 +644,13 @@ model call**:
   --report .local/report.json --out .local/presentation.json
 ```
 
-The result includes a `markdown` field and the generated fix prompts.
+The result includes the complete `markdown` report, generated fix prompts and
+a size-limited `github_summary`. For reviews with findings, the optional
+`github_summary_parts` field contains `intro`, `heading`, ordered `findings`
+(each with `id` and `markdown`), a localized `omitted` notice and `outro`.
+Publishers can replace a block with its confirmed discussion link by ID before
+applying the size limit. Keep the block if delivery is uncertain. Use
+`github_summary` unchanged for older presentations without these sections.
 
 ## Post the review to GitHub
 

@@ -60,8 +60,11 @@ struct Narrowed {
 
 impl Narrowed {
     fn valid_for(&self, severity: Severity) -> bool {
-        self.severity >= severity && severity != Severity::Low
-            && [&self.title, &self.reason, &self.suggestion, &self.verification]
+        self.severity >= severity && severity != Severity::Low && self.valid_text()
+    }
+
+    fn valid_text(&self) -> bool {
+        [&self.title, &self.reason, &self.suggestion, &self.verification]
                 .into_iter().zip([200, 1500, 1000, 800])
                 .all(|(s, max)| !s.trim().is_empty() && s.chars().count() <= max
                     && !s.chars().any(char::is_control)
@@ -802,7 +805,7 @@ async fn check(
 ) -> Result<Check> {
     let agentic = limits.borrow().agentic_verification;
     let mut instructions = if f.severity == Severity::Low {
-        format!("{INSTRUCTIONS}\nThis P3 candidate proposes a nonblocking improvement. Require an observable maintenance or testing cost grounded in the changed source and a specific remedy that addresses it. Verify the suggestion independently. Cite the changed action as trigger and the evidence of cost as premise. Reject preferences, generic hardening, inferred absence of tests, and hypothetical compatibility requirements. Use insufficient if the cost or remedy cannot be established.")
+        format!("{INSTRUCTIONS}\nThis P3 candidate describes a limited observable defect or a concrete maintenance or testing cost. Require the consequence to be grounded in the changed source and a specific remedy that addresses it. Verify the suggestion independently. Cite the changed action as trigger and the evidence of cost as premise. Reject preferences, generic hardening, inferred absence of tests, and hypothetical compatibility requirements. Use insufficient if the cost or remedy cannot be established.")
     } else if agentic {
         format!("{INSTRUCTIONS}\nThis finding would affect the merge decision. Only confirm an observable defect introduced by this change. Look for a guard, caller, default or recovery path that prevents the claimed effect. A code smell, naming collision, hypothetical failure, or repeated assertion is insufficient. Validate the full claim including impact. If the excerpts lack a decisive fact, use insufficient.")
     } else {
@@ -974,14 +977,16 @@ fn evaluate_verdict(
     result
 }
 
-type Outcome = (
-    Status,
-    VerifiedLocations,
-    &'static str,
-    bool,
-    Option<crate::model::RawCodeFix>,
-    Option<Narrowed>,
-);
+struct Outcome {
+    status: Status,
+    evidence: VerifiedLocations,
+    reason: &'static str,
+    blocking: bool,
+    fix: Option<crate::model::RawCodeFix>,
+    narrowed: Option<Narrowed>,
+    // Only the CLI independently rates every confirmed finding.
+    severity: Option<Severity>,
+}
 
 pub(super) async fn apply_agent(
     config: &crate::config::AgenticVerifier,
@@ -1356,7 +1361,7 @@ pub(super) async fn apply(
             }
             Err(e) => return Err(e),
         };
-        Ok((status, evidence, reason, blocking && !optional, fix, narrowed))
+        Ok(Outcome { status, evidence, reason, blocking: blocking && !optional, fix, narrowed, severity: None })
     };
     let mut outcomes = Vec::new();
     // Bound prepared excerpts in memory. Keep hard budget admission in
@@ -1440,14 +1445,20 @@ fn apply_outcomes(
     }
     let mut records = std::collections::BTreeMap::new();
     let mut revised = false;
+    let mut recalibrated = false;
     // Retain by the original candidate position. Narrowing can change a
     // finding's id to the id of a different, rejected candidate.
     let candidates = std::mem::take(&mut report.findings);
-    for (mut f, (status, evidence, reason, blocking, fix, narrowed)) in
+    for (mut f, Outcome { status, evidence, reason, blocking, fix, narrowed, severity }) in
         candidates.into_iter().zip(outcomes)
     {
+        let proposed = f.severity;
         f.evidence_ids.clear();
         if status == Status::Confirmed {
+            if let Some(impact) = severity {
+                f.severity = impact;
+                recalibrated |= proposed != impact;
+            }
             if agentic {
                 if let Some(change) = narrowed {
                     let previous = f.id.clone();
@@ -1474,7 +1485,7 @@ fn apply_outcomes(
             Status::Insufficient => "insufficient",
         };
         crate::telemetry::record(
-            json!({"kind":"review.finding_verified","finding_id":f.id,"severity":f.severity,"status":outcome,"reason":reason,"blocking":blocking}),
+            json!({"kind":"review.finding_verified","finding_id":f.id,"proposed_severity":proposed,"severity":f.severity,"status":outcome,"reason":reason,"blocking":blocking}),
         )?;
         if status == Status::Confirmed {
             report.findings.push(f);
@@ -1499,7 +1510,7 @@ fn apply_outcomes(
             });
         }
     }
-    if revised {
+    if revised || recalibrated {
         report.findings.sort_by_key(|f| f.severity);
     }
     let confirmed = report.findings.len();
@@ -1523,13 +1534,8 @@ fn apply_outcomes(
         records.retain(|id, _| used.contains(id));
     }
     report.evidence = records.into_values().collect();
-    if revised {
-        report.summary = report
-            .findings
-            .iter()
-            .map(|f| f.title.as_str())
-            .collect::<Vec<_>>()
-            .join(". ");
+    if revised || recalibrated {
+        report.presentation = None;
         report.decision = if report
             .findings
             .iter()
@@ -1543,6 +1549,16 @@ fn apply_outcomes(
         } else {
             Decision::ReadyForReview
         };
+    }
+    // A changed rating alone does not invalidate the reviewed behavior,
+    // scores or diagram, or require another paid assessment.
+    if revised {
+        report.summary = report
+            .findings
+            .iter()
+            .map(|f| f.title.as_str())
+            .collect::<Vec<_>>()
+            .join(". ");
         if report.summary.is_empty() {
             report.summary = if report.decision == Decision::NeedsEvidence {
                 &report.locale.labels().needs_evidence
@@ -1554,7 +1570,6 @@ fn apply_outcomes(
         report.scores = None;
         report.change_alignment = None;
         report.diagram = None;
-        report.presentation = None;
     }
     Ok(())
 }

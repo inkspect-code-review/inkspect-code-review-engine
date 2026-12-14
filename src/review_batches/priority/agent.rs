@@ -138,7 +138,11 @@ async fn run(
     }
     let mut ledger = Ledger::default();
     let mut order: Vec<_> = (0..findings.len()).collect();
-    order.sort_by_key(|&i| findings[i].severity);
+    // Keep discovery's priority ordering out of the independent assessment.
+    order.sort_by_key(|&i| {
+        let f = &findings[i];
+        (&f.location.path, f.location.start_line, f.location.end_line, &f.id)
+    });
     let candidates: Vec<_> = order.iter().map(|&i| &findings[i]).collect();
     let result = if ledger.can_start(config) {
         session(
@@ -245,7 +249,7 @@ async fn session(
                     }
                     finish = true;
                     body["tool_choice"] = json!({"type":"function","name":"StructuredOutput"});
-                    body["instructions"] = json!(format!("{instructions}\nThe previous response hit its output limit. Submit all verdicts now using the evidence already collected. Use one short reason and only decisive source ranges per candidate. Omit optional fixes and narrowing. Mark unresolved claims uncertain."));
+                    body["instructions"] = json!(format!("{instructions}\nThe previous response hit its output limit. Submit all verdicts now using the evidence already collected. Include the final severity, one short reason and only decisive source ranges per candidate. Omit optional fixes and narrowing. Mark unresolved claims uncertain."));
                 };
                 let calls = response["output"].as_array_mut().ok_or_else(invalid)?;
                 // Only return tool requests to the CLI, never opaque model state.

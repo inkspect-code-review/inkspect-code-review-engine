@@ -11,7 +11,7 @@
 //! logged.
 
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::config::ReviewJob;
 use crate::domain::Finding;
@@ -130,8 +130,7 @@ impl GitHub {
 
     /// Publish findings as inline review comments on the PR. Only findings
     /// whose location sits on a right-side (added) line of the PR patch are
-    /// posted inline; the rest are returned so the caller can include them in
-    /// the summary body. Returns the number of inline comments posted.
+    /// posted inline. Keep the remaining findings in the same review's body.
     pub async fn publish_inline(
         &self,
         job: &ReviewJob,
@@ -144,16 +143,13 @@ impl GitHub {
             .ok_or_else(|| err(Code::Publish, "no write token configured"))?;
 
         let patches = self.pr_patches(job).await?;
-        let comments = inline_comments(&job.run_id, findings, presentation, &patches);
+        let (comments, summary) = inline_review(&job.run_id, findings, presentation, &patches);
 
         let posted = comments.len();
-        // The summary body is the already-rendered Markdown report (including
-        // the Mermaid diagram), produced by crate::render. It is engine-authored
-        // and GitHub renders the fenced ```mermaid block natively.
         let body = serde_json::json!({
             "commit_id": job.head_sha,
             "event": "COMMENT",
-            "body": presentation.github_summary,
+            "body": summary,
             "comments": comments,
         });
 
@@ -196,10 +192,19 @@ impl GitHub {
     }
 }
 
-fn inline_comments(run_id: &str, findings: &[Finding], presentation: &crate::domain::Presentation, patches: &HashMap<String, String>) -> Vec<serde_json::Value> {
+fn inline_review(run_id: &str, findings: &[Finding], presentation: &crate::domain::Presentation, patches: &HashMap<String, String>) -> (Vec<serde_json::Value>, String) {
+    // Direct publishing posts both parts atomically, before GitHub assigns
+    // thread IDs. Suppress only the blocks included in this same request.
+    let mut inline_ids = HashSet::new();
     let mut comments: Vec<_> = findings.iter().filter_map(|finding| {
-        inline_comment(run_id, finding, patches.get(&finding.location.path)?, presentation.github_findings.get(&finding.id)?)
+        let comment = inline_comment(run_id, finding, patches.get(&finding.location.path)?, presentation.github_findings.get(&finding.id)?)?;
+        inline_ids.insert(finding.id.as_str());
+        Some(comment)
     }).collect();
+    let summary = match &presentation.github_summary_parts {
+        Some(parts) => parts.compose(58_000, |id| !inline_ids.contains(id)),
+        None => presentation.github_summary.clone(),
+    };
     if let Some((_, earlier)) = comments.split_last_mut() {
         for comment in earlier {
             // The renderer puts the localized command in its own final paragraph.
@@ -210,7 +215,7 @@ fn inline_comments(run_id: &str, findings: &[Finding], presentation: &crate::dom
             }
         }
     }
-    comments
+    (comments, summary)
 }
 
 fn inline_comment(run_id: &str, finding: &Finding, patch: &str, body: &str) -> Option<serde_json::Value> {
@@ -316,8 +321,11 @@ mod tests {
         crate::render::attach(&mut report);
         let presentation = report.presentation.as_ref().unwrap();
         let patches = HashMap::from([("src/lib.rs".into(), PATCH.into())]);
-        let comments = inline_comments("test", &report.findings, presentation, &patches);
+        let (comments, summary) = inline_review("test", &report.findings, presentation, &patches);
         assert_eq!(comments.len(), 2);
+        assert!(summary.contains("elsewhere.rs"));
+        assert!(!summary.contains("src/lib.rs"));
+        assert_eq!(summary.matches("Check the result").count(), 1);
         let first = comments[0]["body"].as_str().unwrap();
         assert!(first.contains("Check the result"));
         assert!(!first.contains(" review again`"));

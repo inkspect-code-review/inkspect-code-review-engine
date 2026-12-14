@@ -31,7 +31,7 @@ fn call(id: &str, name: &str, args: Value) -> Value {
 }
 
 fn answer(id: &str, verdict: &str, path: &str) -> Value {
-    json!({"id":id,"verdict":verdict,"external_contract":false,"reason":"Observed the handler",
+    json!({"id":id,"verdict":verdict,"severity":(verdict == "confirmed").then_some("P1"),"external_contract":false,"reason":"Observed the handler",
         "evidence":[{"path":path,"start":1,"end":1}]})
 }
 
@@ -249,7 +249,7 @@ async fn one_session_checks_two_claims_and_only_publishes_the_verified_fix() {
         Ok(json!({"type":"tool","name":tool["name"],"call_id":tool["call_id"],"arguments":args}))
     }).await.unwrap();
     assert_eq!(sent, 2);
-    assert_eq!(results[1].0, Status::Contradicted);
+    assert_eq!(results[1].status, Status::Contradicted);
     apply_outcomes(
         &setup.job,
         &mut report,
@@ -318,6 +318,88 @@ fn apply_cli(setup: &Setup, findings: Vec<Finding>, results: Value) -> crate::do
 }
 
 #[test]
+fn independent_ratings_are_required_only_for_confirmed_claims() {
+    let candidate = finding("first.rs");
+    let schema = verdict::definition(1);
+    let item = &schema["parameters"]["properties"]["results"]["items"];
+    assert!(item["required"].as_array().unwrap().contains(&json!("severity")));
+    assert!(verdict::instructions().contains(crate::review_batches::IMPACT_GUIDE));
+    for rating in [None, Some(Value::Null), Some(json!("P4")), Some(json!(2))] {
+        let mut result = json!({"id":"A","verdict":"confirmed"});
+        if let Some(value) = rating {
+            result["severity"] = value;
+        }
+        let raw = json!({"results":[result]}).to_string();
+        assert!(verdict::outcomes(&raw, &[&candidate], |_, _| true).is_none());
+    }
+}
+
+#[test]
+fn four_medium_candidates_take_independent_ratings_by_id() {
+    let setup = Setup::new();
+    let claims = [
+        "Noncanonical input selects a different fallback",
+        "Unexpected dispatch terminates a worker",
+        "Error response omits required metadata",
+        "Undocumented receiver binding changed",
+    ];
+    let findings = claims.iter().enumerate().map(|(i, title)| {
+        let mut f = finding("first.rs");
+        f.id = format!("F-{i}");
+        f.title = title.to_string();
+        f.severity = Severity::Medium;
+        f
+    }).collect();
+    let mut report = apply_cli(&setup, findings, json!([
+        {"id":"D","verdict":"confirmed","severity":"P3"},
+        {"id":"C","verdict":"confirmed","severity":"P3"},
+        {"id":"A","verdict":"confirmed","severity":"P3"},
+        {"id":"B","verdict":"confirmed","severity":"P2"}
+    ]));
+    assert_eq!(report.decision, Decision::NeedsChanges);
+    assert_eq!(report.findings.len(), 4);
+    assert_eq!(report.findings[0].id, "F-1");
+    assert_eq!(report.findings[0].severity, Severity::Medium);
+    assert!(report.findings[1..].iter().all(|f| f.severity == Severity::Low));
+    crate::render::attach(&mut report);
+    let p = report.presentation.unwrap();
+    assert!(p.github_findings["F-1"].starts_with("**P2"));
+    assert!(p.github_findings["F-0"].starts_with("**P3"));
+    assert_eq!(p.github_summary.matches("#### P3").count(), 3);
+}
+
+#[test]
+fn rating_alone_updates_decision_without_losing_fix_or_assessment() {
+    let setup = Setup::new();
+    for (before, after, decision) in [
+        (Severity::Medium, Severity::Low, Decision::ReadyForReview),
+        (Severity::Low, Severity::High, Decision::NeedsChanges),
+        (Severity::Medium, Severity::Critical, Decision::NeedsChanges),
+    ] {
+        let mut f = finding("first.rs");
+        f.severity = before;
+        let mut report = setup.report(vec![f]);
+        report.decision = if before == Severity::Low { Decision::ReadyForReview } else { Decision::NeedsChanges };
+        report.scores = Some(serde_json::from_value(json!({"code_quality":{"score":4},"security":{"score":5}})).unwrap());
+        report.diagram = Some(serde_json::from_value(json!({"title":"Flow","view":"current","nodes":[],"edges":[]})).unwrap());
+        let mut item = answer("A", "confirmed", "head/first.rs");
+        item["severity"] = json!(after);
+        item["code_fix"] = json!({"original":["discard()"],"replacement":["preserve()"]});
+        let raw = json!({"results":[item]}).to_string();
+        let outcomes = verdict::outcomes(&raw, &[&report.findings[0]], |_, _| true).unwrap();
+        apply_outcomes(&setup.job, &mut report, &setup.diff, VerificationMode::AgenticCli, outcomes).unwrap();
+        assert_eq!(report.decision, decision);
+        assert_eq!(report.findings[0].severity, after);
+        assert_eq!(report.findings[0].id, "first.rs");
+        assert_eq!(report.findings[0].evidence_ids.len(), 1);
+        assert!(report.findings[0].replacement_lines.is_some());
+        assert_eq!(report.summary, "placeholder");
+        assert_eq!(report.scores.unwrap().code_quality.score, 4);
+        assert_eq!(report.diagram.unwrap().title, "Flow");
+    }
+}
+
+#[test]
 fn bad_citations_never_change_verdicts_or_publish_unobserved_links() {
     let setup = Setup::new();
     for severity in [
@@ -329,6 +411,7 @@ fn bad_citations_never_change_verdicts_or_publish_unobserved_links() {
         let mut first = finding("first.rs");
         first.severity = severity;
         let mut item = answer("A", "confirmed", "head/first.rs");
+        item["severity"] = json!(severity);
         item["external_contract"] = json!(true);
         item["code_fix"] = json!({"original":["stale()"], "replacement":["rewrite()"]});
         item["evidence"] = json!([
@@ -436,7 +519,8 @@ fn narrowing_keeps_the_confirmed_claim_even_if_its_new_id_was_rejected() {
         "Timer is stale",
     );
     let mut item = answer("A", "confirmed", "head/first.rs");
-    item["narrowed"] = json!({"severity":"P2","title":"Delayed retry","reason":"Timer is stale",
+    item["severity"] = json!("P2");
+    item["narrowed"] = json!({"title":"Delayed retry","reason":"Timer is stale",
         "suggestion":"Reset the timer","verification":"Simulate expiry"});
     item["code_fix"] = json!({"original":["discard()"],"replacement":["preserve()"]});
     let report = apply_cli(
@@ -446,6 +530,7 @@ fn narrowing_keeps_the_confirmed_claim_even_if_its_new_id_was_rejected() {
     );
     assert_eq!(report.findings.len(), 1);
     assert_eq!(report.findings[0].title, "Delayed retry");
+    assert_eq!(report.findings[0].severity, Severity::Medium);
     assert!(report.findings[0].replacement_lines.is_none());
 }
 
@@ -514,7 +599,10 @@ async fn all_candidates_share_one_cli_prompt_even_across_large_prs() {
                     .iter()
                     .rev()
                     .map(|claim| {
-                        let verdict = if claim["severity"] == "P3" {
+                        assert!(claim.get("severity").is_none());
+                        assert!(claim["remedy"].is_string());
+                        let index: usize = claim["claim"].as_str().unwrap().strip_prefix("claim ").unwrap().parse().unwrap();
+                        let verdict = if index % 2 == 0 {
                             "false_positive"
                         } else {
                             "confirmed"
@@ -546,7 +634,7 @@ async fn all_candidates_share_one_cli_prompt_even_across_large_prs() {
         assert_eq!(results.len(), count);
         for (index, result) in results.iter().enumerate() {
             assert_eq!(
-                result.0,
+                result.status,
                 if index % 2 == 0 {
                     Status::Contradicted
                 } else {
@@ -705,7 +793,7 @@ async fn five_claims_survive_a_metered_cutoff_in_one_cli_session() {
             Ok(json!({"type":"result","body":body}))
         }).await.unwrap();
     assert_eq!((calls, starts, results.len()), (2, 1, 5));
-    assert!(results.iter().all(|r| r.0 == Status::Confirmed));
+    assert!(results.iter().all(|r| r.status == Status::Confirmed));
 }
 
 #[tokio::test]

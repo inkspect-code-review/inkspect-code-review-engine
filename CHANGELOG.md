@@ -7,6 +7,12 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.10](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.9...v0.3.10) — 2026-12-14
+
+- 2026-12-14 — Ask the CLI verifier for an independent impact rating on each confirmed finding. Recompute the review decision from final severities and keep scores and diagrams when only ratings change.
+
+- 2026-12-14 — Render GitHub summary sections with finding IDs. Keep the complete report and omit inline details from directly published review bodies.
+
 ## [0.3.9](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.8...v0.3.9) — 2026-12-14
 
 - 2026-12-14 — Remove candidate-based verification output limits. Allow a compact final submission after a metered cutoff and stop publication on failed CLI sessions. Use consistent GitHub outcome headings and preserve hyphenated inline identifiers.

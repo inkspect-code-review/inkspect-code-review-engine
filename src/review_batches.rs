@@ -15,6 +15,15 @@ use crate::retrieval::Retrieved;
 use crate::{prompts, review};
 use serde_json::{json, Value};
 
+// Shared by agentic discovery and the independent CLI verdict. The model
+// evaluates the consequence in context, never a keyword or language lookup.
+const IMPACT_GUIDE: &str = r#"SEVERITY BY PROVEN IMPACT
+Judge each finding independently. Explain the reachable trigger, affected users or state, scope and recovery in the reason. Use the strongest consequence the source establishes, without assuming downstream failures. Confidence, category, effort to fix and other findings do not determine severity. Missing proof is uncertainty, never a reason to assign P3.
+P0 critical: catastrophic or widespread irreversible harm, or source-supported secret exposure. Never quote a secret.
+P1 high: serious loss of data or access, a major security failure or a core workflow broken for a substantial set of users.
+P2 medium: a material, bounded failure of supported behavior, such as a request failing or a worker terminating on reachable input. Prove what actually breaks.
+P3 low: a real but limited defect, including a narrow compatibility discrepancy or protocol omission without a demonstrated material failure. An observable maintenance or testing cost with a specific remedy also qualifies. Exclude preferences, generic hardening and speculative risks. A standards violation alone does not establish P2."#;
+
 // Keep discovery and verification consistent even without a semantic index.
 const CONTRACT_RULE: &str = r#"Trace the smallest observable effect from the supplied source. Stable, specified language and platform semantics can explain a local path without a separate repository test or specification. Examples include reading a snapshot versus subscribing to changes, a readiness callback that updates a flag without scheduling a redraw, and normal inline styles overriding normal author stylesheet rules. Identify the precise rule, reachable state and effect. For asynchronous paths, show a possible ordering and check recovery paths. Never infer absence from clipped code.
 Require independent evidence for version-specific behavior, browser policy, timing guarantees, library defaults, service responses and project requirements. Do not assume a fallback must provide the full experience. If the rule or environment is uncertain, seek evidence or leave the claim unconfirmed."#;

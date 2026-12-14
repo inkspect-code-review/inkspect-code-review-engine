@@ -7,7 +7,7 @@
 //! the content so a crafted snippet cannot close its enclosing block.
 
 use crate::review_locale::{Labels, fill};
-use crate::domain::{Decision, Finding, Presentation, Report, Severity};
+use crate::domain::{Decision, Finding, GithubSummaryFinding, GithubSummaryParts, Presentation, Report, Severity};
 use crate::review::{mermaid, sanitize_text};
 
 /// Engine version shown in the footer. Tracks the crate version.
@@ -40,24 +40,14 @@ fn partial_review(report: &Report) -> bool {
 /// One source for CLI output, persisted reports, and both GitHub publishers.
 pub fn attach(report: &mut Report) {
     let labels = report.locale.labels();
-    let full = markdown(report);
+    let full_parts = render_parts(report, false);
+    let full = full_parts.compose(usize::MAX, |_| true);
     let findings_only = report.run.status == "completed" && report.run.target.provider != "local"
         // Keep diagnostic details in the full report, including optional
         // checks that do not affect the coverage of this review.
         && (partial_review(report) || !report.verification_gaps.is_empty());
-    let mut summary = if findings_only {
-        render_markdown(report, false, true)
-    } else {
-        full.clone()
-    };
-    if summary.len() > 58_000 {
-        let mut shortened = report.clone();
-        shortened.presentation = None;
-        while summary.len() > 58_000 && !shortened.findings.is_empty() {
-            shortened.findings.pop();
-            summary = render_markdown(&shortened, true, findings_only);
-        }
-    }
+    let parts = if findings_only { render_parts(report, true) } else { full_parts };
+    let summary = parts.compose(58_000, |_| true);
     let finding_prompts: std::collections::BTreeMap<_, _> = report.findings.iter().map(|f| (
         f.id.clone(), format!("{}\n{}:{}\n{}\n{}\n{}", f.title, f.location.path, f.location.start_line, f.reason, f.suggestion, f.verification)
     )).collect();
@@ -68,6 +58,7 @@ pub fn attach(report: &mut Report) {
         version: 1,
         markdown: full,
         github_summary: summary,
+        github_summary_parts: (!parts.findings.is_empty()).then_some(parts),
         github_findings: report.findings.iter().map(|f| (f.id.clone(), finding_comment(f, labels, &report.evidence))).collect(),
         finding_prompts,
         fix_prompt: fix_parts.join("\n\n"),
@@ -147,12 +138,33 @@ fn report_link(report: &Report) -> String {
     url.to_string().replace('(', "%28").replace(')', "%29")
 }
 
-/// Render the report as a Markdown document for the PR comment / CLI.
+#[cfg(test)]
 pub fn markdown(report: &Report) -> String {
-    render_markdown(report, false, false)
+    render_parts(report, false).compose(usize::MAX, |_| true)
 }
 
-fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool) -> String {
+impl GithubSummaryParts {
+    /// Keep whole blocks and reserve room for the omission notice and footer.
+    pub fn compose(&self, limit: usize, include: impl Fn(&str) -> bool) -> String {
+        let blocks: Vec<_> = self.findings.iter().filter(|f| include(&f.id)).collect();
+        let size = self.intro.len() + self.outro.len();
+        let available = limit.saturating_sub(size + self.heading.len());
+        let omitted = blocks.iter().map(|f| f.markdown.len()).sum::<usize>() > available;
+        let mut remaining = if omitted { available.saturating_sub(self.omitted.len()) } else { available };
+        let mut body = self.intro.clone();
+        for (index, block) in blocks.iter().enumerate() {
+            if block.markdown.len() > remaining { break; }
+            if index == 0 { body.push_str(&self.heading); }
+            body.push_str(&block.markdown);
+            remaining -= block.markdown.len();
+        }
+        if omitted { body.push_str(&self.omitted); }
+        body.push_str(&self.outro);
+        body
+    }
+}
+
+fn render_parts(report: &Report, findings_only: bool) -> GithubSummaryParts {
     let labels = report.locale.labels();
     let mut b = String::new();
     if report.locale.scope_only() {
@@ -165,12 +177,12 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
                 b.push_str(&format!("> {}: {}\n\n", md(&note.author), md(&note.body)));
             }
             b.push_str(&format!("[Inkspect]({}) · v{}\n", report_link(report), ENGINE_VERSION));
-            return b;
+            return GithubSummaryParts { intro: b, ..Default::default() };
         }
     }
 
     let partial = partial_review(report);
-    let empty_overview = findings_only && report.findings.is_empty() && !omitted_findings;
+    let empty_overview = findings_only && report.findings.is_empty();
     let decision = if partial && report.decision == Decision::ReadyForReview {
         Decision::NeedsEvidence
     } else {
@@ -183,7 +195,7 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
     // Verification can retract the original prose. If only the surviving
     // titles remain, show their distribution instead of repeating them above
     // the linked findings. Never synthesize scores or a change description.
-    let titles_only = findings_only && !omitted_findings && !report.findings.is_empty()
+    let titles_only = findings_only && !report.findings.is_empty()
         && report.summary.trim() == report.findings.iter().map(|f| f.title.as_str()).collect::<Vec<_>>().join(". ");
     if titles_only {
         let counts = [Severity::Critical, Severity::High, Severity::Medium, Severity::Low]
@@ -259,13 +271,15 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
         ));
     }
 
+    let mut parts = GithubSummaryParts::default();
     if report.findings.is_empty() {
-        if !omitted_findings && !empty_overview {
+        if !empty_overview {
             b.push_str(&format!("{}\n\n", labels.none));
         }
     } else {
-        b.push_str(&format!("### {}\n\n", labels.findings));
+        parts.heading = format!("### {}\n\n", labels.findings);
         for f in &report.findings {
+            let mut b = String::new();
             b.push_str(&format!(
                 "#### {} · {}\n\n",
                 severity_label(f.severity),
@@ -284,8 +298,11 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
             if let Some(proof) = source_references(f, labels, &report.evidence) { b.push_str(&format!("{proof}\n\n")); }
             b.push_str(&format!("**{}:** {}\n\n", labels.fix, md(&f.suggestion)));
             b.push_str(&format!("**{}:** {}\n\n", labels.verification, md(&f.verification)));
+            parts.findings.push(GithubSummaryFinding { id: f.id.clone(), markdown: b });
         }
     }
+    parts.intro = b;
+    let mut b = String::new();
 
     if !findings_only {
         for gap in &report.verification_gaps {
@@ -303,12 +320,10 @@ fn render_markdown(report: &Report, omitted_findings: bool, findings_only: bool)
             b.push_str(&format!("> {}\n\n", md(note)));
         }
     }
-    if omitted_findings {
-        b.push_str(&format!("> {}\n\n", labels.omitted));
-    }
-
+    parts.omitted = format!("> {}\n\n", labels.omitted);
     append_report_footer(&mut b, report);
-    b
+    parts.outro = b;
+    parts
 }
 
 fn append_report_footer(b: &mut String, report: &Report) {
@@ -880,6 +895,11 @@ mod tests {
             revision: SourceRevision::default(), location: Location { path: "math.ts".into(), start_line: 1, end_line: 1 }, evidence_ids: vec![] });
         attach(&mut report);
         let p = report.presentation.unwrap();
+        let parts = p.github_summary_parts.as_ref().unwrap();
+        assert_eq!(parts.findings[0].id, "F-large");
+        assert!(parts.findings[0].markdown.contains("Large finding"));
+        let inline = parts.compose(58_000, |_| false);
+        assert!(!inline.contains("omits findings") && !inline.contains("### Findings"));
         assert!(p.markdown.len() > 58_000);
         assert!(p.github_summary.len() <= 58_000);
         assert!(p.github_summary.contains("omits findings"));
