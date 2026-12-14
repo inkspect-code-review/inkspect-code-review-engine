@@ -50,7 +50,8 @@ impl Transport {
             .no_gzip()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(120))
+            .read_timeout(Duration::from_secs(120))
             .build()
             .map_err(|_| unavailable())?;
         Ok(Self {
@@ -71,29 +72,41 @@ impl Transport {
     /// The local broker owns the isolated CLI process. This exchange is
     /// never a paid request. The CLI has no provider or repository credentials.
     pub(super) async fn cli(&self, message: Value) -> Result<Value> {
+        let starting = message["type"] == "start";
         let unavailable = || err(Code::Container, "verification CLI unavailable");
         let body = serde_json::to_vec(&message).map_err(|_| unavailable())?;
         if body.len() > 1_200_000 {
             return Err(unavailable());
         }
-        let mut response = self
+        let request = self
             .client
             .post(&self.cli_url)
             .header(AUTHORIZATION, self.authorization.clone())
             .header(CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|_| unavailable())?;
+            .body(body);
+        // Only admission can wait for capacity. A silent broker still trips
+        // the read timeout. All active turns retain their total deadline.
+        let request = if starting {
+            request
+        } else {
+            request.timeout(Duration::from_secs(120))
+        };
+        let mut response = request.send().await.map_err(|_| unavailable())?;
         if !response.status().is_success() {
             return Err(unavailable());
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+            let mut chunk = chunk.as_ref();
+            if starting && bytes.is_empty() && chunk.first() == Some(&b'\n') {
+                // Progress pulses may be coalesced with the first JSON frame.
+                telemetry::record(json!({"kind":"review.verification_waiting"}))?;
+                chunk = chunk.trim_ascii_start();
+            }
             if chunk.len() > 600_000 - bytes.len() {
                 return Err(unavailable());
             }
-            bytes.extend_from_slice(&chunk);
+            bytes.extend_from_slice(chunk);
         }
         serde_json::from_slice(&bytes).map_err(|_| unavailable())
     }
@@ -122,6 +135,7 @@ impl Transport {
         let mut response = self
             .client
             .post(&self.url)
+            .timeout(Duration::from_secs(120))
             .header(AUTHORIZATION, self.authorization.clone())
             .header(CONTENT_TYPE, "application/json")
             .body(body)
@@ -282,6 +296,40 @@ mod tests {
                 .await
                 .is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn admission_accepts_progress_before_a_single_complete_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = Transport::connect(&config(), &url, "local-token").unwrap();
+        let server = std::thread::spawn(move || {
+            for body in ["\n\n{\"type\":\"model\"}", "\n\n"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut input = [0; br#"{"type":"start"}"#.len()];
+                reader.read_exact(&mut input).unwrap();
+                assert_eq!(&input, br#"{"type":"start"}"#);
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let start = json!({"type":"start"});
+        assert_eq!(client.cli(start.clone()).await.unwrap()["type"], "model");
+        assert!(client.cli(start).await.is_err());
+        server.join().unwrap();
     }
 
     #[test]

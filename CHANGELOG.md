@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.12](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.11...v0.3.12) — 2026-12-14
+
+- 2026-12-14 — Allow local verification brokers to signal progress while waiting for capacity. Keep the idle timeout and active exchange deadlines, and record queue progress without replaying a model request.
+
 ## [0.3.11](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.10...v0.3.11) — 2026-12-14
 
 - 2026-12-14 — Support larger parallel source requests in one Claude Code session. Validate each metered turn before delivery and allow one format correction within existing budgets. Record rejection reasons and retain the unverified candidate list when private context capture is enabled. Document and test compatibility, incomplete submissions and budget limits.
