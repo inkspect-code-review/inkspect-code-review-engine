@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.13](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.12...v0.3.13) — 2026-12-14
+
+- 2026-12-14 — Verify claimed fixes against the current revision and preserve independent severity assessment for deferred findings and accepted risks.
+
 ## [0.3.12](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.11...v0.3.12) — 2026-12-14
 
 - 2026-12-14 — Allow local verification brokers to signal progress while waiting for capacity. Keep the idle timeout and active exchange deadlines, and record queue progress without replaying a model request.

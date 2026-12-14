@@ -862,6 +862,11 @@ mod resolution_tests {
         let reply = json!({"thread":"15","original_head":job.base_sha,"path":"app.rs","start":12,"end":12,
             "title":"Missing guard","reason":"The handler assumes a user.","feedback":"The middleware checks it."});
         job.finding_feedback = vec![serde_json::from_value(reply.clone()).unwrap(); 21];
+        for (i, intent) in ["false_positive", "fixed", "deferred", "accepted_risk"].iter().enumerate() {
+            let mut item = reply.clone();
+            item["intent"] = json!(intent);
+            job.finding_feedback[i + 1] = serde_json::from_value(item).unwrap();
+        }
         job.validate().unwrap();
         let changed = ChangedFile {path:"middleware.rs".into(),base_path:"middleware.rs".into(),kind:"modified".into(),
             unknown:false,edits:vec![crate::git::LineEdit{base_start:12,base_lines:1,target_start:12,target_lines:1}],
@@ -871,6 +876,9 @@ mod resolution_tests {
             &json!([]),&[],None,None,Some(&job));
         let payload: serde_json::Value = serde_json::from_str(message.lines().nth(1).unwrap()).unwrap();
         assert_eq!(payload["untrusted_finding_feedback"][0],reply);
+        for (i, intent) in ["false_positive", "fixed", "deferred", "accepted_risk"].iter().enumerate() {
+            assert_eq!(payload["untrusted_finding_feedback"][i + 1]["intent"], *intent);
+        }
         assert_eq!(payload["untrusted_finding_feedback"].as_array().unwrap().len(),21);
         let location = crate::domain::Location {path:"middleware.rs".into(),start_line:12,end_line:12};
         job.finding_feedback[0].current_location = Some(location);

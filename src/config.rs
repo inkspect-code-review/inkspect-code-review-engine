@@ -332,10 +332,21 @@ impl FollowupScope {
     }
 }
 
-/// Participant feedback about an original revision. The current anchor is optional.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackIntent {
+    FalsePositive,
+    Fixed,
+    Deferred,
+    AcceptedRisk,
+}
+
+/// Participant feedback about an original revision. Older jobs omit intent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FindingFeedback {
     pub original_head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<FeedbackIntent>,
     #[serde(flatten)]
     pub finding: DismissedFinding,
     #[serde(default, skip_serializing_if = "Option::is_none")]
