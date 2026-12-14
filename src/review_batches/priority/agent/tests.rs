@@ -294,7 +294,7 @@ fn invalid_ids_cannot_swap_or_silently_drop_a_candidate() {
             &[&first, &second],
             |_, _| true
         )
-        .is_none());
+        .is_err());
     }
 }
 
@@ -330,7 +330,7 @@ fn independent_ratings_are_required_only_for_confirmed_claims() {
             result["severity"] = value;
         }
         let raw = json!({"results":[result]}).to_string();
-        assert!(verdict::outcomes(&raw, &[&candidate], |_, _| true).is_none());
+        assert!(verdict::outcomes(&raw, &[&candidate], |_, _| true).is_err());
     }
 }
 
@@ -811,6 +811,161 @@ async fn repeated_or_unfunded_cutoff_never_becomes_a_report() {
         assert_eq!(
             result.err().unwrap().diagnostic_code(),
             "review.verifier_output_truncated"
+        );
+    }
+}
+
+#[test]
+fn parallel_batches_respect_the_runner_and_never_partially_accept_a_bad_turn() {
+    let setup = Setup::new();
+    let repo = setup.repo();
+    let calls = (0..17)
+        .map(|i| call(&format!("r{i}"), "Read", json!({"path":"head/first.rs"})))
+        .collect::<Vec<_>>();
+    let mut response = json!({"output":calls});
+    let ids = HashSet::new();
+    let legacy = turn::parallel_limit(&json!({}));
+    let current = turn::parallel_limit(&json!({"max_parallel_tools":64}));
+    assert_eq!(
+        turn::parallel_limit(&json!({"max_parallel_tools":1000})),
+        MAX_TOOLS
+    );
+    assert_eq!(
+        turn::check(&mut response, &ids, legacy, false, &[], &repo).err(),
+        Some("parallel_limit")
+    );
+    let turn::Turn::Sources(batch) =
+        turn::check(&mut response, &ids, current, false, &[], &repo).unwrap()
+    else {
+        panic!("expected source requests")
+    };
+    assert_eq!(batch.len(), 17);
+    for (field, invalid, expected) in [
+        ("call_id", "r0", "duplicate_call_id"),
+        ("name", "StructuredOutput", "mixed_submission"),
+        ("name", "Write", "unknown_function"),
+        ("arguments", "[", "invalid_arguments"),
+        ("arguments", "{}", "invalid_arguments"),
+        (
+            "arguments",
+            r#"{"path":"head/first.rs","start":0}"#,
+            "invalid_arguments",
+        ),
+    ] {
+        let mut bad = response.clone();
+        bad["output"][16][field] = json!(invalid);
+        assert_eq!(
+            turn::check(&mut bad, &ids, current, false, &[], &repo).err(),
+            Some(expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn incomplete_or_invalid_turn_is_corrected_once_in_the_same_cli_session() {
+    let setup = Setup::new();
+    let findings = vec![finding("first.rs"); 15];
+    let answers = ('A'..='O')
+        .map(|id| answer(&id.to_string(), "confirmed", "head/first.rs"))
+        .collect::<Vec<_>>();
+    let complete = json!({"results":answers});
+    let mut repeated = complete.clone();
+    repeated["results"][14]["id"] = json!("A");
+    let mut missing = complete.clone();
+    missing["results"][1]["severity"] = Value::Null;
+    let legacy_batch = (0..17)
+        .map(|i| call(&format!("r{i}"), "Read", json!({"path":"head/first.rs"})))
+        .collect::<Vec<_>>();
+    for (bad, expected, final_only) in [
+        (
+            json!([call(
+                "x",
+                "StructuredOutput",
+                json!({"results":&answers[..14]})
+            )]),
+            "verdict_count",
+            true,
+        ),
+        (
+            json!([call("x", "StructuredOutput", repeated)]),
+            "duplicate_verdict",
+            true,
+        ),
+        (
+            json!([call("x", "StructuredOutput", missing)]),
+            "missing_severity",
+            true,
+        ),
+        (json!(legacy_batch), "parallel_limit", false),
+        (json!([]), "no_function_calls", false),
+    ] {
+        let mut calls = 0;
+        let mut starts = 0;
+        let mut deliveries = 0;
+        let results = run(
+            &profile(),
+            &findings,
+            &setup.diff,
+            &mut RequestLimits::new(None, &setup.host),
+            &mut setup.repo(),
+            async |raw| {
+                calls += 1;
+                if calls == 1 {
+                    return Ok((json!({"output":bad}), 100));
+                }
+                let body: Value = serde_json::from_slice(&raw).unwrap();
+                assert!(body["instructions"].as_str().unwrap().contains(expected));
+                assert_eq!(
+                    body["tool_choice"]["name"] == "StructuredOutput",
+                    final_only
+                );
+                assert_eq!(body["input"].as_array().unwrap().len(), 1);
+                Ok((
+                    json!({"output":[call("final","StructuredOutput",complete.clone())]}),
+                    100,
+                ))
+            },
+            async |msg| {
+                if msg["type"] == "start" {
+                    starts += 1;
+                    return first_turn(msg).await;
+                }
+                deliveries += 1;
+                assert_eq!(msg["body"]["output"][0]["call_id"], "final");
+                Ok(json!({"type":"result","body":complete}))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((calls, starts, deliveries, results.len()), (2, 1, 1, 15));
+    }
+}
+
+#[tokio::test]
+async fn repeated_or_unfunded_malformed_turn_fails_without_forwarding_it() {
+    let setup = Setup::new();
+    for (cost, expected) in [(100, 2), (1000, 1)] {
+        let mut calls = 0;
+        let result = run(
+            &profile(),
+            &[finding("first.rs")],
+            &setup.diff,
+            &mut RequestLimits::new(None, &setup.host),
+            &mut setup.repo(),
+            async |_| {
+                calls += 1;
+                Ok((
+                    json!({"output":[call("a","StructuredOutput",json!({"results":[]}))]}),
+                    cost,
+                ))
+            },
+            first_turn,
+        )
+        .await;
+        assert_eq!(calls, expected);
+        assert_eq!(
+            result.err().unwrap().diagnostic_code(),
+            "review.verifier_invalid_response"
         );
     }
 }

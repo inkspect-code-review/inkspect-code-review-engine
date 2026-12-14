@@ -3,6 +3,7 @@
 //! Every candidate from one PR shares the same CLI process and source history.
 mod tools;
 mod transport;
+mod turn;
 mod verdict;
 
 use super::{Finding, Outcome, PinnedHead, RequestLimits};
@@ -25,12 +26,14 @@ struct Ledger {
     calls: usize,
     tools: usize,
     output_cutoffs: usize,
+    corrections: usize,
 }
 
 fn budget_error() -> crate::error::EngineError {
     err(Code::ReviewBudget, "verification limit reached")
 }
 
+#[track_caller]
 fn invalid() -> crate::error::EngineError {
     err(Code::Model, "invalid verification response")
 }
@@ -93,6 +96,13 @@ pub(super) async fn verify(
     limits: &mut RequestLimits<'_>,
     head: Option<&PinnedHead<'_>>,
 ) -> Result<Vec<Outcome>> {
+    // Archival is best-effort. A failed extra snapshot must not turn a
+    // verifiable review into a failure. The original discovery receipts remain.
+    let snapshot = json!({"schema_version":1,"run_id":job.run_id,"head":job.head_sha,
+        "base":job.base_sha,"stage":"unverified","candidates":findings});
+    if crate::audit::capture_candidates(&snapshot).is_err() {
+        telemetry::record(json!({"kind":"review.candidate_snapshot_failed"}))?;
+    }
     let Some(head) =
         head.filter(|_| host.retrieval.max_files > 0 && host.retrieval.content_bytes > 0)
     else {
@@ -163,7 +173,7 @@ async fn run(
     telemetry::record(
         json!({"kind":"review.verification_session","runner":"claude_code","requests":ledger.calls,
         "tools":ledger.tools,"candidates":findings.len(),"completed":result.is_ok(),
-        "output_cutoffs":ledger.output_cutoffs,
+        "output_cutoffs":ledger.output_cutoffs,"corrections":ledger.corrections,
         "error":result.as_ref().err().map(|e| e.diagnostic_code())}),
     )?;
     let mut ordered: Vec<_> = order.into_iter().zip(result?).collect();
@@ -193,7 +203,7 @@ async fn session(
     }
     let mut ids = HashSet::new();
     let mut pending = HashMap::new();
-    let mut submitted: Option<String> = None;
+    let mut submitted = None;
     let mut space = request_limit(limits);
     let mut finish = false;
     loop {
@@ -210,10 +220,7 @@ async fn session(
                 {
                     return Err(invalid());
                 }
-                finish |= ledger.calls + 1 >= MAX_CALLS || ledger.tools >= MAX_TOOLS;
-                if finish {
-                    body["tool_choice"] = json!({"type":"function","name":"StructuredOutput"});
-                }
+                finish |= ledger.tools >= MAX_TOOLS;
                 // Let the provider allocate reasoning and output for the whole batch.
                 // Only an operator's hard monetary budget needs a per-call reservation.
                 let output_tokens =
@@ -227,62 +234,65 @@ async fn session(
                     } else {
                         0
                     };
-                let mut response = loop {
+                let parallel = turn::parallel_limit(&event);
+                let (response, checked) = loop {
+                    // Corrections use the same paid-call counter as regular turns.
+                    finish |= ledger.calls + 1 >= MAX_CALLS;
+                    if finish {
+                        body["tool_choice"] = json!({"type":"function","name":"StructuredOutput"});
+                    }
                     let bytes = serde_json::to_vec(&body).map_err(|_| invalid())?;
                     space = request_limit(limits).saturating_sub(bytes.len() + 128);
                     ledger.reserve(config, limits, bytes.len(), output_tokens)?;
                     ledger.calls += 1;
-                    let (response, cost) = send(bytes).await?;
+                    let (mut response, cost) = send(bytes).await?;
                     ledger.spent = ledger.spent.saturating_add(cost);
-                    if response["status"] != "incomplete" {
-                        break response;
-                    }
-                    // The CLI is still waiting for this model turn. Do not send it
-                    // partial tool calls or start another session. Ask for a shorter
-                    // final submission only on a known, metered output cutoff.
-                    if response["incomplete_details"]["reason"] != "max_output_tokens" {
-                        return Err(invalid());
-                    }
-                    ledger.output_cutoffs += 1;
-                    if ledger.output_cutoffs > 1 || !ledger.can_start(config) {
-                        return Err(err(Code::Model, "verification output truncated"));
-                    }
-                    finish = true;
-                    body["tool_choice"] = json!({"type":"function","name":"StructuredOutput"});
-                    body["instructions"] = json!(format!("{instructions}\nThe previous response hit its output limit. Submit all verdicts now using the evidence already collected. Include the final severity, one short reason and only decisive source ranges per candidate. Omit optional fixes and narrowing. Mark unresolved claims uncertain."));
-                };
-                let calls = response["output"].as_array_mut().ok_or_else(invalid)?;
-                // Only return tool requests to the CLI, never opaque model state.
-                calls.retain(|item| item["type"] == "function_call");
-                if calls.len() == 1 && calls[0]["name"] == "StructuredOutput" {
-                    submitted = Some(
-                        calls[0]["arguments"]
-                            .as_str()
-                            .ok_or_else(invalid)?
-                            .to_owned(),
-                    );
-                } else {
-                    if finish || !ledger.can_start(config) {
-                        return Err(budget_error());
-                    }
-                    if calls.is_empty() || calls.len() > 16 {
-                        return Err(invalid());
-                    }
-                    for call in calls.iter() {
-                        let id = call["call_id"].as_str().ok_or_else(invalid)?;
-                        let name = call["name"].as_str().ok_or_else(invalid)?;
-                        let raw = call["arguments"].as_str().ok_or_else(invalid)?;
-                        if id.is_empty()
-                            || id.len() > 256
-                            || !ids.insert(id.to_owned())
-                            || !matches!(name, "Read" | "Grep" | "Glob")
-                            || raw.len() > 4096
-                        {
+                    if response["status"] == "incomplete" {
+                        if response["incomplete_details"]["reason"] != "max_output_tokens" {
                             return Err(invalid());
                         }
-                        space = space.saturating_sub(call.to_string().len() + 1);
-                        let args: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
-                        pending.insert(id.to_owned(), (name.to_owned(), args));
+                        ledger.output_cutoffs += 1;
+                        if ledger.output_cutoffs > 1 || !ledger.can_start(config) {
+                            return Err(err(Code::Model, "verification output truncated"));
+                        }
+                        finish = true;
+                        body["instructions"] = json!(format!("{instructions}\nThe previous response hit its output limit. Submit all verdicts now using the evidence already collected. Include the final severity, one short reason and only decisive source ranges per candidate. Omit optional fixes and narrowing. Mark unresolved claims uncertain."));
+                        continue;
+                    }
+                    match turn::check(&mut response, &ids, parallel, finish, candidates, repo) {
+                        Ok(checked) => break (response, checked),
+                        Err(reason) => {
+                            // Only retry a known, metered format failure, while the
+                            // CLI is still waiting. Never replay a transport error,
+                            // forward an invalid call or fabricate a missing verdict.
+                            let retry = ledger.corrections == 0 && ledger.can_start(config);
+                            telemetry::record(json!({"kind":"review.verification_rejected",
+                                "request":ledger.calls,"reason":reason,"retry":retry,
+                                "parallel_limit":parallel,"function_calls":response["output"].as_array().map(Vec::len)}))?;
+                            if !retry {
+                                return Err(invalid());
+                            }
+                            ledger.corrections += 1;
+                            finish |= response["output"].as_array().is_some_and(|calls|
+                                calls.len() == 1 && calls[0]["name"] == "StructuredOutput");
+                            let action = if finish {
+                                "Submit all verdicts now using only collected evidence. Use uncertain where necessary."
+                            } else {
+                                "Request at most 16 independent source calls with unique call ids and valid JSON arguments, or submit StructuredOutput alone."
+                            };
+                            body["instructions"] = json!(format!("{instructions}\nThe last response was discarded ({reason}). {action} A final submission must include exactly one result per original id, with P0-P3 severity for every confirmation. Omit optional fixes."));
+                        }
+                    }
+                };
+                match checked {
+                    turn::Turn::Submission(value, outcomes) => submitted = Some((value, outcomes)),
+                    turn::Turn::Sources(requests) => {
+                        if !ledger.can_start(config) {
+                            return Err(budget_error());
+                        }
+                        ids.extend(requests.keys().cloned());
+                        pending = requests;
+                        space = space.saturating_sub(response["output"].to_string().len());
                     }
                 }
                 reply = json!({"type":"model_result","body":response});
@@ -316,12 +326,11 @@ async fn session(
                 reply = json!({"type":"tool_result","body":result});
             }
             Some("result") => {
-                let raw = submitted.ok_or_else(invalid)?;
-                if serde_json::from_str::<Value>(&raw).map_err(|_| invalid())? != event["body"] {
+                let (expected, outcomes) = submitted.ok_or_else(invalid)?;
+                if expected != event["body"] {
                     return Err(invalid());
                 }
-                return verdict::outcomes(&raw, candidates, |base, loc| repo.observed(base, loc))
-                    .ok_or_else(invalid);
+                return Ok(outcomes);
             }
             _ => return Err(invalid()),
         }

@@ -351,7 +351,13 @@ review budget. The verifier leaves the output allowance to the provider
 unless a hard operator budget requires reserving the configured output limit.
 If the provider explicitly reports a metered output cutoff, the same session
 can request one compact final submission within the remaining budget.
-It discards the partial response and never retries ambiguous requests.
+The engine checks each metered turn before forwarding it to the CLI.
+One malformed turn per review can request a correction within the same
+CLI session, call limit and budget. This includes duplicate IDs, missing
+verdicts and batches larger than the runner accepts. The engine discards
+the entire invalid turn and never retries ambiguous transport failures.
+Older runners accept 16 parallel requests. New runners can advertise a
+larger batch within the 64-tool session limit.
 No candidates means no CLI process.
 
 For each candidate, the model can confirm the finding, reject it as a false
@@ -373,7 +379,13 @@ A patch still has to match the original lines before it becomes a suggestion.
 When the CLI is required, a failed session or missing verdict fails the
 review before publication. An explicit uncertain verdict remains a valid
 result. Inspect `review.verification_session` for the runner, candidate count,
-model requests, tool calls, output cutoffs, completion and diagnostic code.
+model requests, tool calls, output cutoffs, corrections, completion and
+diagnostic code. Each `review.verification_rejected` event identifies the
+failed format check and request number without recording source or claims.
+When private context capture is enabled, `verification-candidates.json`
+beside the context file holds the unverified findings before CLI processing.
+This optional snapshot uses the same private permissions as the context.
+An archive failure emits `review.candidate_snapshot_failed` and the review continues.
 GitHub headings use the Inkspect name and localized review outcome.
 A partial review cannot use the clean outcome heading.
 

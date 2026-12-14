@@ -48,6 +48,13 @@ pub fn capture_model_receipt(receipt: usize, value: &serde_json::Value) -> Resul
     write_private(&Path::new(&path).with_file_name(format!("model-call-{receipt}-response.json")), value)
 }
 
+/// Keep the normalized, unverified claims in the same private run directory
+/// as discovery. Never include these in the usage journal or published report.
+pub fn capture_candidates(value: &serde_json::Value) -> Result<()> {
+    let Some(path) = std::env::var_os("INKSPECT_REVIEW_CONTEXT_FILE") else { return Ok(()); };
+    write_private(&Path::new(&path).with_file_name("verification-candidates.json"), value)
+}
+
 pub fn capture_failure(error: &crate::error::EngineError) -> Result<()> {
     let Some(path) = std::env::var_os("INKSPECT_REVIEW_CONTEXT_FILE") else { return Ok(()); };
     // Restricted operator evidence, never part of the public job or usage log.
