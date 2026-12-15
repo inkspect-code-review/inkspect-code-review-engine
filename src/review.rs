@@ -114,6 +114,21 @@ pub(crate) fn verified_suggestion(
     matches_source.then_some((target, fix.replacement))
 }
 
+/// Discovery and evidence IDs must agree after restoring a published diagnosis.
+pub(crate) fn previous_diagnosis<'a>(
+    scope: &'a crate::config::FollowupScope, f: &crate::model::RawFinding,
+) -> Option<&'a crate::config::PreviousDiagnosis> {
+    let same_site = |old: &crate::config::PreviousDiagnosis| old.current_location.as_ref().is_some_and(|loc|
+        loc.path == f.path && loc.start_line <= f.start_line && f.end_line <= loc.end_line);
+    let exact = |old: &&crate::config::PreviousDiagnosis|
+        same_site(old) && old.title == f.title && old.reason == f.reason;
+    let mut matches = scope.previous_findings.iter().filter(exact);
+    let text_match = matches.next().filter(|_| matches.next().is_none());
+    let referenced = f.continuing_diagnosis.and_then(|id| id.checked_sub(1))
+        .and_then(|i| scope.previous_findings.get(i)).filter(|old| same_site(old));
+    text_match.or(referenced)
+}
+
 /// Keep historical PR code available as evidence without opening unrelated
 /// findings on it. A cross-file symptom needs a verifiable causal edit.
 pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
@@ -130,15 +145,7 @@ pub fn scope_followup(raw: &mut RawReview, scope: &crate::config::FollowupScope,
                     .is_some_and(|lines| lines.first().copied() == Some(cause.quote.as_str())))) {
             return true;
         }
-        let same_site = |old: &crate::config::PreviousDiagnosis| old.current_location.as_ref().is_some_and(|loc|
-            loc.path == f.path && loc.start_line <= f.start_line && f.end_line <= loc.end_line);
-        let exact = |old: &&crate::config::PreviousDiagnosis|
-            same_site(old) && old.title == f.title && old.reason == f.reason;
-        let mut matches = scope.previous_findings.iter().filter(exact);
-        let text_match = matches.next().filter(|_| matches.next().is_none());
-        let referenced = f.continuing_diagnosis.and_then(|id| id.checked_sub(1))
-            .and_then(|i| scope.previous_findings.get(i)).filter(|old| same_site(old));
-        let Some(old) = text_match.or(referenced) else { return false };
+        let Some(old) = previous_diagnosis(scope, f) else { return false };
         let (Some(advice), Some(loc)) = (&old.published, &old.current_location) else { return false };
         if !confirmed.insert((&loc.path,loc.start_line,loc.end_line,&old.title,&old.reason)) { return false; }
         f.start_line = loc.start_line;

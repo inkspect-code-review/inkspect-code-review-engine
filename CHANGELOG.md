@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.15](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.14...v0.3.15) — 2026-12-15
+
+- 2026-12-15 — Run Agentic discovery, semantic retrieval and independent verification on follow-up reviews. Preserve mapped diagnoses and validate resolution anchors. Group related files when splitting oversized requests.
+
 ## [0.3.14](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.13...v0.3.14) — 2026-12-14
 
 - 2026-12-14 — Support native GitHub suggestions on a verified edit range overlapping the finding while preserving its identity and evidence.

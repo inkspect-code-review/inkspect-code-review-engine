@@ -286,6 +286,8 @@ fn collect(
             && complete
             && parts.len() > start
             && !job.prior_findings.iter().any(|p| p.path == file.path)
+            && !job.followup.as_ref().is_some_and(|scope| scope.previous_findings.iter()
+                .any(|f| f.current_location.as_ref().is_some_and(|loc| loc.path == file.path)))
             && !job.finding_feedback.iter().any(|item| {
                 item.current_location.as_ref().map_or(&item.finding.path, |loc| &loc.path) == &file.path
             })
@@ -699,7 +701,13 @@ mod tests {
             "title":"Example","reason":"Incorrect usage","feedback":"The example is supported",
             "current_location":{"path":"docs/renamed.md","start_line":1,"end_line":1}
         })).unwrap());
+        job.followup = Some(serde_json::from_value(serde_json::json!({
+            "previous_head":job.base_sha,"ranges":[],
+            "previous_findings":[{"path":"docs/original.md","title":"Prior","reason":"Incorrect usage",
+                "current_location":{"path":"docs/mapped.md","start_line":1,"end_line":1}}]
+        })).unwrap());
         let files = [
+            file("docs/mapped.md", "review this prior site"),
             file("docs/renamed.md", "updated example"),
             file("docs/run.py", "print(1)"),
             file("docs/normal.md", "read this"),

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::BufRead;
 use std::path::Path;
 mod links;
+pub(crate) mod partition;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TokenRates {

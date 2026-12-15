@@ -290,10 +290,10 @@ pub async fn run_with_context(
     head: Option<&priority::PinnedHead<'_>>,
 ) -> Result<Report> {
     let mut limits = RequestLimits::new(model.input_limit().await?, host);
-    if host.review_strategy != crate::config::ReviewStrategy::Current {
-        if job.followup.is_none() && job.prior_findings.is_empty() {
-            return reviewer::run(model, host, job, title, body, diff, retrieved, target, base, scoped, head, &mut limits).await;
-        }
+    if host.review_strategy.uses_reviewer(job) {
+        return reviewer::run(model, host, job, title, body, diff, retrieved, target, base, scoped, head, &mut limits).await;
+    }
+    if host.review_strategy == crate::config::ReviewStrategy::Classic {
         crate::telemetry::record(json!({"kind":"review.strategy_fallback","reason":"historical_review"}))?;
     }
     let mut report = analyze(model, host, job, title, body, diff, retrieved, target, base, scoped, head, &mut limits).await?;
@@ -1230,7 +1230,7 @@ mod tests {
     async fn alternate_strategies_follow_the_protocol_and_validate_source_ids() {
         use crate::config::ReviewStrategy;
         assert_eq!(host().review_strategy, ReviewStrategy::Current);
-        for case in ["classic", "agent", "localized", "unknown", "last_turn", "duplicate", "bad_action", "bad_twice", "early_hit", "early_miss", "early_unresolved"] {
+        for case in ["classic", "agent", "incremental", "threads", "localized", "unknown", "last_turn", "duplicate", "bad_action", "bad_twice", "early_hit", "early_miss", "early_unresolved"] {
             let mut cfg = host();
             if case == "localized" {
                 cfg.review_language = crate::config::ReviewLanguage::PullRequest;
@@ -1274,6 +1274,11 @@ mod tests {
                             json!({"summary":"ok","decision":"ready","findings":[]})
                         } else {
                             assert!(user.contains("A1 +submit(0)"));
+                            if matches!(case, "incremental" | "threads") {
+                                let prompt: Value = serde_json::from_str(user.lines().nth(1).unwrap()).unwrap();
+                                assert_eq!(prompt["untrusted_prior_findings"][0]["thread"], "t1");
+                                assert_eq!(prompt["followup"]["incremental"] == true, case == "incremental");
+                            }
                             let state: Value = serde_json::from_str(user.lines().nth(4).unwrap()).unwrap();
                             if case.starts_with("early_") {
                                 assert!(turn < 2);
@@ -1327,7 +1332,7 @@ mod tests {
                         == match case {
                             "classic" | "last_turn" | "early_miss" => 1,
                             "duplicate" | "bad_action" => 4,
-                            "agent" | "localized" | "bad_twice" => 3,
+                            "agent" | "incremental" | "threads" | "localized" | "bad_twice" => 3,
                             _ => 2,
                         }
                     {
@@ -1347,8 +1352,20 @@ mod tests {
                     .build(),
             );
             let model = ReviewModel::with_test_client(client);
-            let job: ReviewJob =
+            let mut job: ReviewJob =
                 serde_json::from_str(include_str!("../examples/job.example.json")).unwrap();
+            if matches!(case, "incremental" | "threads") {
+                job.prior_findings.push(crate::config::PriorFinding {
+                    thread:"t1".into(),path:"caller.rs".into(),title:"Old problem".into(),
+                    reason:"Invalid argument".into(),suggestion:"Validate input".into(),
+                });
+            }
+            if case == "incremental" {
+                job.followup = Some(serde_json::from_value(json!({
+                    "incremental":true,"previous_head":"a".repeat(40),
+                    "ranges":[{"path":"caller.rs","start_line":1,"end_line":1}]
+                })).unwrap());
+            }
             let target = job.target_revision();
             let mut base = target.clone();
             base.revision_id = job.base_sha.clone();
@@ -1391,7 +1408,7 @@ mod tests {
                     assert_eq!(report.decision, Decision::NeedsEvidence);
                     assert!(!report.run.coverage_complete);
                 }
-                "agent" | "localized" | "duplicate" | "bad_action" => {
+                "agent" | "incremental" | "threads" | "localized" | "duplicate" | "bad_action" => {
                     assert_eq!(report.evidence.len(), 2);
                     assert_eq!(report.findings[0].location.start_line, 1);
                     assert_eq!(report.findings[0].evidence_ids.len(), 2);

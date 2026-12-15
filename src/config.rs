@@ -22,7 +22,7 @@ pub enum ReviewLanguage {
     PullRequest,
 }
 
-/// Experimental strategies for full pull-request reviews. Never read from the PR.
+/// Strategies for pull-request reviews. Never read from the PR.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewStrategy {
@@ -30,6 +30,18 @@ pub enum ReviewStrategy {
     Current,
     Classic,
     Agentic,
+}
+
+impl ReviewStrategy {
+    /// The agentic protocol carries historical diagnoses and resolution evidence.
+    /// The classic baseline still delegates those jobs to the standard pipeline.
+    pub(crate) fn uses_reviewer(self, job: &ReviewJob) -> bool {
+        match self {
+            Self::Agentic => true,
+            Self::Classic => job.followup.is_none() && job.prior_findings.is_empty(),
+            Self::Current => false,
+        }
+    }
 }
 
 /// Operator-selected Responses model for independent verification. Only

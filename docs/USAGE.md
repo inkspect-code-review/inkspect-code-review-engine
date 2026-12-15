@@ -187,7 +187,7 @@ To add review focus, edit `review_notes`, for example:
 
 ### Choosing a PR review strategy
 
-The trusted host can select a strategy for full PR reviews. Existing hosts
+The trusted host can select a strategy for PR reviews. Existing hosts
 default to `current`. The two experimental strategies require
 `token_planned_review`. For example, set these fields in the host configuration.
 
@@ -213,8 +213,14 @@ the review.
 
 Both experiments split inputs that exceed the configured limits and skip
 separate focus passes. Classic skips independent verification and assessment.
-Agentic verifies after combining all parts.
-Follow-up reviews and jobs with prior threads use the current pipeline.
+Agentic uses the same reviewer, retrieval tools and independent verification
+for initial reviews, incremental reviews and jobs with prior threads. It
+combines the parts before verification. When a request is too large, it
+prioritizes keeping callers with unique definitions or explicit file
+references, then groups files sharing distinctive identifiers. Size limits
+can still separate related changes. All parts retain read access to the
+eligible pinned source. Classic falls back to the current pipeline for
+follow-ups and jobs with prior threads.
 The strategy setting applies to hosted pull-request jobs. It does not switch
 the local snapshot reviewer or the repair workflow.
 
@@ -338,10 +344,10 @@ can supply an inline replacement patch in Agentic mode. Inspect
 
 ### Independent checks in Agentic reviews
 
-#### One CLI session per full review
+#### One CLI session per review with candidates
 
 A trusted host can supply an `agentic_verifier` profile and a compatible
-local broker for full Agentic reviews. After combining the review parts,
+local broker for Agentic reviews. After combining the review parts,
 the engine sends every candidate together, ordered by source location, to one
 Claude Code print-mode session. The CLI receives descriptions, locations,
 proposed remedies and the changed file list. Discovery ratings are withheld. It reads the pinned base and head through three read-only
@@ -555,7 +561,16 @@ version. To confirm a historical diagnosis, supply its verified target-side
 `current_location` and its `published` severity, suggestion and verification,
 even when the title and reason match exactly. A confirmation republishes the
 original claim and advice together. A verified new edit takes precedence.
-All batches receive the previous diagnoses and ranges.
+All batches receive the previous diagnoses and ranges. In Agentic mode the
+reviewer cites an observed addition ID in `causal_edit`. The engine resolves
+the ID to a source line and validates it against the follow-up scope.
+A prior thread can be marked resolved only with a visible repair in scope.
+
+With `followup.incremental` enabled, the engine compares the pinned previous
+head with the target and includes historical PR hunks needed for earlier
+diagnoses and open threads. Base reads still refer to the PR base. Hosts
+should omit the follow-up scope when reviewing the same head again or
+when a complete comparison is unavailable.
 
 Serialized `finding_feedback` is limited to 65,536 bytes and 512 entries.
 Serialized `followup` is limited to 32,768 bytes, 512 ranges and 200 prior

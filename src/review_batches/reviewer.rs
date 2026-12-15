@@ -1,4 +1,4 @@
-//! Opt-in full-PR strategies. Both use the normal review input boundary,
+//! Opt-in PR review strategies. Both use the normal review input boundary,
 //! admission checks, pinned diff, rules, feedback and report schema.
 mod tools;
 use super::{priority::PinnedHead, *};
@@ -24,11 +24,17 @@ type Ledger = BTreeMap<String, LineSource>;
 
 // A points to an observed, uninterrupted run of at most five additions.
 // Preserve the original diff for validation, only annotate the model copy.
-fn annotated(file: &ChangedFile, ledger: &mut Ledger) -> ChangedFile {
+fn annotated(file: &ChangedFile, ledger: &mut Ledger, scope: Option<&crate::config::FollowupScope>) -> ChangedFile {
     let mut copy = file.clone();
     if file.unknown {
         return copy;
     }
+    // A single ID must never straddle an edit and historical context, or
+    // extend past the mapped site of a previously reported finding.
+    let boundaries: std::collections::BTreeSet<_> = scope.into_iter().flat_map(|scope| {
+        scope.ranges.iter().chain(scope.previous_findings.iter().filter_map(|f| f.current_location.as_ref()))
+    }).filter(|loc| loc.path == file.path)
+        .flat_map(|loc| [loc.start_line, loc.end_line.saturating_add(1)]).collect();
     let mut line = None;
     let mut remaining = 0;
     let mut current: Option<String> = None;
@@ -43,6 +49,9 @@ fn annotated(file: &ChangedFile, ledger: &mut Ledger) -> ChangedFile {
             current = None;
         } else if let Some(n) = line {
             if remaining > 0 && text.starts_with('+') && n > 0 {
+                if boundaries.contains(&n) {
+                    current = None;
+                }
                 let key = current.get_or_insert_with(|| format!("A{}", ledger.len() + 1));
                 let at = &mut ledger
                     .entry(key.clone())
@@ -83,6 +92,7 @@ SUBMISSION
 For dynamic lookups and dispatch, trace the incoming key through normalization, lookup, fallback and invocation. Check whether the runtime can select a member outside the declared entries, including inherited members, and whether extracting a function changes its receiver. Compare parallel adapters separately. Check independent causes even when failures share a symptom. Cite the producer, lookup and consumer for the smallest proven effect. Do not assume a key is reachable.
 Follow user input through state changes, submission, failure and retry. Check whether a selection can silently disappear or recovery can leave stale state actionable. State the smallest demonstrable consequence. Distinguish a local action or outgoing payload from a downstream effect that needs separate evidence.
 Return {"submit_review":{"summary":"describe the changed behavior and scope before any findings, without repeating finding titles","decision":"ready or needs_changes or needs_evidence","change_alignment":{"level":"aligned or partial or diverging or unclear","rationale":"why"},"scores":{"code_quality":{"score":4,"basis":"A17","rationale":"why","to_improve":"what to improve"},"security":{"score":5,"rationale":"why","to_improve":""}},"findings":[{"location":"A17","evidence":["A17","S45"],"severity":"P0 | P1 | P2 | P3","title":"specific defect","reason":"trigger, observable consequence, and source support","suggestion":"remedy","verification":"how to check"}],"diagram":{"meaningful":true,"title":"Changed behavior","view":"current","nodes":[{"id":"a","label":"Input"},{"id":"b","label":"Result"}],"edges":[{"from":"a","to":"b","label":"transform"}]}}}.
+Trace the same state through writes, failures, retries, fallback reads and cleanup. Compare timeouts with concurrent operations across files. When followup is present, prioritize its changed ranges. read_base always reads the PR base, which can differ from previous_head. Use the optional integer continuing_diagnosis only for the same issue at a mapped site. For a symptom on a historical addition, cite the responsible current A ID in causal_edit. Prefer anchoring on that current edit. When untrusted_prior_findings is present, submit_review may include resolved_findings as an array of {"thread":"supplied thread id","location":"A17","explanation":"how the implementation fixes the failure"}. Only cite a verified repair on an edited line. Never mark an issue resolved because it was omitted.
 Use actual IDs from the current input. For a finding relying on REVIEW.md include optional rule_source with path, line and quote. For a clean result use empty findings. Rate each dimension 1 through 5. For either score below 5 use the exact A ID of a reported finding as basis and copy its suggestion into to_improve. Without a supported finding for that dimension, score 5. Never put a new concern only in the scores. For security scores below 5 the security object MUST contain "basis" equal to the exact A ID in the location of a reported security defect. If no such defect exists, security is 5. Before submitting, check both scores for missing basis fields. Do not rely on an unverified assumption about library behavior. Do not deduct for uncertainty. If a missing fact prevents a decision and rounds_left is positive, request its producer, consumer, declaration or relevant tests before submitting. Do this even when investigate_first is false. Use needs_evidence only when a specific missing fact still prevents assessment of the changed behavior. Explain the missing fact in the final sentence of the summary, naming the decisive identifier. An optional test, unproven hypothesis or unknown downstream deployment alone does not make a scoped review incomplete. Never mark an unresolved essential question as resolved merely because a search returned results. Omit analysis, code fixes and unrelated keys.
 Include diagram inside submit_review. Show the changed control or data flow when meaningful. Describe the current behavior, including the clean path when there are no findings. Keep the diagram independent of candidate findings. Use only visible steps and short plain-text labels. Exclude diagnoses, speculative outcomes and proposed fixes. Use 2-12 nodes and at most 20 edges. Never write raw Mermaid or mark speculative defects. For changes without a meaningful flow use {"meaningful":false}.
 "#;
@@ -102,9 +112,10 @@ fn instructions(nonce: &str, language: ReviewLanguage) -> String {
         .split_once("\nDISMISSED FINDINGS\n")
         .unwrap()
         .1
-        .split_once("\nPRIOR FINDINGS\n")
+        .split_once("\nDIAGRAM RULES\n")
         .unwrap()
-        .0;
+        .0
+        .replace("provide change_evidence quoting the causal edited line", "supply causal_edit with the A ID of the causal edit");
     let style = normal.split_once("\nSTYLE\n").unwrap().1;
     format!("{prefix}\n{CONTRACT_RULE}\n{IMPACT_GUIDE}\n{PROTOCOL}\nDISMISSED FINDINGS\n{history}\nOnly the two response shapes under INVESTIGATION and SUBMISSION are valid. Do not include localization in tool requests.\nSTYLE\n{style}")
 }
@@ -123,6 +134,16 @@ struct Submission {
     #[serde(default, deserialize_with = "crate::model::optional_field")]
     diagram: Option<crate::model::RawDiagram>,
     findings: Vec<Claim>,
+    #[serde(default)]
+    resolved_findings: Vec<Resolution>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resolution {
+    thread: String,
+    location: String,
+    explanation: String,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +195,10 @@ struct Claim {
     verification: String,
     #[serde(default)]
     rule_source: Option<crate::review_rules::RuleCitation>,
+    #[serde(default)]
+    continuing_diagnosis: Option<usize>,
+    #[serde(default)]
+    causal_edit: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -229,6 +254,23 @@ fn parse_action(answer: &str, expect_locale: bool) -> Result<Action> {
 fn anchor<'a>(ledger: &'a Ledger, id: &str) -> Option<&'a Location> {
     let entry = ledger.get(id)?;
     (id.starts_with('A') && !entry.base && entry.location.valid()).then_some(&entry.location)
+}
+
+// Only an observed addition in this part can supply the causal quote.
+fn causal_edit(
+    id: &str,
+    ledger: &Ledger,
+    scope: &crate::config::FollowupScope,
+    diff: &DiffSummary,
+) -> Option<crate::model::ChangeEvidence> {
+    let loc = anchor(ledger, id)?;
+    let lines = diff.files.iter().filter(|f| f.path == loc.path && !f.unknown)
+        .find_map(|f| crate::git::selected_lines(&f.hunk_text, loc.start_line, loc.end_line))?;
+    (loc.start_line..=loc.end_line).zip(lines).find_map(|(line, text)| {
+        (scope.includes(&loc.path, line) && !text.trim().is_empty()).then(|| {
+            crate::model::ChangeEvidence { path: loc.path.clone(), line, quote: text.to_owned() }
+        })
+    })
 }
 
 const INVALID_RESPONSE: &str = "response did not match review schema";
@@ -288,12 +330,13 @@ fn finish(
             rejected += 1;
             continue;
         }
-        let id = review::finding_id(target, loc, &f.title, &f.reason);
-        if refs.contains_key(&id) {
-            continue;
-        }
+        let scope = job.followup.as_ref();
+        let change_evidence = scope.and_then(|scope| {
+            causal_edit(f.causal_edit.as_deref()?, ledger, scope, diff)
+        });
         let ids: BTreeMap<_, _> = std::iter::once(f.location)
             .chain(f.evidence)
+            .chain(f.causal_edit.filter(|_| change_evidence.is_some()))
             .map(|key| {
                 let s = &ledger[&key];
                 let rec = SourceEvidence::from_location(
@@ -304,8 +347,7 @@ fn finish(
                 (rec.id.clone(), rec)
             })
             .collect();
-        refs.insert(id, ids);
-        findings.push(RawFinding {
+        let claim = RawFinding {
             title: f.title,
             severity: f.severity,
             path: loc.path.clone(),
@@ -317,13 +359,31 @@ fn finish(
             code_fix: None,
             rule_source: f.rule_source,
             _dismissed_thread: None,
-            continuing_diagnosis: None,
-            change_evidence: None,
+            continuing_diagnosis: f.continuing_diagnosis,
+            change_evidence,
             evidence_terms: None,
-        });
+        };
+        // Historical confirmations are canonicalized in scope_followup. Key
+        // their evidence by the same published identity, including its range.
+        let id = scope
+            .filter(|s| !s.includes(&loc.path, loc.start_line) && claim.change_evidence.is_none())
+            .and_then(|s| review::previous_diagnosis(s, &claim))
+            .and_then(|old| Some(review::finding_id(target, old.current_location.as_ref()?, &old.title, &old.reason)))
+            .unwrap_or_else(|| review::finding_id(target, loc, &claim.title, &claim.reason));
+        if let std::collections::hash_map::Entry::Vacant(slot) = refs.entry(id) {
+            slot.insert(ids);
+            findings.push(claim);
+        }
     }
     let unresolved = submission.decision == "needs_evidence"
         || (submission.decision == "needs_changes" && findings.is_empty());
+    let mut unique_threads = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for resolution in &submission.resolved_findings {
+        if !unique_threads.insert(&resolution.thread) {
+            duplicates.insert(resolution.thread.clone());
+        }
+    }
     let mut raw = RawReview {
         summary: submission.summary,
         decision: submission.decision,
@@ -335,7 +395,21 @@ fn finish(
         }),
         change_alignment: submission.change_alignment,
         findings,
-        resolved_findings: vec![],
+        // verified_report also checks thread ownership, uniqueness, visible
+        // source and overlap with findings before accepting a resolution.
+        resolved_findings: submission.resolved_findings.into_iter().filter_map(|resolution| {
+            if duplicates.contains(&resolution.thread) {
+                return None;
+            }
+            let at = anchor(ledger, &resolution.location)?;
+            if job.followup.as_ref().is_some_and(|s| !s.includes(&at.path, at.start_line)) {
+                return None;
+            }
+            Some(crate::domain::FindingResolution {
+                thread: resolution.thread, path: at.path.clone(), line: at.start_line,
+                explanation: resolution.explanation,
+            })
+        }).collect(),
         diagram: submission.diagram,
     };
     if rejected > 0 {
@@ -354,6 +428,7 @@ fn finish(
         crate::telemetry::record(json!({"kind":"review.references_rejected","count":rejected}))?;
     }
     let mut report = verified_report(model, job, target, base, diff, raw);
+    discard_conflicting_resolutions(&mut report, job);
     let mut records = BTreeMap::new();
     for f in &mut report.findings {
         if let Some(sources) = refs.remove(&f.id) {
@@ -367,6 +442,19 @@ fn finish(
         mark_gap(&mut report, reason);
     }
     Ok(report)
+}
+
+// A proposed fix at a different line cannot close a diagnosis that was
+// explicitly confirmed at its mapped site, even across review parts.
+fn discard_conflicting_resolutions(report: &mut Report, job: &ReviewJob) {
+    report.resolved_findings.retain(|resolution| {
+        !job.prior_findings.iter().any(|prior| {
+            prior.thread == resolution.thread && report.findings.iter().any(|finding| {
+                finding.location.path == prior.path && finding.title == prior.title
+                    && finding.reason == prior.reason
+            })
+        })
+    });
 }
 
 const TRACE: &str = r#"
@@ -638,7 +726,7 @@ async fn part(
         annotated_files = diff
             .files
             .iter()
-            .map(|f| annotated(f, &mut ledger))
+            .map(|f| annotated(f, &mut ledger, job.followup.as_ref()))
             .collect::<Vec<_>>();
         &annotated_files
     } else {
@@ -1166,9 +1254,24 @@ pub(super) async fn run(
                 "no reviewable change fits the model context window",
             ));
         }
-        let rest = files.split_off(split_point(&files));
+        let groups = if host.review_strategy == ReviewStrategy::Agentic {
+            crate::review_focus::partition::split(&files)
+        } else {
+            None
+        };
+        let (first, rest) = if let Some(groups) = groups {
+            let mut first = Vec::new();
+            let mut rest = Vec::new();
+            for (file, left) in files.into_iter().zip(groups) {
+                if left { first.push(file); } else { rest.push(file); }
+            }
+            (first, rest)
+        } else {
+            let rest = files.split_off(split_point(&files));
+            (files, rest)
+        };
         pending.push(rest);
-        pending.push(files);
+        pending.push(first);
     }
     let part_count = reports.len();
     let records: BTreeMap<_, _> = reports
@@ -1177,6 +1280,7 @@ pub(super) async fn run(
         .map(|e| (e.id.clone(), e))
         .collect();
     let mut result = combine(reports)?;
+    discard_conflicting_resolutions(&mut result, job);
     let used: HashSet<_> = result
         .findings
         .iter()
@@ -1266,7 +1370,7 @@ mod tests {
         let query = initial_query("Update github_pat_secret", std::slice::from_ref(&file));
         assert!(query.contains("retryRecord") && !query.contains("secret"));
         let mut ledger = Ledger::new();
-        let annotated = annotated(&file, &mut ledger);
+        let annotated = annotated(&file, &mut ledger, None);
         let hits = [Hit {
             source: Retrieved { path: "caller.rs".into(), start_line: 2, end_line: 2,
                 content: "dispatchRecord()".into() }, diff: false,
@@ -1329,7 +1433,7 @@ mod tests {
             excerpt:String::new(),
         };
         let mut ledger = Ledger::new();
-        let copy = annotated(&file, &mut ledger);
+        let copy = annotated(&file, &mut ledger, None);
         let bounds = |id| anchor(&ledger, id).map(|l| (l.start_line, l.end_line));
         assert_eq!(bounds("A1"), Some((8, 12)));
         assert_eq!(bounds("A2"), Some((13, 13)));
@@ -1341,8 +1445,81 @@ mod tests {
         let mut unknown = file;
         unknown.unknown = true;
         let mut hidden = Ledger::new();
-        annotated(&unknown, &mut hidden);
+        annotated(&unknown, &mut hidden, None);
         assert!(hidden.is_empty());
+    }
+
+    #[test]
+    fn followup_anchors_keep_evidence_and_resolve_only_verified_new_edits() {
+        let mut job: ReviewJob = serde_json::from_str(include_str!("../../examples/job.example.json")).unwrap();
+        job.followup = Some(serde_json::from_value(json!({
+            "incremental":true, "previous_head":"a".repeat(40),
+            "ranges":[{"path":"writer.rs","start_line":2,"end_line":2}],
+            "previous_findings":[{"path":"reader.rs","title":"Original","reason":"Original cause",
+                "current_location":{"path":"reader.rs","start_line":1,"end_line":1},
+                "published":{"severity":"P2","suggestion":"Original advice","verification":"Original check"}}]
+        })).unwrap());
+        job.prior_findings.push(crate::config::PriorFinding {
+            thread:"open".into(),path:"reader.rs".into(),title:"Original".into(),
+            reason:"Original cause".into(),suggestion:"Original advice".into(),
+        });
+        for thread in ["fixed","unrelated","forged","ambiguous"] {
+            job.prior_findings.push(crate::config::PriorFinding {
+                thread:thread.into(),path:"writer.rs".into(),title:"Old".into(),
+                reason:"Old cause".into(),suggestion:"Repair".into(),
+            });
+        }
+        let file = |path:&str, text:&str| ChangedFile {
+            path:path.into(),base_path:path.into(),unknown:false,kind:"modified".into(),
+            hunk_text:format!("@@ -1 +1,3 @@\n-before\n{text}\n"),excerpt:String::new(),
+            edits:vec![crate::git::parse_hunk_header("-1 +1,3 @@").unwrap()],
+        };
+        let diff = DiffSummary {files:vec![
+            file("writer.rs","+start()\n+publish()\n+end()"),
+            file("reader.rs","+old()\n+consume()\n+finish()"),
+        ]};
+        let mut ledger = Ledger::new();
+        for f in &diff.files { annotated(f,&mut ledger,job.followup.as_ref()); }
+        assert_eq!(ledger["A2"].location.start_line,2);
+        assert_eq!(ledger["A2"].location.end_line,2);
+        assert_eq!(ledger["A4"].location.end_line,1);
+        let claim = |location:&str,title:&str| json!({"severity":"P3","title":title,"reason":"New wording",
+            "suggestion":"Check state","verification":"Test","location":location});
+        let mut continuing = claim("A4","Restated");
+        continuing["continuing_diagnosis"] = json!(1);
+        let mut effect = claim("A5","Cross-file effect");
+        effect["causal_edit"] = json!("A2");
+        let mut outside = claim("A5","Unrelated historical defect");
+        outside["causal_edit"] = json!("A1");
+        let submission: Submission = serde_json::from_value(json!({
+            "summary":"Change","decision":"needs_changes","findings":[continuing,effect,outside],
+            "resolved_findings":[
+                {"thread":"fixed","location":"A2","explanation":"New check now prevents the failure."},
+                {"thread":"open","location":"A2","explanation":"Contradicts the continuing diagnosis."},
+                {"thread":"ambiguous","location":"A2","explanation":"First proposal."},
+                {"thread":"ambiguous","location":"S98","explanation":"Second proposal."},
+                {"thread":"unrelated","location":"A1","explanation":"Not an edit."},
+                {"thread":"forged","location":"S98","explanation":"Unknown reference."},
+                {"thread":"unknown","location":"A2","explanation":"Unknown discussion."}]
+        })).unwrap();
+        let cfg: HostConfig = serde_json::from_str(include_str!("../../examples/host.example.json")).unwrap();
+        let provider = crate::byok::Provider::decode(&serde_json::to_vec(&json!({
+            "provider":"openai","model":"test-alias","api_key":"x".repeat(16),"max_output_tokens":4096
+        })).unwrap()).unwrap();
+        let model = ReviewModel::from_provider(provider,4096);
+        let target = job.target_revision();
+        let report = finish(submission,&ledger,&model,&job,(&target,&target),&diff,
+            &mut RequestLimits::new(None,&cfg)).unwrap();
+        assert_eq!(report.findings.len(),2);
+        assert_eq!(report.findings[0].title,"Original");
+        assert_eq!(report.findings[0].suggestion,"Original advice");
+        assert_eq!(report.findings[0].evidence_ids.len(),1);
+        assert_eq!(report.findings[1].title,"Cross-file effect");
+        assert_eq!(report.findings[1].evidence_ids.len(),2);
+        assert_eq!(report.resolved_findings.len(),1);
+        assert_eq!(report.resolved_findings[0].thread,"fixed");
+        assert_eq!(report.resolved_findings[0].line,2);
+        assert!(!report.summary.contains("Unrelated"));
     }
 
     #[test]

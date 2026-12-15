@@ -33,7 +33,7 @@ use serde_json::json;
 
 /// Prompt version tag, retained for provenance/audit.
 #[allow(dead_code)]
-pub const PROMPT_VERSION: &str = "rust-review-single-v8";
+pub const PROMPT_VERSION: &str = "rust-review-single-v9";
 
 /// The fixed system prompt. It is a constant: no untrusted text is ever
 /// formatted into it. `{NONCE}` is replaced with the per-call random boundary

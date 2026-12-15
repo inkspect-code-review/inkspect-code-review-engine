@@ -32,8 +32,12 @@ fn followup_diff(mut delta: DiffSummary, cumulative: &DiffSummary, scope: &crate
                 f.current_location.as_ref().is_some_and(|loc| loc.path == file.path)));
         if sites.is_empty() && !unmapped_thread { continue; }
         let existing = delta.files.iter().position(|f| f.path == file.path);
-        let missing: Vec<_> = sites.into_iter().filter(|loc| !existing.is_some_and(|i|
-            git::selected_lines(&delta.files[i].hunk_text, loc.start_line, loc.end_line).is_some())).collect();
+        // Unchanged context in the latest patch carries no addition ID. Keep
+        // the original PR addition available for a mapped confirmation.
+        let missing: Vec<_> = sites.into_iter().filter(|loc| !existing.is_some_and(|i| {
+            let patch = &delta.files[i].hunk_text;
+            review::visible_addition(patch, loc.start_line) && review::visible_addition(patch, loc.end_line)
+        })).collect();
         if missing.is_empty() && !unmapped_thread { continue; }
         let mut index = existing;
         for part in crate::review_batches::hunk_fragments(file, 4096) {
@@ -44,7 +48,8 @@ fn followup_diff(mut delta: DiffSummary, cumulative: &DiffSummary, scope: &crate
                 !missing.iter().any(|loc| loc.start_line < end && first <= loc.end_line)) { continue; }
             if let Some(i) = index {
                 let primary = &mut delta.files[i];
-                if git::selected_lines(&primary.hunk_text, first, end - 1).is_some() { continue; }
+                if !missing.iter().any(|loc| loc.start_line < end && first <= loc.end_line)
+                    && git::selected_lines(&primary.hunk_text, first, end - 1).is_some() { continue; }
                 primary.edits.extend(part.edits);
                 primary.hunk_text.push_str(&part.hunk_text);
             } else {
@@ -471,7 +476,6 @@ async fn retrieve(
             None
         };
         if host.review_strategy == crate::config::ReviewStrategy::Agentic
-            && job.followup.is_none() && job.prior_findings.is_empty()
             && rc.queries > 0 && rc.candidates > 0
         {
             let context = crate::retrieval::pull::semantic::prepare(
@@ -485,8 +489,7 @@ async fn retrieve(
             reranker: &bedrock, qdrant: &qdrant, verifier: &verifier, ignore: policy };
         if let Some(context) = crate::retrieval::pull::retrieve(&pipeline,&bedrock,job,&diff.files,
             review_manifest.as_ref().or(manifest.as_ref()),&review_focus(job),
-            host.review_strategy != crate::config::ReviewStrategy::Current && job.followup.is_none()
-                && job.prior_findings.is_empty(),host.index_max_input_bytes).await? {
+            host.review_strategy.uses_reviewer(job),host.index_max_input_bytes).await? {
             return Ok((Vec::new(), Some(context)));
         }
         if let Some(prepared) = review_manifest {
@@ -586,6 +589,27 @@ mod tests {
         assert!(!scoped.files[0].hunk_text.contains("old hunk"));
         assert!(scoped.files[2].hunk_text.contains("known issue"));
         assert!(!scoped.files[2].hunk_text.contains("unrelated change"));
+    }
+
+    #[test]
+    fn historical_site_in_delta_context_keeps_its_original_addition() {
+        let file = |header: &str, body: &str| git::ChangedFile {
+            kind:"modified".into(),path:"service.rs".into(),base_path:"service.rs".into(),
+            unknown:false,edits:vec![git::parse_hunk_header(header).unwrap()],
+            hunk_text:format!("@@ {header}\n{body}\n"),excerpt:String::new(),
+        };
+        let delta = DiffSummary {files:vec![file("-1,2 +1,2 @@"," pending()\n-old()\n+new()")]};
+        let cumulative = DiffSummary {files:vec![file("-1 +1 @@","-before()\n+pending()")]};
+        let scope = serde_json::from_value(serde_json::json!({
+            "incremental":true,"previous_head":"a".repeat(40),
+            "ranges":[{"path":"service.rs","start_line":2,"end_line":2}],
+            "previous_findings":[{"path":"service.rs","title":"Known","reason":"Original issue",
+                "current_location":{"path":"service.rs","start_line":1,"end_line":1}}]
+        })).unwrap();
+        let scoped = followup_diff(delta, &cumulative, &scope, &[]);
+        let text = &scoped.files[0].hunk_text;
+        assert!(review::visible_addition(text,1) && review::visible_addition(text,2));
+        assert!(!scope.includes("service.rs",1));
     }
 
     #[test]

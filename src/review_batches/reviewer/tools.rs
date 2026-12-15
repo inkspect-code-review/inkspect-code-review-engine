@@ -362,7 +362,13 @@ impl Repository<'_> {
         let trace = super::boundary(&self.diff.files);
         let mut sources = Vec::new();
         for f in &report.findings {
-            let previous = replaced_lines(self.diff, &f.location);
+            // Incremental hunks may refer to either the previous head or
+            // the cumulative PR. Never label their offsets as PR-base reads.
+            let previous = if self.job.followup.as_ref().is_some_and(|s| s.incremental) {
+                None
+            } else {
+                replaced_lines(self.diff, &f.location)
+            };
             let mut base_bytes = 6_000usize;
             let references = f.evidence_ids.iter().filter_map(|id| locations.get(id).copied());
             for (loc, base) in references.chain(previous.as_ref().map(|loc| (loc, true))) {
