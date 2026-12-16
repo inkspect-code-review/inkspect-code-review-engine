@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.21](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.20...v0.3.21) — 2026-12-16
+
+- 2026-12-16 — Allow 315 seconds for a verification model response while retaining the existing local broker deadline. Report timeouts without replaying an uncertain request.
+
 ## [0.3.20](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.19...v0.3.20) — 2026-12-16
 
 - 2026-12-16 — Read and search pinned source files up to 8 MiB during reviews while keeping the 512 KiB indexing limit. Preserve exact line ranges and check the whole file before returning excerpts.

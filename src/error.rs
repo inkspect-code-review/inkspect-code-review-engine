@@ -104,7 +104,7 @@ impl EngineError {
             "verification source unavailable" => "review.verifier_source_unavailable",
             "invalid verification response" => "review.verifier_invalid_response",
             "verification output truncated" => "review.verifier_output_truncated",
-            "converse call failed" | "provider request failed" => "model.request_failed",
+            "converse call failed" | "provider request failed" | "verification request timed out" => "model.request_failed",
             "provider rejected the request" => "model.request_rejected",
             "model response was truncated or refused" | "provider response incomplete or refused" => "model.incomplete_response",
             "provider response interrupted" => "model.interrupted_response",

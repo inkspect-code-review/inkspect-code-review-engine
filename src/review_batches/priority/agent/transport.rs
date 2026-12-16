@@ -12,9 +12,14 @@ use std::time::Duration;
 
 pub(super) const MAX_REQUEST: usize = 490_000;
 const MAX_RESPONSE: usize = 1024 * 1024;
+// A batched verdict may spend several minutes reasoning before its first byte.
+// Leave time for the local gateway to report a timeout after five minutes.
+const MODEL_DEADLINE: Duration = Duration::from_secs(315);
+const BROKER_DEADLINE: Duration = Duration::from_secs(120);
 
 pub(super) struct Transport {
-    client: reqwest::Client,
+    model_client: reqwest::Client,
+    cli_client: reqwest::Client,
     url: String,
     cli_url: String,
     authorization: HeaderValue,
@@ -45,17 +50,20 @@ impl Transport {
         let mut authorization =
             HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| unavailable())?;
         authorization.set_sensitive(true);
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .no_gzip()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(120))
-            .read_timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|_| unavailable())?;
+        let client = || {
+            reqwest::Client::builder()
+                .no_proxy()
+                .no_gzip()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(BROKER_DEADLINE)
+        };
         Ok(Self {
-            client,
+            model_client: client().build().map_err(|_| unavailable())?,
+            cli_client: client()
+                .read_timeout(BROKER_DEADLINE)
+                .build()
+                .map_err(|_| unavailable())?,
             url: format!("http://127.0.0.1:{port}/openai/v1/responses"),
             cli_url: format!("http://127.0.0.1:{port}/verifier/claude-code"),
             authorization,
@@ -79,7 +87,7 @@ impl Transport {
             return Err(unavailable());
         }
         let request = self
-            .client
+            .cli_client
             .post(&self.cli_url)
             .header(AUTHORIZATION, self.authorization.clone())
             .header(CONTENT_TYPE, "application/json")
@@ -89,7 +97,7 @@ impl Transport {
         let request = if starting {
             request
         } else {
-            request.timeout(Duration::from_secs(120))
+            request.timeout(BROKER_DEADLINE)
         };
         let mut response = request.send().await.map_err(|_| unavailable())?;
         if !response.status().is_success() {
@@ -115,6 +123,15 @@ impl Transport {
         self.exchange(body, telemetry::record).await
     }
 
+    fn model_request(&self, body: Vec<u8>) -> reqwest::RequestBuilder {
+        self.model_client
+            .post(&self.url)
+            .timeout(MODEL_DEADLINE)
+            .header(AUTHORIZATION, self.authorization.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+    }
+
     async fn exchange(
         &self,
         body: Vec<u8>,
@@ -132,22 +149,25 @@ impl Transport {
             "model":self.model, "region":self.region, "measurement_source":"bedrock_responses",
         });
         record(receipt.clone())?;
-        let mut response = self
-            .client
-            .post(&self.url)
-            .timeout(Duration::from_secs(120))
-            .header(AUTHORIZATION, self.authorization.clone())
-            .header(CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|_| err(Code::Model, "provider request failed"))?;
+        let timed_out = || err(Code::Model, "verification request timed out");
+        let mut response = self.model_request(body).send().await.map_err(|e| {
+            if e.is_timeout() {
+                timed_out()
+            } else {
+                err(Code::Model, "provider request failed")
+            }
+        })?;
+        if response.status() == reqwest::StatusCode::GATEWAY_TIMEOUT {
+            return Err(timed_out());
+        }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| err(Code::Model, "provider response interrupted"))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            if e.is_timeout() {
+                timed_out()
+            } else {
+                err(Code::Model, "provider response interrupted")
+            }
+        })? {
             if chunk.len() > MAX_RESPONSE - bytes.len() {
                 return Err(err(Code::Model, "provider response too large"));
             }
@@ -352,6 +372,45 @@ mod tests {
         assert!(usage(&v).is_none());
         v["input_tokens_details"] = json!({"cached_tokens":"3"});
         assert!(usage(&v).is_none());
+    }
+
+    #[tokio::test]
+    async fn paid_turns_outlast_the_gateway_and_do_not_replay_a_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = Transport::connect(&config(), &url, "local-token").unwrap();
+        let body = br#"{"model":"test-model","reasoning":{"effort":"high"}}"#.to_vec();
+        let request = client.model_request(body.clone()).build().unwrap();
+        assert_eq!(request.timeout(), Some(&Duration::from_secs(315)));
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+            }
+            let mut data = vec![0; request.body().unwrap().as_bytes().unwrap().len()];
+            reader.read_exact(&mut data).unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let mut events = Vec::new();
+        let error = client
+            .exchange(body, |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.reason, "verification request timed out");
+        assert_eq!(error.diagnostic_code(), "model.request_failed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["kind"], "model.started");
     }
 
     #[tokio::test]
