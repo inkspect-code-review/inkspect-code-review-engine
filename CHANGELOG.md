@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.19](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.18...v0.3.19) — 2026-12-16
+
+- 2026-12-16 — Bump the patch version for the review worker release. The Rust engine retains the review behavior of v0.3.18.
+
 ## [0.3.18](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.17...v0.3.18) — 2026-12-16
 
 - 2026-12-16 — Bump the patch version for the review worker release. The Rust engine retains the review behavior of v0.3.17.
