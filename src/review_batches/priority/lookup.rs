@@ -100,7 +100,7 @@ pub(super) async fn follow_references(
     let mut out = Vec::new();
     let mut bytes = 6000;
     for path in paths {
-        if let Some(content) = indexer::read_blob(head.dir, sha, &path, head.token).await? {
+        if let Some(content) = indexer::review_blob(head.dir, sha, &path, head.token).await? {
             for term in literals(terms) {
                 add_window(&mut out, &mut bytes, seen, term, &path, 1, &content);
                 if out.len() == 3 {
@@ -281,7 +281,7 @@ impl Lookup {
                 let paths = self.paths_for(head, sha, term).await?;
                 for path in paths.get().expect("initialized search") {
                     if let Some(content) =
-                        indexer::read_blob(head.dir, sha, path, head.token).await?
+                        indexer::review_blob(head.dir, sha, path, head.token).await?
                     {
                         add_window(&mut new, &mut bytes, seen, term, path, 1, &content);
                         if new.len() - start >= 2 || new.len() >= max_windows {
@@ -305,6 +305,16 @@ pub(super) fn add_window(
     content: &str,
 ) {
     if !content.contains(term) {
+        return;
+    }
+    if content.len() as u64 > indexer::MAX_FILE_BYTES {
+        let count = out.len();
+        for (line, window) in indexer::matching_windows(content, term) {
+            add_window(out, bytes, seen, term, path, first + (line - 1), window);
+            if out.len() > count {
+                break;
+            }
+        }
         return;
     }
     let lines: Vec<_> = content.lines().collect();

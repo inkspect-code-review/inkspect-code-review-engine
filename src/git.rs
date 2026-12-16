@@ -448,16 +448,18 @@ pub async fn read_range(
     end: u32,
     token: &str,
 ) -> Result<Option<String>> {
-    // `git show sha:path` then slice lines. Fails closed on any error. Uses the
-    // promisor-aware reader so the blob can be lazy-fetched if omitted.
-    let content = match crate::retrieval::indexer::read_blob(repo_dir, sha, path, token).await? {
-        Some(c) => c,
-        None => return Ok(None),
-    };
-    let lines: Vec<&str> = content.split_inclusive('\n').collect();
-    if start < 1 || (end as usize) > lines.len() || end < start {
+    if start == 0 || end < start {
         return Ok(None);
     }
-    let slice: String = lines[(start as usize - 1)..(end as usize)].concat();
+    let Some(content) = crate::retrieval::indexer::review_blob(repo_dir, sha, path, token).await? else {
+        return Ok(None);
+    };
+    // Preserve exact line endings for equality checks. Never accept a partial range.
+    let mut lines = content.split_inclusive('\n').skip((start - 1) as usize);
+    let mut slice = String::new();
+    for _ in start..=end {
+        let Some(line) = lines.next() else { return Ok(None) };
+        slice.push_str(line);
+    }
     Ok(Some(slice))
 }

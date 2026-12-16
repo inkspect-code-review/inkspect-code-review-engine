@@ -79,7 +79,7 @@ impl Request {
             }
         }
         let head = head?;
-        let content = indexer::read_blob(head.dir, sha, path, head.token)
+        let content = indexer::review_blob(head.dir, sha, path, head.token)
             .await
             .ok()??;
         lookup::add_window(&mut out, &mut bytes, seen, term, path, 1, &content);

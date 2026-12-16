@@ -5,6 +5,8 @@ pub(crate) mod priority;
 mod contracts;
 mod focus_context;
 mod reviewer;
+#[cfg(test)]
+mod source_fixture;
 use crate::config::{HostConfig, ReviewJob};
 use crate::domain::{Decision, Report, SourceRevision, VerificationGap};
 use crate::error::{err, Code, Result};

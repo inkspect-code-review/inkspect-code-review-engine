@@ -102,6 +102,7 @@ struct Tree {
     paths: Option<BTreeSet<String>>,
     search: Lookup,
     blobs: BTreeMap<String, Option<String>>,
+    large: BTreeSet<String>,
     seen: BTreeMap<String, BTreeSet<u32>>,
 }
 
@@ -267,6 +268,7 @@ impl<'a> Repository<'a> {
                     for path in tree
                         .blobs
                         .keys()
+                        .chain(tree.large.iter())
                         .chain(changed.filter(|p| scoped(p, scope)).take(8))
                         .filter_map(|p| paths.get(p))
                     {
@@ -281,17 +283,31 @@ impl<'a> Repository<'a> {
                 if left < 32 || out.len() >= 24 {
                     break;
                 }
-                if !tree.blobs.contains_key(path) {
-                    if self.files == 0 {
-                        continue;
+                let transient;
+                let text = if let Some(cached) = tree.blobs.get(path) {
+                    let Some(text) = cached else { continue };
+                    text
+                } else {
+                    if !tree.large.contains(path) {
+                        if self.files == 0 {
+                            continue;
+                        }
+                        self.files -= 1;
                     }
-                    self.files -= 1;
-                    let text =
-                        indexer::read_blob(self.head.dir, sha, path, self.head.token).await?;
-                    tree.blobs.insert(path.to_owned(), text);
-                }
-                let Some(text) = tree.blobs[path].as_deref() else {
-                    continue;
+                    let Some(body) =
+                        indexer::review_blob(self.head.dir, sha, path, self.head.token).await?
+                    else {
+                        tree.blobs.insert(path.clone(), None);
+                        continue;
+                    };
+                    if body.len() as u64 > indexer::MAX_FILE_BYTES {
+                        // Remember the path for partial-clone searches, never the large body.
+                        tree.large.insert(path.clone());
+                        transient = body;
+                        &transient
+                    } else {
+                        tree.blobs.entry(path.clone()).or_default().insert(body)
+                    }
                 };
                 let full_path = format!("{side}/{path}");
                 if name == "Read" {
@@ -355,6 +371,45 @@ mod tests {
         assert!(scoped("src/file.rs", "src"));
         assert!(matches_path("p/File.rs", "*file*.rs"));
         assert!(!matches_path("p/File.rs", "rs*file"));
+    }
+
+    #[tokio::test]
+    async fn verifier_reads_and_searches_large_sources_without_caching_or_overclaiming() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "src/large.js";
+        let text = format!("{}\nprevious();\nconsume(value);", "x".repeat(530_000));
+        let job = crate::review_batches::source_fixture::fixture(
+            dir.path(),
+            path,
+            b"old",
+            text.as_bytes(),
+        );
+        let head = PinnedHead {
+            dir: dir.path(),
+            token: "",
+            policy: None,
+        };
+        let diff = DiffSummary { files: vec![] };
+        let config = RetrievalConfig {
+            max_files: 1,
+            ..Default::default()
+        };
+        let mut repo = Repository::new(&head, &job, &diff, &config);
+        let args = json!({"path":"head/src/large.js","start":2,"end":2});
+        let location = Location {
+            path: path.into(),
+            start_line: 2,
+            end_line: 3,
+        };
+        let lines = repo.execute("Read", &args, 512).await.unwrap();
+        assert_eq!(lines[0]["lines"], json!(["previous();"]));
+        assert!(!repo.observed(false, &location));
+        assert!(repo.trees[0].blobs.is_empty());
+        let grep = json!({"path":"head","query":"consume"});
+        let matches = repo.execute("Grep", &grep, 512).await.unwrap();
+        assert_eq!(matches[0]["start"], 3);
+        assert!(repo.observed(false, &location));
+        assert!(!repo.observed(true, &location));
     }
 
     #[tokio::test]

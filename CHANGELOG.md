@@ -7,6 +7,11 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.20](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.19...v0.3.20) — 2026-12-16
+
+- 2026-12-16 — Read and search pinned source files up to 8 MiB during reviews while keeping the 512 KiB indexing limit. Preserve exact line ranges and check the whole file before returning excerpts.
+- 2026-12-16 — Accept a single redundant closing brace after a fully decoded agentic review. Reject malformed findings, appended actions and trailing prose.
+
 ## [0.3.19](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.18...v0.3.19) — 2026-12-16
 
 - 2026-12-16 — Bump the patch version for the review worker release. The Rust engine retains the review behavior of v0.3.18.

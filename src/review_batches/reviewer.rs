@@ -219,7 +219,9 @@ fn parse_action(answer: &str, expect_locale: bool) -> Result<Action> {
         Some(Ok(action @ Action::Requests(_))) => return Ok(action),
         Some(Ok(action @ Action::SubmitReview(_))) => {
             let (complete, tail) = body.split_at(stream.byte_offset());
-            if tail.trim().is_empty() {
+            // Only a fully decoded submission can have one redundant closing
+            // brace. Never discard a second action or repair the verdict itself.
+            if matches!(tail.trim(), "" | "}") {
                 return Ok(action);
             }
             // An extra closing brace before a sibling localization field.
@@ -1202,6 +1204,7 @@ pub(super) async fn run(
         searches: HashMap::new(),
         lookup: Default::default(),
         opened: BTreeMap::new(),
+        opened_large: Default::default(),
         head_paths: None,
         base_paths: None,
     };
@@ -1543,6 +1546,24 @@ mod tests {
         assert!(parse_action(&format!("{verdict}{verdict}"), true).is_err());
         assert!(parse_action(r#"{"requests":[],"submit_review":{}}"#, true).is_err());
         assert!(parse_action(r#"{"requests":["#, true).is_err());
+    }
+
+    #[test]
+    fn complete_submission_allows_one_surplus_closing_brace() {
+        let review = r#"{"submit_review":{"summary":"literal }","decision":"ready","findings":[],"resolved_findings":[{"thread":"one","location":"A1","explanation":"fixed"}]}}"#;
+        for expect_locale in [true, false] {
+            let Ok(Action::SubmitReview(s)) = parse_action(&format!("{review}}}\n"), expect_locale) else {
+                panic!("complete submission rejected");
+            };
+            assert_eq!(s.summary, "literal }");
+            assert_eq!(s.resolved_findings[0].thread, "one");
+            for extra in ["}}", "} trailing", "}{\"requests\":[]}", review] {
+                assert!(parse_action(&format!("{review}{extra}"), expect_locale).is_err());
+            }
+            assert!(parse_action(review.trim_end_matches('}'), expect_locale).is_err());
+            let malformed = review.replace(r#""findings":[]"#, r#""findings":[{}]"#);
+            assert!(parse_action(&format!("{malformed}}}"), expect_locale).is_err());
+        }
     }
 
     #[test]

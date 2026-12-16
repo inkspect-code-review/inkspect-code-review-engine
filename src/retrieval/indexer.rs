@@ -36,7 +36,10 @@ const CHUNK_BYTES: usize = 2400;
 const OVERLAP_LINES: usize = 8;
 const EMBED_BATCH: usize = 32;
 const EMBED_BATCH_BYTES: usize = 48_000;
-const MAX_FILE_BYTES: u64 = 512 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 512 * 1024;
+// Review tools scan one pinned source at a time. Never index or cache these
+// larger bodies, and apply the same whole-file checks before selecting lines.
+const MAX_REVIEW_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Index the repository at `head_sha` from the prepared bare clone into Qdrant.
 /// Returns the number of chunks indexed. A repository with no eligible files
@@ -487,10 +490,18 @@ pub(crate) async fn read_blob(repo_dir: &Path, sha: &str, path: &str, token: &st
 }
 
 async fn read_pinned_blob(repo_dir: &Path, spec: &str, token: &str) -> Result<Option<String>> {
+    checked_blob(repo_dir, spec, token, MAX_FILE_BYTES).await
+}
+
+pub(crate) async fn review_blob(repo_dir: &Path, sha: &str, path: &str, token: &str) -> Result<Option<String>> {
+    Ok(checked_blob(repo_dir, &format!("{sha}:{path}"), token, MAX_REVIEW_BYTES).await.unwrap_or(None))
+}
+
+async fn checked_blob(repo_dir: &Path, spec: &str, token: &str, limit: u64) -> Result<Option<String>> {
     let bytes = crate::git::index_git(repo_dir, &["cat-file", "-s", spec], token).await?;
     let size = String::from_utf8_lossy(&bytes).trim().parse::<u64>()
         .map_err(|_| err(Code::Source, "invalid blob size"))?;
-    if size > MAX_FILE_BYTES { return Ok(None); }
+    if size > limit { return Ok(None); }
     let raw = crate::git::index_git(repo_dir, &["cat-file", "blob", spec], token).await?;
     if raw.contains(&0) {
         return Ok(None); // binary
@@ -499,6 +510,44 @@ async fn read_pinned_blob(repo_dir: &Path, spec: &str, token: &str) -> Result<Op
         Ok(s) if !contains_secret(&s) => Ok(Some(s)),
         _ => Ok(None),
     }
+}
+
+/// Keep complete lines around literal hits without building a line table for
+/// a large file. Offsets refer to the original revision, including CRLF lines.
+pub(crate) fn matching_windows<'a>(text: &'a str, query: &str) -> Vec<(u32, &'a str)> {
+    let mut windows = Vec::new();
+    let mut offset = 0;
+    let mut covered = 0;
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let start = offset;
+        offset += line.len();
+        if start < covered || line.len() > 4800 || !line.contains(query) {
+            continue;
+        }
+        let mut first = i + 1;
+        let mut left = start;
+        let mut right = offset;
+        for previous in text[..start].rsplit_terminator('\n').take(8) {
+            let next = left - previous.len() - 1;
+            if right - next > 4800 {
+                break;
+            }
+            left = next;
+            first -= 1;
+        }
+        for next in text[offset..].split_inclusive('\n').take(9) {
+            if right + next.len() - left > 4800 {
+                break;
+            }
+            right += next.len();
+        }
+        windows.push((first as u32, &text[left..right]));
+        covered = right;
+        if windows.len() == 12 {
+            break;
+        }
+    }
+    windows
 }
 
 /// File eligibility: an extension allowlist plus a few known filenames, with

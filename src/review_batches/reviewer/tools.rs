@@ -57,6 +57,7 @@ pub(super) struct Repository<'a> {
     pub lookup: Lookup,
     // Files opened after the first grep may not be in its partial-clone inventory.
     pub opened: BTreeMap<String, String>,
+    pub opened_large: BTreeSet<String>,
     pub head_paths: Option<BTreeSet<String>>,
     pub base_paths: Option<BTreeSet<String>>,
 }
@@ -266,6 +267,9 @@ impl Repository<'_> {
             let Some(body) = self.blob(&path, false).await else {
                 continue;
             };
+            if body.len() as u64 > indexer::MAX_FILE_BYTES {
+                continue;
+            }
             let lines: Vec<_> = body.lines().collect();
             let Some((i, name)) = preferred_script(&lines, &path, self.diff) else {
                 continue;
@@ -337,7 +341,7 @@ impl Repository<'_> {
         } else {
             &self.job.head_sha
         };
-        indexer::read_blob(head.dir, sha, path, head.token)
+        indexer::review_blob(head.dir, sha, path, head.token)
             .await
             .ok()
             .flatten()
@@ -383,9 +387,15 @@ impl Repository<'_> {
                 let Some(body) = self.blob(&loc.path, base).await else {
                     continue;
                 };
-                let lines: Vec<_> = body.lines().collect();
-                let first = (loc.start_line as usize) - 1;
-                let last = loc.end_line as usize;
+                // Keep only the largest possible citation window, even for
+                // newline-dense files. Each cited line costs at least one byte.
+                if loc.end_line - loc.start_line >= 8500 {
+                    continue;
+                }
+                let offset = loc.start_line.saturating_sub(25) as usize;
+                let first = loc.start_line as usize - 1 - offset;
+                let last = loc.end_line as usize - offset;
+                let lines: Vec<_> = body.lines().skip(offset).take(last + 128).collect();
                 if last > lines.len() {
                     continue;
                 }
@@ -402,8 +412,8 @@ impl Repository<'_> {
                 for &(before, after) in margins {
                     let start = first.saturating_sub(before);
                     let end = last.saturating_add(after).min(lines.len());
-                    let content = lines[start..end].join("\n") + "\n";
-                    let cost = content.len() + loc.path.len() + 128;
+                    let cost = lines[start..end].iter().map(|l| l.len() + 1).sum::<usize>()
+                        + loc.path.len() + 128;
                     if cost > remaining.min(if base { base_bytes } else { 8500 }) {
                         continue;
                     }
@@ -416,9 +426,9 @@ impl Repository<'_> {
                     };
                     destination.push(Retrieved {
                         path: loc.path.clone(),
-                        start_line: (start + 1) as u32,
-                        end_line: end as u32,
-                        content,
+                        start_line: (offset + start + 1) as u32,
+                        end_line: (offset + end) as u32,
+                        content: lines[start..end].join("\n") + "\n",
                     });
                     break;
                 }
@@ -508,8 +518,12 @@ impl Repository<'_> {
                 }
                 let text = self.blob(path, base).await?;
                 let entry = snippet(path, base, 1, &text, *start, ledger);
-                if !base && self.opened.len() < super::REQUESTS * super::ROUNDS {
-                    self.opened.insert(path.clone(), text);
+                if !base && self.opened.len() + self.opened_large.len() < super::REQUESTS * super::ROUNDS {
+                    if text.len() as u64 <= indexer::MAX_FILE_BYTES {
+                        self.opened.insert(path.clone(), text);
+                    } else {
+                        self.opened_large.insert(path.clone());
+                    }
                 }
                 return entry;
             }
@@ -573,6 +587,7 @@ impl Repository<'_> {
         };
         let mut partial = false;
         let mut files = BTreeMap::new();
+        let mut windows = Vec::new();
         if !related_only && limit >= 192 {
             if let Some(head) = self.head {
                 // Excerpts can name files loaded after the first partial-clone
@@ -590,13 +605,24 @@ impl Repository<'_> {
                     }
                     Err(_) => partial = true,
                 }
+                // A lazy read can make a large blob available after the
+                // lookup inventory was built. Reopen it only when needed.
+                if partial {
+                    paths.extend(self.opened_large.iter().filter(|p| allowed(p)).cloned());
+                }
                 let mut paths: Vec<_> = paths.into_iter()
                     .filter(|p| !self.opened.contains_key(p))
                     .collect();
                 paths.sort_by_key(|p| !self.diff.files.iter().any(|f| f.path == *p));
                 for path in paths.into_iter().take(6) {
                     if let Some(text) = self.blob(&path, false).await {
-                        files.insert(path, text);
+                        if text.len() as u64 <= indexer::MAX_FILE_BYTES {
+                            files.insert(path, text);
+                        } else {
+                            for (first, body) in indexer::matching_windows(&text, query) {
+                                windows.push((path.clone(), first, body.to_owned()));
+                            }
+                        }
                     } else {
                         partial = true;
                     }
@@ -613,7 +639,8 @@ impl Repository<'_> {
                 (!self.opened.contains_key(&s.path) && !files.contains_key(&s.path))))
             .map(|s| (s.path.as_str(), s.start_line, s.content.as_str()));
         let results = references::select(
-            full.chain(excerpts), query, symbol, ledger, limit.saturating_sub(80).min(4800),
+            full.chain(windows.iter().map(|(p, first, text)| (p.as_str(), *first, text.as_str())))
+                .chain(excerpts), query, symbol, ledger, limit.saturating_sub(80).min(4800),
         );
         json!({"matches":results,"lookup_unavailable":partial,"exhaustive":false})
     }
@@ -640,6 +667,7 @@ mod tests {
             queries_left: 0,
             searches: HashMap::new(),
             lookup: Lookup::default(),
+            opened_large: BTreeSet::new(),
             opened: BTreeMap::from([
                 ("client.py".into(), format!("from store import records{}consume(records())", "\n".repeat(90))),
                 ("test_store.py".into(), "assert records() == []".into()),
@@ -798,3 +826,6 @@ mod tests {
         assert!(snippet("src/a.rs", true, 1, &text, 0, &mut l).is_none());
     }
 }
+
+#[cfg(test)]
+mod large_file_tests;
