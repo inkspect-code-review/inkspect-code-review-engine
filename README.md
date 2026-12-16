@@ -46,6 +46,7 @@ When a finding cites an applicable rule, its PR comment links to the verified li
 
 ## Other workflows
 
+- [Run Agentic reviews on ReviewBench](docs/REVIEWBENCH.md).
 - [Review a GitHub pull request](docs/USAGE.md#2-connect-github) and [publish findings](docs/USAGE.md#post-the-review-to-github).
 - [Choose a provider](docs/USAGE.md#5-choose-your-ai-provider-and-run) or [set up with a coding agent](docs/AI_SETUP.md).
 - [Configure file exclusions](docs/USAGE.md#exclude-files-with-inkspectignore) and [add repository context](docs/USAGE.md#optional-add-repository-context).

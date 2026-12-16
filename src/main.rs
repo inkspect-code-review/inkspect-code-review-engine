@@ -39,6 +39,7 @@ mod index_progress;
 mod model;
 mod pipeline;
 mod review_batches;
+mod reviewbench;
 mod review_focus;
 mod review_rules;
 mod workspace_knowledge;
@@ -79,6 +80,12 @@ enum Command {
     },
     /// Resolve a GitHub PR into a pinned job using the authenticated GitHub CLI.
     PrepareJob(setup::JobOptions),
+    /// Review a mounted ReviewBench pull request using the Agentic strategy.
+    #[command(name = "reviewbench")]
+    ReviewBench {
+        /// Trusted operator configuration for indexed reviews with a local verifier broker.
+        #[arg(long)] config: Option<PathBuf>,
+    },
     /// Review an inline before/after snapshot and task criteria without a repository.
     Snapshot {
         #[arg(long)] config: PathBuf,
@@ -158,6 +165,7 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli, run_id: &mut Option<String>) -> error::Result<()> {
     match cli.command {
+        Command::ReviewBench { config } => reviewbench::run(config).await,
         Command::Setup(options) => setup::prepare(options),
         Command::PrepareJob(options) => setup::prepare_job(options),
         Command::WithProvider { provider, args } => {

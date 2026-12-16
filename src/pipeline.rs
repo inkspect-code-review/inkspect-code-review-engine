@@ -147,23 +147,53 @@ pub async fn run(
     };
 
     crate::telemetry::record(serde_json::json!({"kind":"source.clone.completed"}))?;
+    let report = review_prepared(host, job, &snapshot, &repo_dir, ReviewSource::GitHub(&token)).await?;
+    publish(&gh, job, &report).await;
+    Ok(report)
+}
+
+pub(crate) enum ReviewSource<'a> {
+    GitHub(&'a str),
+    Mounted(&'a ReviewModel),
+}
+
+/// Both entry points pin their snapshot before entering the shared review.
+/// Only the authenticated GitHub caller has a publishing capability.
+pub(crate) async fn review_prepared(
+    host: &HostConfig,
+    job: &ReviewJob,
+    snapshot: &crate::github::PrSnapshot,
+    repo_dir: &Path,
+    source: ReviewSource<'_>,
+) -> Result<Report> {
+    let token = match source {
+        ReviewSource::GitHub(token) => token,
+        ReviewSource::Mounted(_) => {
+            if host.review_strategy != crate::config::ReviewStrategy::Agentic || !host.token_planned_review
+                || job.publish_inline_comments || job.followup.is_some()
+                || !job.prior_findings.is_empty() {
+                return Err(crate::error::err(Code::QueueInvalid, "invalid mounted review configuration"));
+            }
+            ""
+        }
+    };
     // Step 2: diff between merge-base and head, scoped by the repository's
     // `.inkspectignore`. The policy comes from the trusted base, never from the
     // reviewed head, and an invalid one stops the run before any model call.
-    let policy = ignore::load(&repo_dir, &job.base_sha, &token).await?;
+    let policy = ignore::load(repo_dir, &job.base_sha, token).await?;
     // The full diff, JSON envelopes and symbol index coexist while planning.
     // Bound raw source reads using the worker's configured memory allowance.
     let source_bytes = host.token_planned_review.then(|| u64::from(host.sandbox.memory_mib).saturating_mul(1024 * 1024) / 16);
     let incremental = job.followup.as_ref().filter(|scope| scope.incremental);
     let diff_base = incremental.map_or(job.base_sha.as_str(), |scope| &scope.previous_head);
     let (mut diff, excluded_files) =
-        git::scoped_diff(&repo_dir, diff_base, &job.head_sha, &token, policy.as_ref(), source_bytes).await?;
+        git::scoped_diff(repo_dir, diff_base, &job.head_sha, token, policy.as_ref(), source_bytes).await?;
     if let Some(scope) = incremental {
         let paths = scope.previous_findings.iter().filter_map(|f|
             f.current_location.as_ref().map(|loc| loc.path.as_str()))
             .chain(job.prior_findings.iter().map(|f| f.path.as_str())).collect::<std::collections::BTreeSet<_>>();
         if !paths.is_empty() {
-            let (history, _) = git::scoped_diff_paths(&repo_dir, &job.base_sha, &job.head_sha, &token,
+            let (history, _) = git::scoped_diff_paths(repo_dir, &job.base_sha, &job.head_sha, token,
                 policy.as_ref(), source_bytes, Some(&paths)).await?;
             diff = followup_diff(diff, &history, scope, &job.prior_findings);
         }
@@ -211,7 +241,10 @@ pub async fn run(
                 &job.run_id,
                 &target,
                 &base,
-                "bedrock",
+                match source {
+                    ReviewSource::Mounted(model) => model.provider(),
+                    ReviewSource::GitHub(_) => "bedrock",
+                },
                 &host.model_id,
                 all_excluded,
             );
@@ -225,7 +258,6 @@ pub async fn run(
             report.run.review_notes = job.review_notes.clone();
             crate::render::attach_with_direction(&mut report, host.diagram_direction);
             crate::telemetry::record(serde_json::json!({"kind":"report.ready"}))?;
-            publish(&gh, job, &report).await;
             return Ok(report);
         }
     }
@@ -243,11 +275,18 @@ pub async fn run(
         }
     }
     review_job.followup = review_job.followup.filter(|scope| scope.incremental || scope.covered_by(&diff));
-    review_job.review_rules = crate::review_rules::Rules::load(&repo_dir, &job.base_sha, &token, &diff.files, policy.as_ref()).await?;
-    review_job.knowledge_matches = crate::workspace_knowledge::retrieve(host, &diff.files, &mut review_job.workspace_knowledge).await?;
+    review_job.review_rules = crate::review_rules::Rules::load(repo_dir, &job.base_sha, token, &diff.files, policy.as_ref()).await?;
+    if matches!(source, ReviewSource::GitHub(_)) {
+        review_job.knowledge_matches = crate::workspace_knowledge::retrieve(host, &diff.files, &mut review_job.workspace_knowledge).await?;
+    }
     let job = &review_job;
     if host.token_planned_review {
-        let (retrieved, scoped) = match retrieve(host, job, &diff, &target, &repo_dir, &token, policy.as_ref()).await {
+        let context = match source {
+            // Source tools read the pinned trees directly without an external index.
+            ReviewSource::Mounted(_) if !host.require_indexed_context => Ok((Vec::new(), None)),
+            _ => retrieve(host, job, &diff, &target, repo_dir, token, policy.as_ref()).await,
+        };
+        let (retrieved, scoped) = match context {
             Ok(context) => context,
             Err(e) => {
                 crate::telemetry::record(serde_json::json!({"kind":"review.retrieval_failed"}))?;
@@ -261,13 +300,20 @@ pub async fn run(
         let sources = scoped.as_ref().map(|c| c.source_ranges()).unwrap_or_else(|| retrieved.iter().map(|r|
             serde_json::json!({"path":r.path,"start_line":r.start_line,"end_line":r.end_line})).collect());
         crate::telemetry::record(serde_json::json!({"kind":"review.context","revision":job.head_sha,"sources":sources}))?;
-        let model = ReviewModel::new(&host.model_region, &host.model_id, host.model_max_output_tokens).await?.with_review_cache(host);
+        let hosted_model;
+        let model = match source {
+            ReviewSource::Mounted(model) => model,
+            ReviewSource::GitHub(_) => {
+                hosted_model = ReviewModel::new(&host.model_region, &host.model_id, host.model_max_output_tokens).await?.with_review_cache(host);
+                &hosted_model
+            }
+        };
         let contextual_documents = scoped.as_ref().map_or(0, |c| c.documents.len());
         if let Some(c) = &scoped {
             diff.files.retain(|f| !c.documents.contains(&f.path));
             crate::telemetry::record(serde_json::json!({"kind":"review.pr_index","document_paths":contextual_documents,"primary_paths":diff.files.len()}))?;
         }
-        let mut report = crate::review_batches::run_with_context(&model, host, job, &snapshot.title, &snapshot.body, &diff, &retrieved, &target, &base, scoped.as_ref(), Some(&crate::review_batches::priority::PinnedHead {dir:&repo_dir,token:&token,policy:policy.as_ref()})).await?;
+        let mut report = crate::review_batches::run_with_context(model, host, job, &snapshot.title, &snapshot.body, &diff, &retrieved, &target, &base, scoped.as_ref(), Some(&crate::review_batches::priority::PinnedHead {dir: repo_dir, token, policy: policy.as_ref()})).await?;
         if contextual_documents > 0 {
             report.presentation_notes.push(crate::review_locale::fill(&report.locale.labels().documents, &[("count", &contextual_documents.to_string())]));
         }
@@ -275,7 +321,6 @@ pub async fn run(
         report.run.review_notes = job.review_notes.clone();
         crate::render::attach_with_direction(&mut report, host.diagram_direction);
         crate::telemetry::record(serde_json::json!({"kind":"report.ready"}))?;
-        publish(&gh, job, &report).await;
         return Ok(report);
     }
 
@@ -308,7 +353,7 @@ pub async fn run(
     retrieval_host.retrieval.content_bytes = crate::retrieval::review::available_bytes(
         host.retrieval.content_bytes, limit, system.len() + without_context.len() + 4096,
     );
-    let retrieved = match retrieve(&retrieval_host, job, &diff, &target, &repo_dir, &token, policy.as_ref())
+    let retrieved = match retrieve(&retrieval_host, job, &diff, &target, repo_dir, token, policy.as_ref())
         .await
     {
         Ok((r, _)) => r,
@@ -372,7 +417,7 @@ pub async fn run(
         }
         report.presentation_notes.push(crate::review_locale::fill(&report.locale.labels().limited, &[("reviewed", &diff.files.len().to_string()), ("total", &original_files.to_string())]));
     }
-    crate::review_batches::priority::verify_single(&model, host, job, &mut report, &diff, &retrieved, reserved, Some((&snapshot.title, &snapshot.body)), Some(&crate::review_batches::priority::PinnedHead {dir:&repo_dir,token:&token,policy:policy.as_ref()})).await?;
+    crate::review_batches::priority::verify_single(&model, host, job, &mut report, &diff, &retrieved, reserved, Some((&snapshot.title, &snapshot.body)), Some(&crate::review_batches::priority::PinnedHead {dir: repo_dir, token, policy: policy.as_ref()})).await?;
     report.resolved_findings = resolutions;
     report.run.review_notes = job.review_notes.clone();
     crate::render::attach_with_direction(&mut report, host.diagram_direction);
@@ -380,7 +425,6 @@ pub async fn run(
     // Prompt provenance and the complete input are retained in the private
     // model-context capture, separate from the public report.
 
-    publish(&gh, job, &report).await;
     Ok(report)
 }
 

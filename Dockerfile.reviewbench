@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1
+# Compile natively on the builder, including when targeting amd64 on Apple Silicon.
+FROM --platform=$BUILDPLATFORM rust:1.100.0-bookworm AS build
+ARG TARGETARCH
+ARG BUILDARCH
+RUN test "$TARGETARCH" = amd64 && apt-get update \
+    && apt-get install -y --no-install-recommends cmake clang \
+    && if [ "$BUILDARCH" != amd64 ]; then \
+        apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu g++-x86-64-linux-gnu libc6-dev-amd64-cross \
+        && rustup target add x86_64-unknown-linux-gnu; \
+    fi
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY examples ./examples
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+    CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+    CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++ \
+    AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar
+RUN --mount=type=cache,id=rb-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=rb-target,target=/build/target,sharing=locked \
+    cargo build --release --locked --target x86_64-unknown-linux-gnu \
+    && cp target/x86_64-unknown-linux-gnu/release/inkspect-engine /usr/local/bin/inkspect-engine
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /usr/local/bin/inkspect-engine /usr/local/bin/inkspect-engine
+WORKDIR /work
+ENTRYPOINT ["inkspect-engine", "reviewbench"]

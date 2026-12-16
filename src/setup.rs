@@ -20,7 +20,7 @@ pub enum Provider {
     Google,
 }
 impl Provider {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Bedrock => "bedrock",
             Self::Openai => "openai",

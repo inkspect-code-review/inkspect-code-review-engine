@@ -389,7 +389,7 @@ fn alignment_label<'a>(level: &str, labels: &'a Labels) -> &'a str {
     }
 }
 
-fn severity_label(s: Severity) -> &'static str {
+pub(crate) fn severity_label(s: Severity) -> &'static str {
     match s {
         Severity::Critical => "P0",
         Severity::High => "P1",

@@ -1387,7 +1387,7 @@ dependencies = [
 
 [[package]]
 name = "inkspect-engine"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -1404,6 +1404,7 @@ dependencies = [
  "rsa",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.11.1",
  "tar",
  "tempfile",
