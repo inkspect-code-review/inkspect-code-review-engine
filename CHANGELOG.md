@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.16](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.15...v0.3.16) — 2026-12-16
+
+- 2026-12-16 — Bump the patch version for the review worker release. The Rust engine retains the review behavior of v0.3.15.
+
 ## [0.3.15](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.14...v0.3.15) — 2026-12-15
 
 - 2026-12-15 — Run Agentic discovery, semantic retrieval and independent verification on follow-up reviews. Preserve mapped diagnoses and validate resolution anchors. Group related files when splitting oversized requests.
