@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.18](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.17...v0.3.18) — 2026-12-16
+
+- 2026-12-16 — Bump the patch version for the review worker release. The Rust engine retains the review behavior of v0.3.17.
+
 ## [0.3.17](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.16...v0.3.17) — 2026-12-16
 
 - 2026-12-14 — Add the ReviewBench Docker image and CLI adapter for full Agentic PR reviews from mounted Git objects. Support trusted indexed hosts and include final P0–P3 severity in finding messages. Test source lookup, independent verification, PR identity checks and findings export. Document local validation and portal setup.
