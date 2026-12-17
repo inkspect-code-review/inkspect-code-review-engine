@@ -62,9 +62,11 @@ impl Ledger {
         if size as u64 > host.model_input_allowance || size > host.model_max_request_bytes {
             return Err(budget_error());
         }
-        let price = &config.pricing;
-        let maximum = [&price.standard, &price.long]
-            .into_iter()
+        // The broker can change routes after admission. Bound hard reservations
+        // by the most expensive available route until the receipt arrives.
+        let maximum = config
+            .tariffs()
+            .flat_map(|price| [&price.standard, &price.long])
             .map(|r| {
                 size as u128 * u128::from(r.input.max(r.read).max(r.write))
                     + output_tokens as u128 * u128::from(r.output)
@@ -111,9 +113,13 @@ pub(super) async fn verify(
     if config.pricing.model != config.model_id
         || config.model_id.is_empty()
         || config.region.is_empty()
-        || [&config.pricing.standard, &config.pricing.long]
-            .iter()
-            .any(|r| r.input == 0 || r.output == 0)
+        || config.receipt_pricing.keys().any(String::is_empty)
+        || config.tariffs().any(|price| {
+            price.model.is_empty()
+                || [&price.standard, &price.long]
+                    .iter()
+                    .any(|r| r.input == 0 || r.output == 0)
+        })
     {
         return Err(err(Code::QueueInvalid, "invalid verification profile"));
     }

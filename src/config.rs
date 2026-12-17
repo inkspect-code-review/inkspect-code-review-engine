@@ -52,8 +52,27 @@ pub struct AgenticVerifier {
     pub model_id: String,
     pub region: String,
     pub pricing: crate::review_focus::Pricing,
+    /// Alternate routes identified by the local broker's request ID tags.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub receipt_pricing: std::collections::BTreeMap<String, crate::review_focus::Pricing>,
     /// Stop starting calls after this much verifier spend across the entire PR.
     pub start_nano_usd: u64,
+}
+
+impl AgenticVerifier {
+    pub(crate) fn pricing_for(&self, request_id: Option<&str>) -> &crate::review_focus::Pricing {
+        let Some(id) = request_id else { return &self.pricing };
+        // A broker can tag a route and a model. Prefer the most specific
+        // complete tag, leaving ordinary untagged receipts on the default.
+        id.rmatch_indices(':')
+            .filter(|(at, _)| *at > 0 && *at + 1 < id.len())
+            .find_map(|(at, _)| self.receipt_pricing.get(&id[..at]))
+            .unwrap_or(&self.pricing)
+    }
+
+    pub(crate) fn tariffs(&self) -> impl Iterator<Item = &crate::review_focus::Pricing> {
+        std::iter::once(&self.pricing).chain(self.receipt_pricing.values())
+    }
 }
 
 /// Operator-owned configuration. Loaded once at startup from a trusted file

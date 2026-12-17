@@ -17,6 +17,7 @@ fn profile() -> AgenticVerifier {
         model_id: "verifier".into(),
         region: "test".into(),
         start_nano_usd: 1000,
+        receipt_pricing: Default::default(),
         pricing: Pricing {
             model: "verifier".into(),
             standard: rates.clone(),
@@ -772,6 +773,24 @@ async fn managed_review_omits_output_limit_but_hard_budget_reserves_operator_lim
             "review.verifier_output_truncated"
         );
     }
+}
+
+#[test]
+fn hard_reservation_covers_the_most_expensive_route_before_dispatch() {
+    let mut setup = Setup::new();
+    setup.host.budget_nano_usd = 1000;
+    setup.host.model_input_allowance = 100;
+    setup.host.model_max_request_bytes = 100;
+    setup.host.model_max_output_tokens = 10;
+    let mut limits = RequestLimits::new(None, &setup.host);
+    let mut config = profile();
+    let mut extra = config.pricing.clone();
+    extra.long.output = 80;
+    config.receipt_pricing.insert("alternate".into(), extra);
+    let ledger = Ledger::default();
+    ledger.reserve(&config, &mut limits, 10, 10).unwrap();
+    assert_eq!(limits.remaining, 150);
+    assert!(ledger.reserve(&config, &mut limits, 10, 10).is_err());
 }
 
 #[tokio::test]

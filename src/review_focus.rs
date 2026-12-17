@@ -73,7 +73,8 @@ fn measured(reader: impl BufRead, host: &HostConfig, model: &str) -> Option<u128
                 let input = v["input_tokens"].as_u64()?;
                 let output = v["output_tokens"].as_u64()?;
                 let pricing = match v["measurement_source"].as_str() {
-                    Some("bedrock_responses") => Some(&host.agentic_verifier.as_ref()?.pricing),
+                    Some("bedrock_responses") => Some(host.agentic_verifier.as_ref()?
+                        .pricing_for(v["request_id"].as_str())),
                     Some("bedrock_converse") => host.focus_pricing.as_ref().filter(|p| p.model == model),
                     _ => None,
                 };
@@ -665,6 +666,30 @@ mod tests {
             refs.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
             vec!["pkg/fixtures/Trial.swift"]
         );
+    }
+
+    #[test]
+    fn verification_replay_prices_each_receipt_in_a_mixed_session() {
+        let mut host: HostConfig =
+            serde_json::from_str(include_str!("../examples/host.example.json")).unwrap();
+        let base = json!({"input":2,"output":4,"read":1,"write":3});
+        let long = json!({"input":4,"output":8,"read":2,"write":6});
+        host.agentic_verifier = Some(serde_json::from_value(json!({
+            "model_id":"base","region":"test","start_nano_usd":100,
+            "pricing":{"model":"base","standard":base,"long_after":100,"long":base},
+            "receipt_pricing":{"route:large":{"model":"large","standard":base,"long_after":9,"long":long}}
+        })).unwrap());
+        let mut journal = String::new();
+        for (id, tag) in ["native", "route:large:abc", "route:larger:def"].iter().enumerate() {
+            journal.push_str(&format!("{}\n", json!({"kind":"model.started","id":id})));
+            let usage = json!({"kind":"model.usage","id":id,"request_id":tag,"input_tokens":10,
+                "output_tokens":2,"cached_input_tokens":1,"cache_write_input_tokens":1,
+                "measurement_source":"bedrock_responses"});
+            journal.push_str(&format!("{usage}\n"));
+        }
+        let total = measured(journal.as_bytes(), &host, &host.model_id);
+        assert_eq!(total, Some(28 + 56 + 28));
+        assert!(!can_start(total, 100));
     }
 
     #[test]

@@ -366,6 +366,14 @@ Older runners accept 16 parallel requests. New runners can advertise a
 larger batch within the 64-tool session limit.
 No candidates means no CLI process.
 
+The verifier checks cumulative spend against `start_nano_usd` before each
+new call. A local broker that switches models can set `receipt_pricing` on
+the verifier profile. Each key is a request ID tag and each value uses
+the same format as `pricing`. For example, a receipt ID of `route:large:123`
+uses the `route:large` entry in preference to `route`. Unmatched receipts use
+the default profile. Hard budget reservations cover the most expensive
+configured route until the broker returns a receipt.
+
 For each candidate, the model can confirm the finding, reject it as a false
 positive or leave it uncertain. The engine checks that the returned IDs and
 verdicts match the complete candidate list and the metered response. Each

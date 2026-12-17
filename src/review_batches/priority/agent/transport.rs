@@ -3,7 +3,6 @@
 use crate::{
     config::AgenticVerifier,
     error::{err, Code, Result},
-    review_focus::Pricing,
     telemetry,
 };
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
@@ -23,9 +22,7 @@ pub(super) struct Transport {
     url: String,
     cli_url: String,
     authorization: HeaderValue,
-    model: String,
-    region: String,
-    pricing: Pricing,
+    config: AgenticVerifier,
 }
 
 impl Transport {
@@ -67,14 +64,12 @@ impl Transport {
             url: format!("http://127.0.0.1:{port}/openai/v1/responses"),
             cli_url: format!("http://127.0.0.1:{port}/verifier/claude-code"),
             authorization,
-            model: config.model_id.clone(),
-            region: config.region.clone(),
-            pricing: config.pricing.clone(),
+            config: config.clone(),
         })
     }
 
     fn expected(&self, value: &Value) -> bool {
-        value["model"] == self.model && value["reasoning"]["effort"] == "high"
+        value["model"] == self.config.model_id && value["reasoning"]["effort"] == "high"
     }
 
     /// The local broker owns the isolated CLI process. This exchange is
@@ -146,7 +141,7 @@ impl Transport {
         let id = telemetry::next_id();
         let mut receipt = json!({
             "kind":"model.started", "id":id, "phase":"priority_verification",
-            "model":self.model, "region":self.region, "measurement_source":"bedrock_responses",
+            "model":self.config.model_id, "region":self.config.region, "measurement_source":"bedrock_responses",
         });
         record(receipt.clone())?;
         let timed_out = || err(Code::Model, "verification request timed out");
@@ -194,7 +189,9 @@ impl Transport {
             receipt["cache_write_input_tokens"] = json!(write);
             receipt["uncached_input_tokens"] = json!(input - read - write);
             record(receipt)?;
-            self.pricing.cost(input, output, read, write)
+            self.config
+                .pricing_for(request_id)
+                .cost(input, output, read, write)
         } else {
             None
         };
@@ -264,7 +261,7 @@ fn usage(value: &Value) -> Option<(u64, u64, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review_focus::TokenRates;
+    use crate::review_focus::{Pricing, TokenRates};
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
@@ -280,6 +277,7 @@ mod tests {
         AgenticVerifier {
             model_id: "test-model".into(),
             region: "test-region".into(),
+            receipt_pricing: Default::default(),
             pricing: Pricing {
                 model: "test-model".into(),
                 standard: rates.clone(),
@@ -417,9 +415,14 @@ mod tests {
     async fn paid_turns_are_metered_before_accepting_the_verdict() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let client = Transport::connect(&config(), &url, "local-token").unwrap();
+        let mut profile = config();
+        let mut alternate = profile.pricing.clone();
+        alternate.model = "other-route".into();
+        alternate.standard = TokenRates { input: 2, output: 4, read: 1, write: 3 };
+        profile.receipt_pricing.insert("alternate".into(), alternate);
+        let client = Transport::connect(&profile, &url, "local-token").unwrap();
         let server = std::thread::spawn(move || {
-            for i in 0..5 {
+            for i in 0..6 {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -457,16 +460,16 @@ mod tests {
                     }
                     _ => (),
                 }
-                let header = if i == 0 {
-                    "x-amzn-requestid: native-id\r\n"
-                } else {
-                    ""
+                let header = match i {
+                    0 => "x-amzn-requestid: native-id\r\n",
+                    4 | 5 => "x-amzn-requestid: alternate:turn-id\r\n",
+                    _ => "",
                 };
                 let text = value.to_string();
                 write!(socket, "HTTP/1.1 200 OK\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
             }
         });
-        for i in 0..5 {
+        for i in 0..6 {
             let mut events = Vec::new();
             let request =
                 json!({"model":"test-model","reasoning":{"effort":"high"},"input":"private-input"});
@@ -476,11 +479,13 @@ mod tests {
                     Ok(())
                 })
                 .await;
-            if i == 4 {
-                let (cutoff, charged) = result.unwrap();
-                assert_eq!(cutoff["status"], "incomplete");
-                assert!(cutoff.get("output").is_none());
-                assert_eq!(charged, 30 * 3 + 15 * 10 + 60 + 10 * 5);
+            if i >= 4 {
+                let (reply, charged) = result.unwrap();
+                if i == 4 {
+                    assert_eq!(reply["status"], "incomplete");
+                    assert!(reply.get("output").is_none());
+                }
+                assert_eq!(charged, 30 * 2 + 15 * 4 + 60 + 10 * 3);
             } else if i == 0 {
                 assert_eq!(result.unwrap().1, 30 * 3 + 15 * 10 + 60 + 10 * 5);
             } else {
@@ -495,7 +500,11 @@ mod tests {
             assert_eq!(usage["measurement_source"], "bedrock_responses");
             assert_eq!(
                 usage["request_id"],
-                if i == 0 { "native-id" } else { "resp_id" }
+                match i {
+                    0 => "native-id",
+                    4 | 5 => "alternate:turn-id",
+                    _ => "resp_id",
+                }
             );
             assert_eq!(usage["uncached_input_tokens"], 30);
             let journal = serde_json::to_string(&events).unwrap();
