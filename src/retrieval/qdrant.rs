@@ -65,6 +65,11 @@ impl Qdrant {
     #[cfg(test)]
     pub(super) fn disposable() -> Self {
         let endpoint=std::env::var("INKSPECT_TEST_QDRANT_URL").unwrap();
+        Self::test_server(endpoint)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_server(endpoint: String) -> Self {
         assert!(endpoint.starts_with("http://127.0.0.1:"));
         Self {endpoint,api_key:None,client:reqwest::Client::new()}
     }

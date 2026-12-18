@@ -145,6 +145,66 @@ impl Index {
         self.manifest.is_some()
     }
 
+    // A reused chunk need not have a local blob. Ask for point IDs only:
+    // the manifest supplies paths, and the caller must read the pinned tree
+    // and match the literal again before issuing any source IDs.
+    pub(crate) async fn literal_paths(
+        &self,
+        job: &ReviewJob,
+        query: &str,
+        limit: usize,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>> {
+        let Some(files) = self
+            .manifest
+            .as_ref()
+            .filter(|m| m.revision.as_ref() == Some(&job.target_revision()))
+            .and_then(|m| m.files.as_ref())
+        else {
+            return Ok(Vec::new());
+        };
+        let mut points = files
+            .iter()
+            .filter(|(path, file)| !file.points.is_empty() && include(path))
+            .flat_map(|(path, file)| file.points.values().map(move |id| (id.as_str(), path)));
+        let mut paths = std::collections::BTreeSet::new();
+        let route = format!("/collections/{}/points/scroll", self.schema.collection());
+        // Bound both the filter size and total work for common terms in
+        // large repositories. A partial lookup never proves absence.
+        for _ in 0..4 {
+            let batch: HashMap<_, _> = points.by_ref().take(8192).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let body = json!({
+                "limit": 24, "with_payload": false, "with_vector": false,
+                "filter": {"must": [
+                    {"has_id": batch.keys().collect::<Vec<_>>()},
+                    {"key":"kind","match":{"value":"chunk"}},
+                    {"key":"namespace.tenant","match":{"value":self.namespace.tenant}},
+                    {"key":"namespace.repository","match":{"value":self.namespace.repository}},
+                    {"key":"embedding_schema.model","match":{"value":self.schema.model}},
+                    {"key":"embedding_schema.version","match":{"value":self.schema.version}},
+                    {"key":"embedding_schema.dimensions","match":{"value":self.schema.dimensions}},
+                    {"key":"content","match":{"text":query}}
+                ]}
+            });
+            let result = self.db.post(&route, &body).await?;
+            let rows = result["points"]
+                .as_array()
+                .filter(|v| v.len() <= 24)
+                .ok_or_else(invalid)?;
+            for row in rows {
+                let id = row["id"].as_str().ok_or_else(invalid)?;
+                paths.insert(*batch.get(id).ok_or_else(invalid)?);
+            }
+            if paths.len() >= limit {
+                break;
+            }
+        }
+        Ok(paths.into_iter().take(limit).cloned().collect())
+    }
+
     pub async fn search(
         &self,
         query: &str,
@@ -295,6 +355,65 @@ impl Index {
 mod tests {
     use super::*;
     struct Fake;
+    impl Index {
+        pub(crate) async fn literal_fixture(
+            dir: &std::path::Path,
+            job: &ReviewJob,
+            stub: Option<std::net::SocketAddr>,
+        ) -> Self {
+            let schema = Schema::cohere(3);
+            let revision = job.target_revision();
+            let (db, snapshot) = if let Some(address) = stub {
+                let mut files = BTreeMap::new();
+                for (path, blob) in indexer::list_blobs(dir, &job.head_sha, "").await.unwrap() {
+                    let mut file = crate::retrieval::qdrant::IndexedFile {
+                        blob,
+                        text: true,
+                        ..Default::default()
+                    };
+                    file.points.insert("key".into(), path.clone());
+                    files.insert(path, file);
+                }
+                (
+                    Qdrant::test_server(format!("http://{address}")),
+                    Manifest {
+                        files: Some(files),
+                        revision: Some(revision.clone()),
+                        ..Default::default()
+                    },
+                )
+            } else {
+                let db = Qdrant::disposable();
+                let snapshot = indexer::review_snapshot(
+                    dir,
+                    &revision,
+                    &schema,
+                    &Fake,
+                    &db,
+                    "",
+                    None,
+                    &mut crate::index_progress::IndexProgress::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+                (db, snapshot)
+            };
+            Self {
+                manifest: Some(snapshot),
+                namespace: Namespace::for_revision(&revision),
+                schema,
+                route: String::new(),
+                fragments: BTreeMap::new(),
+                db,
+                provider: Bedrock::new("us-east-1", "mock", "us-east-1", "mock", 3, false)
+                    .await
+                    .unwrap(),
+                candidates: 0,
+            }
+        }
+    }
     impl DocumentVectors for Fake {
         async fn documents(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
             Ok(vec![vec![1.0, 0., 0.]; inputs.len()])

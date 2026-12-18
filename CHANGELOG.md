@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.23](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.22...v0.3.23) — 2026-12-18
+
+- 2026-12-18 — Find matching files missing from partial clones using the review's index, then verify the source at the reviewed commit. Added regression tests for unchanged renderers, stale indexes and unrelated matches.
+
 ## [0.3.22](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.21...v0.3.22) — 2026-12-17
 
 - 2026-12-17 — Price each verification call using the model route recorded by the local broker. Apply the same rates when reading usage history and cover the most expensive configured route when reserving a hard budget. Document receipt tags and test mixed routes, cache usage and long inputs.

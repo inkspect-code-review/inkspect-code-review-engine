@@ -137,8 +137,22 @@ pub(super) fn literals(terms: &[String]) -> Vec<&str> {
 }
 
 impl Lookup {
+    #[cfg(test)]
+    pub(in crate::review_batches) fn partial_inventory(mut paths: Vec<String>) -> Self {
+        paths.sort_unstable();
+        let lookup = Self::default();
+        lookup.paths.set((paths, true)).unwrap();
+        lookup
+    }
+
     pub(in crate::review_batches) fn partial(&self) -> bool {
         self.paths.get().is_some_and(|(_, partial)| *partial)
+    }
+
+    pub(in crate::review_batches) fn searched_locally(&self, path: &str) -> bool {
+        self.paths.get().is_some_and(|(paths, _)| {
+            paths.binary_search_by(|p| p.as_str().cmp(path)).is_ok()
+        })
     }
 
     pub(in crate::review_batches) async fn paths_for(
@@ -181,6 +195,7 @@ impl Lookup {
                         }
                     }
                     if skipped > 0 {
+                        paths.sort_unstable();
                         crate::telemetry::record(serde_json::json!({"kind":"review.partial_lookup","available":paths.len(),"skipped":skipped}))?;
                     }
                     Ok::<_, crate::error::EngineError>((paths, skipped > 0))

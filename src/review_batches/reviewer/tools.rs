@@ -578,6 +578,7 @@ impl Repository<'_> {
     }
 
     async fn search(&mut self, tool: &Tool, query: &str, ledger: &mut Ledger, limit: usize) -> Value {
+        const MAX_READS: usize = 6;
         let tests = matches!(tool, Tool::ReadTests { .. });
         let symbol = matches!(tool, Tool::FindReferences { .. });
         let related_only = matches!(tool, Tool::RelatedCode { .. });
@@ -598,23 +599,44 @@ impl Repository<'_> {
                     .filter(|s| allowed(&s.path) && s.content.contains(query))
                     .map(|s| s.path.clone())
                     .collect();
-                match self.lookup.paths_for(head, &self.job.head_sha, query).await {
+                let local = self.lookup.paths_for(head, &self.job.head_sha, query).await;
+                let grep_ok = local.is_ok();
+                match local {
                     Ok(found) => {
                         partial = self.lookup.partial();
                         paths.extend(found.get().into_iter().flatten().filter(|p| allowed(p)).cloned());
                     }
                     Err(_) => partial = true,
                 }
+                paths.retain(|p| !self.opened.contains_key(p));
                 // A lazy read can make a large blob available after the
                 // lookup inventory was built. Reopen it only when needed.
                 if partial {
                     paths.extend(self.opened_large.iter().filter(|p| allowed(p)).cloned());
+                    // Even a local hit may be just the consumer. Fill unused
+                    // read slots with producers absent from the grep inventory.
+                    let slots = MAX_READS.saturating_sub(paths.len());
+                    if let Some(index) = self.index.filter(|i| i.has_repository() && slots > 0) {
+                        let lookup = index.literal_paths(self.job, query, slots, |p| {
+                            (!grep_ok || !self.lookup.searched_locally(p))
+                                && !self.opened.contains_key(p)
+                                && !paths.contains(p)
+                                && allowed(p)
+                        });
+                        let found = tokio::time::timeout(std::time::Duration::from_secs(3), lookup)
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                        let _ = crate::telemetry::record(json!({
+                            "kind":"review.literal_lookup", "available":found.is_some(),
+                            "paths":found.as_ref().map_or(0, Vec::len)
+                        }));
+                        paths.extend(found.into_iter().flatten());
+                    }
                 }
-                let mut paths: Vec<_> = paths.into_iter()
-                    .filter(|p| !self.opened.contains_key(p))
-                    .collect();
+                let mut paths: Vec<_> = paths.into_iter().collect();
                 paths.sort_by_key(|p| !self.diff.files.iter().any(|f| f.path == *p));
-                for path in paths.into_iter().take(6) {
+                for path in paths.into_iter().take(MAX_READS) {
                     if let Some(text) = self.blob(&path, false).await {
                         if text.len() as u64 <= indexer::MAX_FILE_BYTES {
                             files.insert(path, text);
@@ -829,3 +851,6 @@ mod tests {
 
 #[cfg(test)]
 mod large_file_tests;
+
+#[cfg(test)]
+mod partial_clone_tests;

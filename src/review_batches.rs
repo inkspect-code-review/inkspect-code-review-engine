@@ -1572,7 +1572,7 @@ mod tests {
         assert_eq!(malformed.findings.len(), 1);
     }
 
-    fn read_request(stream: &std::net::TcpStream) -> (String, Value) {
+    pub(super) fn read_request(stream: &std::net::TcpStream) -> (String, Value) {
         let mut reader = BufReader::new(stream);
         let mut request = String::new();
         reader.read_line(&mut request).unwrap();
