@@ -35,8 +35,14 @@ struct Match {
     evidence: Vec<String>,
 }
 
+// Only use on admitted diff fragments or verified index hits. Unknown
+// formats reach these sets only after content-based classification.
+fn implementation(path: &str) -> bool {
+    chat::implementation(path) || (!indexer::eligible(path) && indexer::candidate(path))
+}
+
 fn verified_implementation(value: &Value) -> bool {
-    value["source"] == "repository_head" && value["path"].as_str().is_some_and(chat::implementation)
+    value["source"] == "repository_head" && value["path"].as_str().is_some_and(implementation)
 }
 
 impl Match {
@@ -245,14 +251,19 @@ fn collect(
     context: &mut Context,
     job: &ReviewJob,
     limit: usize,
+    manifest: Option<&Manifest>,
 ) -> Result<Vec<Part>> {
+    let current = manifest.filter(|m| m.revision.as_ref() == Some(&job.target_revision()))
+        .and_then(|m| m.files.as_ref());
     let mut parts = Vec::new();
     let mut bytes = 0usize;
     for file in files {
         if file.unknown
             || file.edits.is_empty()
-            || !indexer::eligible(&file.path)
-            || (!file.base_path.is_empty() && !indexer::eligible(&file.base_path))
+            || !indexer::candidate(&file.path)
+            || (!indexer::eligible(&file.path) && !current.and_then(|m| m.get(&file.path))
+                .map_or_else(|| indexer::accepts(&file.path, &file.hunk_text), |f| f.text))
+            || (!file.base_path.is_empty() && !indexer::candidate(&file.base_path))
             || indexer::contains_secret(&file.hunk_text)
         {
             continue;
@@ -337,8 +348,8 @@ pub async fn retrieve(
         GoJson::s(rand::random::<u128>().to_string()),
     ]));
     let mut context = Context::new(p.config);
-    let parts = collect(files, &scope, &mut context, job, limit)?;
-    if !parts.iter().any(|v| chat::implementation(&v.file.path)) {
+    let parts = collect(files, &scope, &mut context, job, limit, manifest)?;
+    if !parts.iter().any(|v| implementation(&v.file.path)) {
         return Ok(None);
     }
     let route = format!("/collections/{}_review", p.schema.collection());
@@ -412,7 +423,7 @@ async fn match_parts(
         let vectors = page.vectors;
         let mut points = Vec::with_capacity(batch.len());
         for (part, vector) in batch.iter().zip(vectors) {
-            if chat::implementation(&part.file.path) {
+            if implementation(&part.file.path) {
                 code_vectors.write(std::slice::from_ref(&vector))?;
             }
             points.push(json!({"id":part.id,"vector":vector,
@@ -430,7 +441,7 @@ async fn match_parts(
     totals.record()?;
     let by_id: HashMap<_, _> = parts.iter().map(|v| (v.id.as_str(), v)).collect();
     let mut verified = HashMap::new();
-    let code_parts = parts.iter().filter(|p| chat::implementation(&p.file.path));
+    let code_parts = parts.iter().filter(|p| implementation(&p.file.path));
     let code_count = code_parts.clone().count();
     let query_limit = p.config.queries.min(code_count);
     for (n, (part, document_vector)) in code_parts.zip(code_vectors.records()?).enumerate() {
@@ -503,7 +514,7 @@ async fn match_parts(
                     && c.end_line < edit.target_start.saturating_add(edit.target_lines);
                 if already_in_hunk
                     || p.ignore.is_some_and(|i| i.excluded(&c.path))
-                    || !indexer::eligible(&c.path)
+                    || !indexer::candidate(&c.path)
                     || !seen.insert(c.key.clone())
                 {
                     continue;
@@ -678,10 +689,25 @@ mod tests {
     }
 
     #[test]
+    fn small_edits_in_new_languages_use_only_the_pinned_classification() {
+        let job: ReviewJob = serde_json::from_str(include_str!("../../examples/job.example.json")).unwrap();
+        let changed = [file("x.oddlang", "return 2;")];
+        let mut manifest = Manifest {revision: Some(job.target_revision()), ..Default::default()};
+        manifest.files = Some([("x.oddlang".into(), crate::retrieval::qdrant::IndexedFile {
+            text: true, ..Default::default()
+        })].into_iter().collect());
+        let parts = |m: &Manifest| collect(&changed, "test", &mut Context::default(), &job, 0, Some(m)).unwrap();
+        assert_eq!(parts(&manifest).len(), 1);
+        assert!(implementation("x.oddlang") && implementation("main.rt") && implementation("spec.antt"));
+        manifest.revision = None;
+        assert!(parts(&manifest).is_empty());
+    }
+
+    #[test]
     fn indexes_over_thirty_thousand_pr_fragments() {
         let job = serde_json::from_str(include_str!("../../examples/job.example.json")).unwrap();
         let files: Vec<_> = (0..30_001).map(|i| file(&format!("src/f{i}.rs"), "text")).collect();
-        let parts = collect(&files, "a", &mut Context::default(), &job, 0).unwrap();
+        let parts = collect(&files, "a", &mut Context::default(), &job, 0, None).unwrap();
         assert_eq!(parts.len(), files.len());
     }
 
@@ -717,7 +743,7 @@ mod tests {
             file("docs/validation/output.json", "{}"),
         ];
         let mut context = Context::default();
-        let parts = collect(&files, "a", &mut context, &job, 0).unwrap();
+        let parts = collect(&files, "a", &mut context, &job, 0, None).unwrap();
         assert_eq!(
             context.documents,
             HashSet::from([
@@ -726,6 +752,6 @@ mod tests {
             ])
         );
         assert!(parts.iter().any(|p| p.file.path == "docs/run.py" && !p.doc));
-        assert!(collect(&files, "b", &mut context, &job, 10).is_err());
+        assert!(collect(&files, "b", &mut context, &job, 10, None).is_err());
     }
 }

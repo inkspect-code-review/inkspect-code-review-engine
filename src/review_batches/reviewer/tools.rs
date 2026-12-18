@@ -106,7 +106,7 @@ fn valid_path(path: &str) -> bool {
         && !path.contains(['\\', ':'])
         && !path.chars().any(char::is_control)
         && path.split('/').all(|c| !matches!(c, "" | "." | ".."))
-        && indexer::eligible(path)
+        && indexer::candidate(path)
 }
 
 fn matches(text: &str, q: &str, symbol: bool) -> bool {
@@ -331,6 +331,14 @@ impl Repository<'_> {
         slot.as_ref()
     }
 
+    pub(super) async fn snapshot_blob(&mut self, path: &str, base: bool) -> Option<String> {
+        if !self.paths(base).await?.contains(path) { return None; }
+        let head = self.head?;
+        let sha = if base { &self.job.base_sha } else { &self.job.head_sha };
+        indexer::read_blob(head.dir, sha, path, head.token).await.ok()?
+            .filter(|text| text.len() <= 96_000 && indexer::accepts(path, text))
+    }
+
     async fn blob(&mut self, path: &str, base: bool) -> Option<String> {
         if !valid_path(path) || !self.paths(base).await?.contains(path) {
             return None;
@@ -500,11 +508,12 @@ impl Repository<'_> {
         use Tool::*;
         let query = match tool {
             ListFiles { query } if query.len() <= 128 => {
+                let changed: HashSet<_> = self.diff.files.iter().map(|f| f.path.as_str()).collect();
                 let paths: Vec<_> = self
                     .paths(false)
                     .await?
                     .iter()
-                    .filter(|p| p.contains(query))
+                    .filter(|p| p.contains(query) && (indexer::eligible(p) || changed.contains(p.as_str())))
                     .take(40)
                     .collect();
                 return Some(json!({"paths":paths,"limited":paths.len()==40}));
@@ -528,6 +537,7 @@ impl Repository<'_> {
                 return entry;
             }
             GetDiff { path, start } => {
+                if !indexer::eligible(path) { self.blob(path, false).await?; }
                 let f = self
                     .diff
                     .files

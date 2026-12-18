@@ -23,7 +23,7 @@ fn valid_path(path: &str) -> bool {
         && !path.contains([':', '\\'])
         && !path.chars().any(char::is_control)
         && path.split('/').all(|s| !matches!(s, "" | "." | ".."))
-        && indexer::eligible(path)
+        && indexer::candidate(path)
 }
 
 impl Request {

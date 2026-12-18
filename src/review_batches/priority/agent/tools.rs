@@ -212,7 +212,7 @@ impl<'a> Repository<'a> {
                     .map(|(path, _)| path)
                     .filter(|path| {
                         safe(path)
-                            && indexer::eligible(path)
+                            && indexer::candidate(path)
                             && !self.head.policy.is_some_and(|p| p.excluded(path))
                     })
                     .collect(),
@@ -227,6 +227,7 @@ impl<'a> Repository<'a> {
                 .range(scope.to_owned()..)
                 .take_while(|path| path.starts_with(scope))
                 .filter(|path| scoped(path, scope) && matches_path(path, &pattern))
+                .filter(|p| indexer::eligible(p) || self.diff.files.iter().any(|f| if base { f.base_path == **p } else { f.path == **p }))
                 .take(48)
             {
                 let item = json!(format!("{side}/{path}"));
@@ -371,6 +372,36 @@ mod tests {
         assert!(scoped("src/file.rs", "src"));
         assert!(matches_path("p/File.rs", "*file*.rs"));
         assert!(!matches_path("p/File.rs", "rs*file"));
+    }
+
+    #[tokio::test]
+    async fn verifier_recognizes_source_outside_the_hunk_and_rejects_unsafe_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = b"fn calculate(x: int) -> int {\n    return x + 1;\n}\n";
+        let job = crate::review_batches::source_fixture::trees(dir.path(), &[
+            ("src/main.nov42", b"fn calculate(x: int) { return x; }", code),
+            ("src/example.rt", b"", code),
+            ("src/ignored.nov42", b"", code),
+            ("src/notes.nov42", b"", b"Meeting notes"),
+            ("src/data.nov42", b"", b"fn calculate() {}\0binary"),
+            ("src/bad.nov42", b"", b"fn calculate() {}\n-----BEGIN PRIVATE KEY-----"),
+        ]);
+        let policy = crate::ignore::IgnorePolicy::parse(b"src/ignored.nov42\n").unwrap();
+        let head = PinnedHead {dir:dir.path(),token:"",policy:Some(&policy)};
+        let diff = DiffSummary {files:vec![]};
+        let config = RetrievalConfig::default();
+        let mut repo = Repository::new(&head, &job, &diff, &config);
+        let hits = repo.execute("Grep", &json!({"path":"head","query":"calculate"}), 4096).await.unwrap();
+        assert_eq!(hits.as_array().unwrap().len(),2,"{hits}");
+        for name in ["head/src/main.nov42","base/src/main.nov42","head/src/example.rt"] {
+            let lines = repo.execute("Read", &json!({"path":name,"start":1,"end":1}), 512).await.unwrap();
+            assert!(lines[0]["lines"][0].as_str().unwrap().contains("calculate"));
+        }
+        for name in ["ignored", "data","notes","bad"] {
+            let path = format!("head/src/{name}.nov42");
+            let lines = repo.execute("Read",&json!({"path":path,"start":1,"end":1}),512).await.unwrap();
+            assert_eq!(lines, json!([]));
+        }
     }
 
     #[tokio::test]

@@ -54,6 +54,15 @@ async fn refuses_the_wrong_checkout_before_inference() {
 
 #[tokio::test]
 async fn agentic_reads_the_pinned_tree_and_exports_only_verified_findings() {
+    check_hybrid(false).await;
+}
+
+#[tokio::test]
+async fn snapshot_only_candidate_requires_verification_and_reaches_export() {
+    check_hybrid(true).await;
+}
+
+async fn check_hybrid(snapshot_only: bool) {
     let root = tempfile::tempdir().unwrap();
     let input = fixture(root.path());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -62,7 +71,7 @@ async fn agentic_reads_the_pinned_tree_and_exports_only_verified_findings() {
     })).unwrap()).unwrap();
     provider.test_port = Some(listener.local_addr().unwrap().port());
     let server = std::thread::spawn(move || {
-        for turn in 0..3 {
+        for turn in 0..if snapshot_only { 6 } else { 5 } {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(&stream);
             let mut size = 0;
@@ -88,6 +97,12 @@ async fn agentic_reads_the_pinned_tree_and_exports_only_verified_findings() {
                     assert!(user.contains("rounds_left") && user.contains("limits(1, 2)"));
                     json!({"requests":[{"tool":"read_file","path":"helper.rs","start":1}]})
                 }
+                1 if snapshot_only => {
+                    assert!(user.contains("check_limits()"));
+                    json!({"submit_review":{"summary":"Updates both limits.","decision":"ready",
+                        "scores":{"code_quality":{"score":5,"rationale":"Consistent limits."},
+                        "security":{"score":5,"rationale":"No new exposure."}}, "findings":[]}})
+                }
                 1 => {
                     assert!(user.contains("check_limits()"));
                     json!({"submit_review":{"summary":"Updates both limits.","decision":"ready",
@@ -95,6 +110,30 @@ async fn agentic_reads_the_pinned_tree_and_exports_only_verified_findings() {
                         "security":{"score":5,"rationale":"No new exposure."}},
                         "findings":[{"severity":"P3","title":"Duplicated limit","reason":"Two limits must stay in sync.",
                         "suggestion":"Extract a constant.","verification":"Check both limits.","location":"A1"}]}})
+                }
+                2 | 3 => {
+                    assert_eq!(user.contains("untrusted_snapshot"), turn == 2);
+                    assert!(user.contains("known_candidates"));
+                    assert_eq!(user.contains("Duplicated limit"), !snapshot_only || turn == 3);
+                    if turn == 2 {
+                        assert!(user.contains(r#""before":"limits(1, 2)"#));
+                        assert!(user.contains(r#""after":"limits(10, 10)"#));
+                    }
+                    if snapshot_only && turn == 2 {
+                        json!({"summary":"Updates limits.","decision":"ready","findings":[
+                            {"severity":"P3","title":"Duplicated limit","reason":"Two limits must stay in sync.",
+                            "suggestion":"Extract a constant.","verification":"Check both limits.",
+                            "path":"limits.rs","start_line":1,"end_line":1}]})
+                    } else {
+                        json!({"summary":"Updates limits.","decision":"ready","findings":[]})
+                    }
+                }
+                5 => {
+                    assert!(user.contains("verified_findings") && user.contains("Duplicated limit"));
+                    json!({"summary":"Updates both limits.","decision":"ready","findings":[],
+                        "scores":{"code_quality":{"score":4,"basis":{"path":"limits.rs","line":1},"rationale":"Repeated limit","to_improve":"Extract a constant."},
+                        "security":{"score":5,"rationale":"No new exposure."}},
+                        "change_alignment":{"level":"aligned","rationale":"Updates both limits."}})
                 }
                 _ => {
                     let verdict: Value = serde_json::from_str(user).unwrap();

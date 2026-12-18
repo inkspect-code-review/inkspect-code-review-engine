@@ -28,6 +28,7 @@ P3 low: a real but limited defect, including a narrow compatibility discrepancy 
 
 // Keep discovery and verification consistent even without a semantic index.
 const CONTRACT_RULE: &str = r#"Trace the smallest observable effect from the supplied source. Stable, specified language and platform semantics can explain a local path without a separate repository test or specification. Examples include reading a snapshot versus subscribing to changes, a readiness callback that updates a flag without scheduling a redraw, and normal inline styles overriding normal author stylesheet rules. Identify the precise rule, reachable state and effect. For asynchronous paths, show a possible ordering and check recovery paths. Never infer absence from clipped code.
+Treat explicit preconditions and postconditions as source evidence. Check for an input satisfying every precondition on which the implementation violates its declared contract. A concrete contradiction establishes a contract defect even without an existing caller. Claim a runtime failure only if its reachability is separately established. Generated release notes are not evidence of intended behavior.
 Require independent evidence for version-specific behavior, browser policy, timing guarantees, library defaults, service responses and project requirements. Do not assume a fallback must provide the full experience. If the rule or environment is uncertain, seek evidence or leave the claim unconfirmed."#;
 
 /// Compare changed identifiers across the entire revision, including files in

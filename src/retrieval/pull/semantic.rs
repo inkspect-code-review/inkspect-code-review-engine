@@ -35,10 +35,10 @@ pub(crate) async fn prepare(
 ) -> Result<Context> {
     let namespace = Namespace::for_revision(&job.target_revision());
     let mut context = Context::new(cfg);
-    let mut parts = collect(files, "semantic", &mut context, job, limit)?;
+    let mut parts = collect(files, "semantic", &mut context, job, limit, manifest.as_ref())?;
     if !parts
         .iter()
-        .any(|part| chat::implementation(&part.file.path))
+        .any(|part| implementation(&part.file.path))
     {
         context.documents.clear();
         return Ok(context);
@@ -270,7 +270,7 @@ impl Index {
                 if c.computed_key() != c.key {
                     return Err(invalid());
                 }
-                if !indexer::eligible(&c.path)
+                if !indexer::candidate(&c.path)
                     || seen.is_some_and(|sources| {
                         sources.iter().any(|s| {
                             s.path == c.path
@@ -327,7 +327,7 @@ impl Index {
             super::super::review::validate_ranking(&ranked, texts.len())?;
             let mut ranked = ranked;
             if seen.is_some() {
-                ranked.sort_by_key(|&(i, _)| !chat::implementation(&hits[i].source.path));
+                ranked.sort_by_key(|&(i, _)| !implementation(&hits[i].source.path));
             }
             let mut seen = HashSet::new();
             for (i, score) in ranked {
@@ -449,11 +449,11 @@ mod tests {
             excerpt: "test".into(),
             hunk_text: "@@ -0,0 +1 @@\n+fn verify() {}\n".into(),
         });
-        let parts = collect(&files, "a", &mut Context::default(), &job, 0).unwrap();
+        let parts = collect(&files, "a", &mut Context::default(), &job, 0, None).unwrap();
         let first = cache::page(&db, &ns, &schema, "mock", &Fake, &route, &parts, now, false)
             .await
             .unwrap();
-        let next = collect(&files[..1], "b", &mut Context::default(), &job, 0).unwrap();
+        let next = collect(&files[..1], "b", &mut Context::default(), &job, 0, None).unwrap();
         let second = cache::page(&db, &ns, &schema, "mock", &Fake, &route, &next, now, true)
             .await
             .unwrap();

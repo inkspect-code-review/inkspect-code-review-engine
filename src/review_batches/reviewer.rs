@@ -1,5 +1,6 @@
 //! Opt-in PR review strategies. Both use the normal review input boundary,
 //! admission checks, pinned diff, rules, feedback and report schema.
+mod hybrid;
 mod tools;
 use super::{priority::PinnedHead, *};
 use crate::{
@@ -1283,6 +1284,9 @@ pub(super) async fn run(
         .map(|e| (e.id.clone(), e))
         .collect();
     let mut result = combine(reports)?;
+    let snapshot = if host.review_strategy == ReviewStrategy::Agentic {
+        hybrid::supplement(model, host, &prompt, &mut repo, limits, &mut result).await?
+    } else { hybrid::Discovery::default() };
     discard_conflicting_resolutions(&mut result, job);
     let used: HashSet<_> = result
         .findings
@@ -1330,10 +1334,12 @@ pub(super) async fn run(
                 priority::apply_agent(profile, host, job, &mut result, diff, limits, head).await?;
             } else {
                 let mut context = repo.cited_sources(&result, &host.retrieval, &mut limits.base_sources).await;
+                context.extend(snapshot.sources);
                 context.extend_from_slice(retrieved);
                 priority::apply(model, host, job, &mut result, diff, &context, scoped, limits, head).await?;
             }
         }
+        hybrid::consolidate(model, host, job, limits, &mut result, &snapshot.origins).await?;
         // Assess the visible edits even with a coverage gap, without
         // restoring discarded claims or retrying for a diagram alone.
         if result.scores.is_none() || part_count > 1 {

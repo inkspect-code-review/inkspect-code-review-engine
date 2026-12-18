@@ -134,7 +134,7 @@ pub(in crate::retrieval) async fn run_at(
         {
             break;
         }
-        if eligible(&path) && !policy.is_some_and(|p| p.excluded(&path)) {
+        if candidate(&path) && !policy.is_some_and(|p| p.excluded(&path)) {
             let file = if let Some(old) = prior
                 .as_ref()
                 .and_then(|m| m.files.as_ref())
@@ -145,7 +145,7 @@ pub(in crate::retrieval) async fn run_at(
                 progress.reused += old.points.len();
                 old.clone()
             } else {
-                let content = read_pinned_blob(repo, &blob, token).await?;
+                let content = read_pinned_blob(repo, &blob, token).await?.filter(|s| accepts(&path, s));
                 let chunks = content
                     .as_ref()
                     .map(|text| chunk_file(&path, text))

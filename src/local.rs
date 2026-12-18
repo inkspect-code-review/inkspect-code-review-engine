@@ -78,7 +78,7 @@ fn safe_path(path: &str) -> bool {
         && path
             .split('/')
             .all(|p| !p.is_empty() && p != ".." && !p.starts_with('.'))
-        && indexer::eligible(path)
+        && indexer::candidate(path)
 }
 fn walk(root: &Path, dir: &Path, paths: &mut BTreeSet<String>, visited: &mut usize) -> Result<()> {
     for item in std::fs::read_dir(dir).map_err(|_| failure("cannot read local directory"))? {
@@ -398,11 +398,27 @@ pub async fn snapshot(path: &Path, base: Option<&str>) -> Result<Snapshot> {
             skipped += 1;
             continue;
         }
-        let before = text(match &revision {
+        let inferred = !indexer::eligible(&path);
+        if inferred && full.metadata().is_ok_and(|m| m.len() > FILE_LIMIT as u64) {
+            skipped += 1;
+            continue;
+        }
+        let before = match &revision {
             Some(sha) => base_file(&root, sha, &path).await?,
             None => None,
-        })?;
-        let after = text(regular_file(&root, &path, FILE_LIMIT)?)?;
+        };
+        let after = regular_file(&root, &path, FILE_LIMIT)?;
+        // Unknown formats can include binary data. Never turn a rejected
+        // side into a synthetic addition or deletion of the other side.
+        if inferred && before.iter().chain(&after).any(|bytes| {
+            bytes.contains(&0) || std::str::from_utf8(bytes)
+                .map_or(true, |s| indexer::contains_secret(s) || !indexer::accepts(&path, s))
+        }) {
+            skipped += 1;
+            continue;
+        }
+        let before = text(before)?;
+        let after = text(after)?;
         if before == after {
             continue;
         }
@@ -626,6 +642,20 @@ mod tests {
         assert_eq!(r.run.model.provider, "none");
         assert!(!r.presentation.unwrap().markdown.contains("/dashboard?"));
     }
+    #[tokio::test]
+    async fn unfamiliar_suffix_uses_content_and_respects_exclusions() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "a.newlang", "fn demo(x: int) { return x; }");
+        write(d.path(), "b.newlang", "ordinary notes");
+        write(d.path(), "asset.unknown", &"x".repeat(FILE_LIMIT+1));
+        write(d.path(), "c.newlang", "fn demo() {}\0binary");
+        write(d.path(), "ignored.newlang", "fn demo() {}");
+        write(d.path(), ".inkspectignore", "ignored.newlang\n");
+        let files = snapshot(d.path(), None).await.unwrap().diff.files;
+        assert_eq!(files.len(),1);
+        assert_eq!(files[0].path,"a.newlang");
+    }
+
     #[tokio::test]
     async fn secrets_and_oversized_files_fail_before_provider() {
         let d = tempfile::tempdir().unwrap();

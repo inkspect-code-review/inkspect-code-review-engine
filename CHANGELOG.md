@@ -7,6 +7,11 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.24](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.23...v0.3.24) — 2026-12-18
+
+- 2026-12-18 — Recognize Rattle source and specification files. Inspect unfamiliar text formats for code during local review, indexing and pinned source lookup. Test small edits, ignored paths, binary content and sensitive files.
+- 2026-12-18 — Supplement eligible agentic PR reviews with bounded before-and-after snapshots and a separate diff pass. Verify proposals together, check explicit contracts and consolidate repeated diagnoses after verification. Test that a verified snapshot finding reaches the exported report.
+
 ## [0.3.23](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.22...v0.3.23) — 2026-12-18
 
 - 2026-12-18 — Find matching files missing from partial clones using the review's index, then verify the source at the reviewed commit. Added regression tests for unchanged renderers, stale indexes and unrelated matches.

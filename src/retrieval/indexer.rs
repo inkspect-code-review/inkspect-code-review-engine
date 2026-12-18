@@ -28,6 +28,8 @@ use crate::ignore::IgnorePolicy;
 use crate::index_progress::{IndexProgress, Scan};
 
 use super::scratch::ScratchRecords;
+mod source;
+pub(crate) use source::{accepts, candidate};
 pub mod slice;
 pub mod description;
 
@@ -78,7 +80,7 @@ async fn collect_snapshot(
     for (path, blob) in tree {
         progress.scan.processed += 1;
         let mut count = 0;
-        if eligible(&path) && !ignore.is_some_and(|policy| policy.excluded(&path)) {
+        if candidate(&path) && !ignore.is_some_and(|policy| policy.excluded(&path)) {
             if let Some(cached) = previous_files.and_then(|fs| fs.get(&path)).filter(|f| f.blob == blob) {
                 count = cached.points.len();
                 progress.reused += count;
@@ -87,7 +89,7 @@ async fn collect_snapshot(
             } else {
                 // A fetch error must leave the previous complete manifest active.
                 // Only cache an exclusion after successfully examining this object.
-                let content = read_pinned_blob(repo_dir, &blob, token).await?;
+                let content = read_pinned_blob(repo_dir, &blob, token).await?.filter(|s| accepts(&path, s));
                 let mut file = IndexedFile { blob, text: content.is_some(), ..Default::default() };
                 if let Some(content) = content {
                     let chunks = chunk_file(&path, &content);
@@ -285,17 +287,17 @@ pub async fn scan_repository(
     // 1. Discover eligible files and build chunks. Paths the repository's
     //    `.inkspectignore` excludes are never read or embedded.
     progress.stage("discovering", "Scanning repository files.".into());
-    let files = list_tree(repo_dir, head_sha, token).await?;
+    let files = list_blobs(repo_dir, head_sha, token).await?;
     progress.scan = Scan { measured: true, stage: "reading".into(), total: files.len(), ..Scan::default() };
     progress.stage("discovering", format!("Scanning files: {} found.", files.len()));
     progress.stage("reading", "Reading repository files.".into());
-    for path in files {
-        if !eligible(&path) || ignore.is_some_and(|policy| policy.excluded(&path)) {
+    for (path, _) in files {
+        if !candidate(&path) || ignore.is_some_and(|policy| policy.excluded(&path)) {
             count_file(&path, None, progress);
             continue;
         }
         let content = read_blob(repo_dir, head_sha, &path, token).await?;
-        count_file(&path, content.as_deref(), progress);
+        count_file(&path, content.as_deref().filter(|s| accepts(&path, s)), progress);
     }
     progress.scan.stage = "completed".into();
     progress.reading(true);
@@ -467,17 +469,6 @@ pub(crate) async fn list_blobs(repo_dir: &Path, sha: &str, token: &str) -> Resul
     Ok(entries)
 }
 
-/// List the file paths in the pinned tree (recursive). The tree itself is
-/// always present in a `blob:none` partial clone, so this needs no network.
-async fn list_tree(repo_dir: &Path, sha: &str, token: &str) -> Result<Vec<String>> {
-    let out = crate::git::index_git(repo_dir, &["ls-tree", "-r", "--name-only", sha], token).await?;
-    Ok(String::from_utf8_lossy(&out)
-        .lines()
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())
-        .collect())
-}
-
 /// Read a blob at the pinned commit; return None for binary/oversized/unreadable.
 ///
 /// Unlike the diff reader, indexing reads arbitrary repository files and the
@@ -494,7 +485,9 @@ async fn read_pinned_blob(repo_dir: &Path, spec: &str, token: &str) -> Result<Op
 }
 
 pub(crate) async fn review_blob(repo_dir: &Path, sha: &str, path: &str, token: &str) -> Result<Option<String>> {
-    Ok(checked_blob(repo_dir, &format!("{sha}:{path}"), token, MAX_REVIEW_BYTES).await.unwrap_or(None))
+    if !candidate(path) { return Ok(None); }
+    Ok(checked_blob(repo_dir, &format!("{sha}:{path}"), token, MAX_REVIEW_BYTES)
+        .await.unwrap_or(None).filter(|s| accepts(path, s)))
 }
 
 async fn checked_blob(repo_dir: &Path, spec: &str, token: &str, limit: u64) -> Result<Option<String>> {
@@ -550,10 +543,7 @@ pub(crate) fn matching_windows<'a>(text: &'a str, query: &str) -> Vec<(u32, &'a 
     windows
 }
 
-/// File eligibility: an extension allowlist plus a few known filenames, with
-/// sensitive names excluded. Simplified from the Go rules (Go is retiring) but
-/// keeps the security-relevant exclusions.
-pub(crate) fn eligible(path: &str) -> bool {
+fn safe_name(path: &str) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
     if base.starts_with('.') || sensitive(base) || base.ends_with(".min.js") || base.ends_with(".min.css") {
         return false;
@@ -564,6 +554,12 @@ pub(crate) fn eligible(path: &str) -> bool {
             return false;
         }
     }
+    true
+}
+
+pub(crate) fn eligible(path: &str) -> bool {
+    if !safe_name(path) { return false; }
+    let base = path.rsplit('/').next().unwrap_or(path);
     const SPECIAL: &[&str] = &["go.mod", "Dockerfile", "Makefile", "CMakeLists.txt", "Gemfile"];
     if SPECIAL.contains(&base) || base.eq_ignore_ascii_case("README") || base == "project.godot" {
         return true;
@@ -576,7 +572,7 @@ pub(crate) fn eligible(path: &str) -> bool {
             | ".ts" | ".tsx" | ".mjs" | ".cjs" | ".py" | ".rb" | ".rs" | ".swift" | ".kt" | ".kts"
             | ".java" | ".c" | ".h" | ".cpp" | ".hpp" | ".cs" | ".php" | ".sql" | ".md" | ".mdx"
             | ".rst" | ".proto" | ".graphql" | ".gql" | ".yml" | ".yaml" | ".toml" | ".json"
-            | ".html" | ".css" | ".scss" | ".vue" | ".svelte" | ".sh" | ".gd" | ".tres" | ".tscn"
+            | ".html" | ".css" | ".scss" | ".vue" | ".svelte" | ".sh" | ".rt" | ".antt" | ".gd" | ".tres" | ".tscn"
         )
     )
 }

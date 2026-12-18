@@ -94,7 +94,7 @@ pub(super) async fn follow_references(
     let paths = referenced_paths(
         docs,
         tree.into_iter().map(|(p, _)| p).filter(|p| {
-            indexer::eligible(p) && !head.policy.is_some_and(|policy| policy.excluded(p))
+            indexer::candidate(p) && !head.policy.is_some_and(|policy| policy.excluded(p))
         }),
     );
     let mut out = Vec::new();
@@ -185,7 +185,7 @@ impl Lookup {
                     let mut paths = Vec::new();
                     let mut skipped = 0usize;
                     for (path, oid) in indexer::list_blobs(head.dir, sha, head.token).await? {
-                        if !indexer::eligible(&path) || head.policy.is_some_and(|policy| policy.excluded(&path)) {
+                        if !indexer::candidate(&path) || head.policy.is_some_and(|policy| policy.excluded(&path)) {
                             continue;
                         }
                         if available.contains(oid.as_bytes()) {
