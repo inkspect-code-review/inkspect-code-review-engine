@@ -47,6 +47,12 @@ pub struct Location {
 }
 
 impl Location {
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.start_line <= other.end_line
+            && other.start_line <= self.end_line
+    }
+
     pub fn valid(&self) -> bool {
         !self.path.is_empty()
             && self.path != "."

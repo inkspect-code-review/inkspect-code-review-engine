@@ -1339,7 +1339,9 @@ pub(super) async fn run(
                 priority::apply(model, host, job, &mut result, diff, &context, scoped, limits, head).await?;
             }
         }
-        hybrid::consolidate(model, host, job, limits, &mut result, &snapshot.origins).await?;
+        if snapshot.completed {
+            hybrid::consolidate(model, host, job, limits, &mut result).await?;
+        }
         // Assess the visible edits even with a coverage gap, without
         // restoring discarded claims or retrying for a diagram alone.
         if result.scores.is_none() || part_count > 1 {

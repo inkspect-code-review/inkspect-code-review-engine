@@ -1,6 +1,6 @@
 //! Multiple review passes can describe one issue with different IDs. Only
 //! compare verified findings in this run, never unresolved candidates.
-use super::{Finding, HashSet, Location};
+use super::{Finding, HashSet};
 use crate::domain::SourceEvidence;
 use std::collections::BTreeMap;
 
@@ -24,12 +24,8 @@ fn similar(a: &str, b: &str, minimum: usize, percent: usize) -> bool {
     common >= minimum && 100 * common >= percent * a.len().min(b.len())
 }
 
-fn overlaps(a: &Location, b: &Location) -> bool {
-    a.path == b.path && a.start_line <= b.end_line && b.start_line <= a.end_line
-}
-
 fn same(a: &Finding, b: &Finding, evidence: &BTreeMap<String, SourceEvidence>) -> bool {
-    if !overlaps(&a.location, &b.location) || a.revision != b.revision {
+    if !a.location.overlaps(&b.location) || a.revision != b.revision {
         return false;
     }
     // A shared helper or a common test plan alone is not evidence that
@@ -40,11 +36,11 @@ fn same(a: &Finding, b: &Finding, evidence: &BTreeMap<String, SourceEvidence>) -
         (record.revision == a.revision).then_some(record.location.as_ref()?)
     };
     let shared = a.evidence_ids.iter().filter_map(cites).any(|x| {
-        overlaps(x, &a.location)
+        x.overlaps(&a.location)
             && b.evidence_ids
                 .iter()
                 .filter_map(cites)
-                .any(|y| overlaps(y, &b.location) && overlaps(x, y))
+                .any(|y| y.overlaps(&b.location) && x.overlaps(y))
     });
     if !shared {
         return false;
@@ -123,7 +119,10 @@ pub(super) fn remove_repeats(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::ReviewJob, domain::Severity};
+    use crate::{
+        config::ReviewJob,
+        domain::{Location, Severity},
+    };
 
     #[test]
     fn only_overlapping_verified_diagnoses_with_the_same_repair_collapse() {
@@ -159,13 +158,16 @@ mod tests {
         let mut broad = a.clone();
         broad.title = "Worker retry continues during shutdown".into();
         broad.reason = "Worker retry continues during shutdown because callback ignores state after delay. Both queue and timer handlers can schedule tasks that touch freed shared buffers.".into();
-        broad.suggestion = "Return early using guard `if (stopped) return;` after every delay.".into();
+        broad.suggestion =
+            "Return early using guard `if (stopped) return;` after every delay.".into();
         let mut narrow = b.clone();
         narrow.title = "Worker retry continues past the deadline".into();
         narrow.reason = "Worker retry continues during shutdown because callback ignores state after delay. Pending asynchronous jobs release connections later than expected leaving client sessions active longer.".into();
-        narrow.suggestion = "Return early using guard `if (stopped) return;` after the callback.".into();
+        narrow.suggestion =
+            "Return early using guard `if (stopped) return;` after the callback.".into();
         assert!(same(&broad, &narrow, &evidence));
-        narrow.suggestion = "Return early using guard `if (expired) return;` after the callback.".into();
+        narrow.suggestion =
+            "Return early using guard `if (expired) return;` after the callback.".into();
         assert!(!same(&broad, &narrow, &evidence));
         let mut other = b.clone();
         other.id = "different".into();
