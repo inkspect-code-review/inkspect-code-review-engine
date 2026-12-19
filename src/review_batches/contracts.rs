@@ -1,5 +1,6 @@
 //! Optional, offline evidence for Rust conversions. Never ask Cargo to
 //! resolve or build a reviewed project. The cache belongs to the operator.
+pub(super) mod parse;
 use super::{ChangedFile, Retrieved};
 use crate::{domain::Location, retrieval::indexer};
 use serde::Deserialize;
@@ -16,6 +17,8 @@ struct Package {
     version: String,
     source: Option<String>,
     checksum: Option<toml::Spanned<String>>,
+    #[serde(default)]
+    dependencies: Vec<String>,
 }
 
 pub(super) struct Contract {
@@ -171,9 +174,10 @@ fn conversion(path: &str, body: &str, symbol: &str) -> Option<Vec<Retrieved>> {
     Some(result)
 }
 
-type ArchiveMatch = (Vec<Retrieved>, Vec<(String, String)>);
-
-fn archive(dir: &Path, p: &Package, symbol: &str) -> Option<ArchiveMatch> {
+fn archive(dir: &Path, p: &Package) -> Option<Vec<(String, String)>> {
+    if p.source.as_deref() != Some("registry+https://github.com/rust-lang/crates.io-index") {
+        return None;
+    }
     let id = format!("{}-{}", p.name, p.version);
     if id.len() > 160 || !id.chars().all(|c| ident(c) || matches!(c, '-' | '.' | '+')) {
         return None;
@@ -189,7 +193,6 @@ fn archive(dir: &Path, p: &Package, symbol: &str) -> Option<ArchiveMatch> {
     }
     let decoder = flate2::read::GzDecoder::new(bytes.as_slice()).take(12_000_000);
     let mut tar = tar::Archive::new(decoder);
-    let mut matched = None;
     let mut sources = Vec::new();
     let mut remaining = 4_000_000;
     for entry in tar.entries().ok()?.take(1500) {
@@ -213,15 +216,12 @@ fn archive(dir: &Path, p: &Package, symbol: &str) -> Option<ArchiveMatch> {
             continue;
         }
         let path = format!("[crates.io]/{name}");
-        if matched.is_none() && body.contains(symbol) {
-            matched = conversion(&path, &body, symbol);
-        }
         if body.len() <= remaining && !indexer::contains_secret(&body) {
             remaining -= body.len();
             sources.push((path, body));
         }
     }
-    Some((matched?, sources))
+    Some(sources)
 }
 
 fn resolve(dir: &Path, lock: &str, text: &str) -> Vec<Contract> {
@@ -270,7 +270,10 @@ fn resolve(dir: &Path, lock: &str, text: &str) -> Vec<Contract> {
             if attempts > 8 {
                 return found;
             }
-            let Some((excerpts, sources)) = archive(dir, p, symbol) else {
+            let Some(sources) = archive(dir, p) else { continue };
+            let Some(excerpts) = sources.iter().find_map(|(path, text)| {
+                conversion(path, text, symbol)
+            }) else {
                 continue;
             };
             // The table span covers its header only. Include the exact
@@ -301,18 +304,19 @@ fn resolve(dir: &Path, lock: &str, text: &str) -> Vec<Contract> {
     found
 }
 
+pub(super) fn cache_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("INKSPECT_CRATE_CACHE")
+        .or_else(|| option_env!("INKSPECT_DEFAULT_CRATE_CACHE").map(Into::into))
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
 pub(super) async fn load(
     head: Option<&super::priority::PinnedHead<'_>>,
     sha: &str,
     files: &[ChangedFile],
 ) -> Vec<Contract> {
-    let Some(dir) = std::env::var_os("INKSPECT_CRATE_CACHE")
-        .or_else(|| option_env!("INKSPECT_DEFAULT_CRATE_CACHE").map(Into::into))
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-    else {
-        return vec![];
-    };
+    let Some(dir) = cache_dir() else { return vec![] };
     let Some(head) = head else { return vec![] };
     if head.policy.is_some_and(|p| p.excluded("Cargo.lock")) {
         return vec![];

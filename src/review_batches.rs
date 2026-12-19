@@ -197,6 +197,7 @@ struct RequestLimits<'a> {
     // Agentic follow-on requests share the same ledger as discovery.
     agentic_verification: bool,
     contracts: Vec<contracts::Contract>,
+    crate_cache: Option<std::path::PathBuf>,
     verification_tools: usize,
     embedded: Vec<[Retrieved;2]>,
     // Before-images are isolated from the searchable head, even for the same path.
@@ -215,6 +216,7 @@ impl<'a> RequestLimits<'a> {
             window,
             agentic_verification: false,
             contracts: Vec::new(),
+            crate_cache: contracts::cache_dir(),
             verification_tools: 0,
             embedded: Vec::new(),
             base_sources: HashMap::new(),

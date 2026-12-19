@@ -339,7 +339,7 @@ impl Repository<'_> {
             .filter(|text| text.len() <= 96_000 && indexer::accepts(path, text))
     }
 
-    async fn blob(&mut self, path: &str, base: bool) -> Option<String> {
+    pub(super) async fn blob(&mut self, path: &str, base: bool) -> Option<String> {
         if !valid_path(path) || !self.paths(base).await?.contains(path) {
             return None;
         }

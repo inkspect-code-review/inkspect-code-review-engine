@@ -334,6 +334,22 @@ and spending headroom for another turn before offering tools. On eligible
 Bedrock hosts the immutable user prefix can be cached in the user role for
 the duration of the review. Cache writes count toward provider usage.
 
+When a single Agentic review part ends with one explicit evidence question
+and no findings, the engine can make one final model call after discovery
+and assessment. It uses the remaining retrieval and request budgets.
+The engine looks up identifiers from the question at the reviewed head.
+For an imported Rust type parsed with `.parse::<Type>()`, it can also
+trace `FromStr` and a direct dependency in the offline cache described
+above. This lookup needs a unique lock entry and matching archive checksum
+for each package. It does not resolve dependencies online.
+
+The final call must explain the result and quote the new source. A parser
+check needs quotes from both the entry point and the disputed behavior.
+A clean supplemental pass alone cannot close a gap. Missing sources,
+budget limits and unsupported answers preserve the original decision.
+The journal records the outcome in `review.final_check`. Split reviews,
+follow-ups and reviews with candidates keep their existing checks.
+
 The model must cite an added-line ID for each finding. Unknown source
 IDs cannot produce links. A source link establishes what the reviewer saw.
 It does not independently establish the model's diagnosis. The reviewer

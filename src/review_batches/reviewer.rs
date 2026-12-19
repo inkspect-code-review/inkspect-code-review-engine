@@ -1,5 +1,6 @@
 //! Opt-in PR review strategies. Both use the normal review input boundary,
 //! admission checks, pinned diff, rules, feedback and report schema.
+mod final_check;
 mod hybrid;
 mod tools;
 use super::{priority::PinnedHead, *};
@@ -720,6 +721,7 @@ async fn part(
     repo: &mut tools::Repository<'_>,
     retrieved: &[Retrieved],
     initial: &[Hit],
+    check: Option<&mut Option<final_check::Pending>>,
 ) -> Result<Option<Report>> {
     let job = prompt.job;
     let agent = host.review_strategy == ReviewStrategy::Agentic;
@@ -1006,6 +1008,7 @@ async fn part(
                 if cli_profile(host, model).is_some() {
                     keep_known_support(&mut s, &ledger);
                 }
+                let question = s.decision == "needs_evidence" && s.findings.is_empty();
                 match finish(*s, &ledger, model, job, (target, base), diff, limits) {
                     Ok(report) => {
                         if !semantic_sources.is_empty() {
@@ -1018,6 +1021,13 @@ async fn part(
                                 .count();
                             crate::telemetry::record(json!({"kind":"review.semantic_evidence",
                                 "sources":semantic_sources.len(),"findings_with_matching_source":cited}))?;
+                        }
+                        if question && remaining_tools > 0 && bytes_left >= 512 {
+                            if let Some(slot) = check {
+                                *slot = Some(final_check::Pending {
+                                    question: report.summary.clone(), user, ledger, bytes_left, remaining_tools,
+                                });
+                            }
                         }
                         return Ok(Some(report));
                     }
@@ -1115,7 +1125,15 @@ async fn part(
             if fresh == 0 {
                 // Retain the original uncertainty. A miss must not trigger
                 // another billable turn with the same context.
-                return finish(*submission, &ledger, model, job, (target, base), diff, limits).map(Some);
+                let report = finish(*submission, &ledger, model, job, (target, base), diff, limits)?;
+                if remaining_tools > 0 && bytes_left >= 512 {
+                    if let Some(slot) = check {
+                        *slot = Some(final_check::Pending {
+                            question: report.summary.clone(), user, ledger, bytes_left, remaining_tools,
+                        });
+                    }
+                }
+                return Ok(Some(report));
             }
         }
         // Automatic recovery gets a final assessment only, never another search loop.
@@ -1228,6 +1246,7 @@ pub(super) async fn run(
     };
     let mut pending = vec![diff.files.clone()];
     let mut reports = Vec::new();
+    let mut check = None;
     crate::telemetry::record(json!({"kind":"review.plan","strategy":host.review_strategy,
         "parts_limit":(1+diff.files.iter().map(|f| f.hunk_text.lines().count()).sum::<usize>())*(ROUNDS+1)}))?;
     while let Some(files) = pending.pop() {
@@ -1235,6 +1254,7 @@ pub(super) async fn run(
         if let Some(report) = part(
             model, host, &prompt, &scope, target, base, limits, &mut repo, retrieved,
             if reports.is_empty() { &initial } else { &[] },
+            (reports.is_empty() && pending.is_empty()).then_some(&mut check),
         )
         .await?
         {
@@ -1320,6 +1340,8 @@ pub(super) async fn run(
             .count();
         let mut fallback_flow = None;
         if !result.findings.is_empty() {
+            // A supplemental candidate owns its own verification outcome.
+            check = None;
             fallback_flow = result
                 .diagram
                 .as_ref()
@@ -1346,6 +1368,10 @@ pub(super) async fn run(
         // restoring discarded claims or retrying for a diagram alone.
         if result.scores.is_none() || part_count > 1 {
             complete_assessment(model, job, title, body, diff, &mut result, limits).await?;
+        }
+        // Spend only what remains after all required assessment calls.
+        if let Some(check) = check {
+            final_check::verify(model, host, &mut repo, limits, &mut result, check).await?;
         }
         result.diagram = result.diagram.or(fallback_flow);
     }

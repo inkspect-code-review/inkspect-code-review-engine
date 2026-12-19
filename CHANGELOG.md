@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.27](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.26...v0.3.27) — 2026-12-19
+
+- 2026-12-19 — Add a final evidence check for Agentic reviews with one unanswered question and no findings. Verify quoted source at the reviewed revision and follow Rust parsers into checksum-verified offline dependencies. Cover BOM-prefixed manifests, missing evidence and exhausted budgets.
+
 ## [0.3.26](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.25...v0.3.26) — 2026-12-19
 
 - 2026-12-19 — Add optional parallel file reads and embedding batches for full repository indexing. Keep serial execution by default, preserve saved chunks and publish the index only after all writes succeed. Cover concurrency limits, interrupted batches and out-of-order results with tests.

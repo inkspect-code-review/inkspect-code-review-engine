@@ -77,7 +77,7 @@ async fn discover(
     Ok(Some(added))
 }
 
-async fn admit(
+pub(super) async fn admit(
     model: &ReviewModel,
     host: &HostConfig,
     limits: &mut RequestLimits<'_>,

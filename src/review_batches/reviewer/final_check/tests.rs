@@ -1,0 +1,429 @@
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{io::Write, net::TcpListener, path::Path};
+
+const QUESTION: &str =
+    "Does DocumentMut accept a leading UTF-8 BOM when strip_unit reads a staged manifest?";
+const EDIT: &str = "0.25.21+spec-1.1.0";
+const PARSER: &str = "1.1.7+spec-1.1.0";
+const IMPORT: &str = "use toml_edit::{DocumentMut, Item as TomlItem, value};";
+
+fn package(dir: &Path, name: &str, version: &str, body: &str) -> String {
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(body.len() as u64);
+    header.set_cksum();
+    let id = format!("{name}-{version}");
+    tar.append_data(&mut header, format!("{id}/src/lib.rs"), body.as_bytes())
+        .unwrap();
+    let bytes = tar.into_inner().unwrap().finish().unwrap();
+    std::fs::write(dir.join(format!("{id}.crate")), &bytes).unwrap();
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn lockfile(edit: &str, parser: &str) -> String {
+    format!(
+        r#"[[package]]
+name = "toml_edit"
+version = "{EDIT}"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{edit}"
+dependencies = ["toml_parser"]
+
+[[package]]
+name = "toml_parser"
+version = "{PARSER}"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{parser}"
+"#
+    )
+}
+
+fn fixtures(dir: &Path) -> String {
+    let edit = package(
+        dir,
+        "toml_edit",
+        EDIT,
+        r#"impl FromStr for DocumentMut {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let im = Document::parse(s)?;
+        Ok(im.into_mut())
+    }
+}
+impl Document {
+    pub fn parse(raw: &str) -> Result<Self, Error> {
+        let source = toml_parser::Source::new(raw);
+        parse(source.lex())
+    }
+}"#,
+    );
+    let parser = package(
+        dir,
+        "toml_parser",
+        PARSER,
+        r#"impl Source {
+    pub fn lex(&self) -> Lexer {
+        Lexer::new(self.input)
+    }
+}
+impl Lexer {
+    fn new(input: &str) -> Self {
+        if input.as_bytes().starts_with(BOM) {
+            skip(BOM.len());
+        }
+        finish()
+    }
+}"#,
+    );
+    lockfile(&edit, &parser)
+}
+
+#[test]
+fn rust_anything_2714_rejects_bad_pins_and_unsupported_answers() {
+    let cache = tempfile::tempdir().unwrap();
+    let lock = fixtures(cache.path());
+    let resolve = |lock: &str, import: &str| {
+        contracts::parse::resolve(
+            cache.path(),
+            lock,
+            "src/lift.rs",
+            import,
+            "DocumentMut",
+            QUESTION,
+        )
+    };
+    for invalid in [
+        lock.replace("registry+", "git+"),
+        format!("{lock}{lock}"),
+        lock.replace("dependencies = [\"toml_parser\"]", ""),
+        lock.replace("checksum = \"", "checksum = \"0"),
+    ] {
+        assert!(resolve(&invalid, IMPORT).is_none());
+    }
+    assert!(resolve(&lock, "use other::DocumentMut;").is_none());
+    let (sources, start) = resolve(&lock, IMPORT).unwrap();
+    let fresh = Evidence {
+        sources,
+        behavior_start: Some(start),
+    };
+    let entry = json!({"source":1,"quote":"Document::parse(s)?"});
+    let implementation = json!({"source":start,"quote":"input.as_bytes().starts_with(BOM)"});
+    for citations in [
+        json!([]),
+        json!([entry]),
+        json!([implementation]),
+        json!([entry,{"source":999,"quote":"made up code"}]),
+        json!([entry,{"source":start,"quote":"reject(BOM)"}]),
+        json!([entry,{"source":start,"quote":"fn new(input: &str)"}]),
+    ] {
+        let answer = json!({"status":"resolved","summary":"Checked.","evidence":citations});
+        assert!(fresh
+            .resolution(&answer.to_string(), QUESTION, "")
+            .is_none());
+    }
+    for reply in [
+        "invalid",
+        r#"{"status":"unresolved"}"#,
+        r#"{"decision":"ready"}"#,
+    ] {
+        assert!(fresh.resolution(reply, QUESTION, "").is_none());
+    }
+    std::fs::write(
+        cache.path().join(format!("toml_parser-{PARSER}.crate")),
+        b"wrong",
+    )
+    .unwrap();
+    assert!(resolve(&lock, IMPORT).is_none());
+}
+
+#[test]
+#[ignore = "requires both pinned crate archives in INKSPECT_CRATE_CACHE"]
+fn rust_anything_2714_real_locked_parser_chain() {
+    let lock = lockfile(
+        "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4",
+        "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a",
+    );
+    // Optionally use the public PR head files instead of the reduced manifest.
+    let (lock, source) = if let Some(dir) = std::env::var_os("INKSPECT_TEST_PR_2714") {
+        let read = |file: &str, sha: &str| {
+            let text = std::fs::read_to_string(Path::new(&dir).join(file)).unwrap();
+            assert_eq!(hex::encode(Sha256::digest(text.as_bytes())), sha);
+            assert!(!indexer::contains_secret(&text));
+            text
+        };
+        (
+            read(
+                "Cargo.lock",
+                "3fbfae3765601dd669476e3e94b4950f6e1d90a4cd0de1535995f186812cd1f4",
+            ),
+            read(
+                "src/lift.rs",
+                "37fb304c32af44ced90fe25d6cef5ee580661650084d8ca0932d05c83d91709d",
+            ),
+        )
+    } else {
+        (lock, IMPORT.to_owned())
+    };
+    let (sources, start) = contracts::parse::resolve(
+        &contracts::cache_dir().unwrap(),
+        &lock,
+        "src/lift.rs",
+        &source,
+        "DocumentMut",
+        QUESTION,
+    )
+    .unwrap();
+    let context = sources
+        .iter()
+        .map(|s| s.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for term in [
+        "impl FromStr for DocumentMut",
+        "Document::parse(s)",
+        "toml_parser::Source::new",
+        "parser::parse_document",
+        "source.lex()",
+        "Lexer::new(self.input)",
+        "starts_with(BOM)",
+        "stream.next_slice(offset)",
+        r#"b"\xEF\xBB\xBF""#,
+    ] {
+        assert!(context.contains(term), "missing {term} from {context}");
+    }
+    assert!(sources[start].path.contains("toml_parser-"));
+    let fresh = Evidence {
+        sources,
+        behavior_start: Some(start),
+    };
+    let reply = json!({"status":"resolved","summary":"The lexer skips the leading BOM.",
+        "evidence":[{"source":1,"quote":"Document::parse(s)?"},{"source":start,"quote":"input.as_bytes().starts_with(BOM)"}]});
+    assert!(fresh.resolution(&reply.to_string(), QUESTION, "").is_some());
+}
+
+// erkamyaman/rust-anything#2714. Both investigation rounds are spent on
+// local code. A clean supplemental diff pass alone must not clear the gap.
+#[tokio::test]
+async fn rust_anything_2714_checks_staged_manifest_after_both_rounds() {
+    for mode in ["verified", "no_cache", "bad_quote", "unresolved", "limit"] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let lock = fixtures(cache.path());
+        let before = "let doc = text.parse::<DocumentMut>();";
+        let after = "let doc = without_bom(&text).parse::<DocumentMut>();";
+        let source=format!("{IMPORT}\n{after}\nfn strip_unit(staged: &str) {{\n    let doc: DocumentMut = staged.parse().unwrap();\n}}\n{}", "// padding to omit the full snapshot\n".repeat(3000));
+        let path = "src/lift.rs";
+        let job = crate::review_batches::source_fixture::trees(
+            dir.path(),
+            &[
+                (path, before.as_bytes(), source.as_bytes()),
+                ("Cargo.lock", lock.as_bytes(), lock.as_bytes()),
+            ],
+        );
+        let head = PinnedHead {
+            dir: dir.path(),
+            token: "",
+            policy: None,
+        };
+        let diff = DiffSummary {
+            files: vec![ChangedFile {
+                path: path.into(),
+                base_path: path.into(),
+                kind: "modified".into(),
+                unknown: false,
+                excerpt: String::new(),
+                hunk_text: format!("@@ -2 +2 @@\n-{before}\n+{after}\n"),
+                edits: vec![crate::git::parse_hunk_header("-2 +2 @@").unwrap()],
+            }],
+        };
+        let mut host: HostConfig =
+            serde_json::from_str(include_str!("../../../../examples/host.example.json")).unwrap();
+        host.review_strategy = ReviewStrategy::Agentic;
+        host.retrieval.max_files = 12;
+        host.retrieval.content_bytes = 48_000;
+        if mode == "limit" {
+            host.input_nano_usd = 0;
+            host.output_nano_usd = 1;
+            host.budget_nano_usd = 3 * host.model_max_output_tokens as u64;
+            host.model_input_allowance = 150_000;
+            host.model_max_request_bytes = 180_000;
+        }
+        let mut limits = RequestLimits::new(None, &host);
+        limits.crate_cache = (mode != "no_cache").then(|| cache.path().to_owned());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        use aws_sdk_bedrockruntime::{
+            config::{Credentials, Region},
+            Client, Config,
+        };
+        let model = ReviewModel::with_test_client(Client::from_conf(
+            Config::builder()
+                .behavior_version_latest()
+                .region(Region::new("us-east-1"))
+                .retry_config(aws_config::retry::RetryConfig::disabled())
+                .credentials_provider(Credentials::new("fixture", "fixture", None, None, "test"))
+                .endpoint_url(format!("http://{address}"))
+                .build(),
+        ));
+        let server = std::thread::spawn(move || {
+            let mut turns = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                if stream.peek(&mut [0]).unwrap() == 0 {
+                    break;
+                }
+                let (request, body) = crate::review_batches::tests::read_request(&stream);
+                let response = if request.contains("/count-tokens ") {
+                    json!({"inputTokens":1000})
+                } else {
+                    let user = body["messages"][0]["content"][0]["text"].as_str().unwrap();
+                    let reply = match turns {
+                        0 => json!({"requests":[{"tool":"find_references","query":"strip_unit"}]}),
+                        1 => json!({"requests":[{"tool":"find_references","query":"without_bom"}]}),
+                        2 => {
+                            assert!(
+                                user.contains("\"rounds_left\":0") && user.contains("staged.parse()"),
+                                "{user}"
+                            );
+                            json!({"submit_review":{"summary":QUESTION,"decision":"needs_evidence","findings":[],"scores":{
+                                "code_quality":{"score":5,"rationale":"Narrow change"},"security":{"score":5,"rationale":"No exposure"}}}})
+                        }
+                        3 => {
+                            assert!(user.contains("known_candidates"));
+                            json!({"summary":"Looks fine","decision":"ready","findings":[]})
+                        }
+                        4 => {
+                            let input: Value =
+                                serde_json::from_str(user.lines().last().unwrap()).unwrap();
+                            assert_eq!(input["question"], QUESTION);
+                            let sources = input["fresh_sources"].as_array().unwrap();
+                            assert_eq!(sources[0]["content"], IMPORT);
+                            let index = sources
+                                .iter()
+                                .position(|s| {
+                                    s["content"].as_str().unwrap().contains("starts_with(BOM)")
+                                })
+                                .unwrap();
+                            let quote = if mode == "bad_quote" {
+                                "reject(BOM)"
+                            } else {
+                                "input.as_bytes().starts_with(BOM)"
+                            };
+                            if mode == "unresolved" {
+                                json!({"status":"unresolved"})
+                            } else {
+                                json!({"status":"resolved","summary":"Discovery strips the BOM. The staged parser already skips it.",
+                                "evidence":[{"source":1,"quote":"Document::parse(s)?"},{"source":index,"quote":quote}]})
+                            }
+                        }
+                        _ => panic!("unexpected model turn"),
+                    };
+                    turns += 1;
+                    json!({"output":{"message":{"role":"assistant","content":[{"text":reply.to_string()}]}},
+                        "stopReason":"end_turn","usage":{"inputTokens":50,"outputTokens":10,"totalTokens":60}})
+                }.to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
+            }
+            turns
+        });
+        let result = super::super::run(
+            &model,
+            &host,
+            &job,
+            "Support BOM-prefixed manifests",
+            "",
+            &diff,
+            &[],
+            &job.target_revision(),
+            &SourceRevision::default(),
+            None,
+            Some(&head),
+            &mut limits,
+        )
+        .await;
+        drop(std::net::TcpStream::connect(address));
+        let calls = server.join().unwrap();
+        let report = result.unwrap();
+        assert_eq!(
+            calls,
+            match mode {
+                "limit" => 3,
+                "no_cache" => 4,
+                _ => 5,
+            },
+            "{mode}"
+        );
+        assert!(report.findings.is_empty());
+        if mode == "verified" {
+            assert_eq!(report.decision, Decision::ReadyForReview);
+            assert!(report.run.coverage_complete && report.verification_gaps.is_empty());
+            assert!(report.summary.contains("already skips"));
+        } else {
+            assert_eq!(report.summary, QUESTION);
+            assert_eq!(report.decision, Decision::NeedsEvidence);
+            assert!(!report.run.coverage_complete && report.verification_gaps[0].blocking);
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_check_only_cites_new_source_from_the_reviewed_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = "src/decoder.rs";
+    let job = crate::review_batches::source_fixture::fixture(
+        dir.path(),
+        path,
+        b"fn decode_value() { reject(); }",
+        b"fn decode_value() { accept(); }",
+    );
+    let head = PinnedHead {
+        dir: dir.path(),
+        token: "",
+        policy: None,
+    };
+    let diff = DiffSummary { files: vec![] };
+    let mut repo = tools::Repository {
+        head: Some(&head),
+        job: &job,
+        diff: &diff,
+        related: vec![],
+        index: None,
+        queries_left: 0,
+        searches: Default::default(),
+        lookup: Default::default(),
+        opened: Default::default(),
+        opened_large: Default::default(),
+        head_paths: None,
+        base_paths: None,
+    };
+    let mut pending = Pending {
+        question: "Check `decode_value` before deciding.".into(),
+        user: String::new(),
+        ledger: Ledger::new(),
+        bytes_left: 4000,
+        remaining_tools: 1,
+    };
+    let fresh = collect(&mut repo, &mut pending, None).await.unwrap();
+    let answer = |quote: &str| {
+        json!({"status":"resolved","summary":"The decoder accepts the value.",
+        "evidence":[{"source":0,"quote":quote}]})
+        .to_string()
+    };
+    assert!(fresh
+        .resolution(&answer("accept();"), &pending.question, &pending.user)
+        .is_some());
+    assert!(fresh
+        .resolution(&answer("reject();"), &pending.question, &pending.user)
+        .is_none());
+    let earlier = json!({"content":"fn decode_value() { accept(); }\n"}).to_string();
+    assert!(fresh
+        .resolution(&answer("accept();"), &pending.question, &earlier)
+        .is_none());
+    assert!(collect(&mut repo, &mut pending, None).await.is_none());
+    pending.ledger.clear();
+    pending.user = earlier;
+    assert!(collect(&mut repo, &mut pending, None).await.is_none());
+}
