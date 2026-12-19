@@ -318,10 +318,12 @@ fn completed(value: Value) -> Result<()> {
 }
 
 pub trait DocumentVectors {
+    fn index_concurrency(&self) -> usize { 1 }
     fn adaptive_batches(&self) -> bool { false }
     async fn documents(&self, input: &[String]) -> Result<Vec<Vec<f32>>>;
 }
 impl DocumentVectors for Bedrock {
+    fn index_concurrency(&self) -> usize { self.index_concurrency }
     fn adaptive_batches(&self) -> bool { self.adaptive_document_rate }
     async fn documents(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
         self.embed_documents_async(input).await

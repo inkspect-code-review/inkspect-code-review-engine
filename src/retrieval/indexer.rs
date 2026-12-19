@@ -18,6 +18,7 @@
 //! opaque to readers (they take it from the manifest).
 
 use std::path::Path;
+use futures_util::{stream, StreamExt};
 
 use super::hash::{digest, digest_string, GoJson};
 use super::qdrant::{IndexedFile, Manifest, Qdrant, SnapshotFiles};
@@ -62,14 +63,14 @@ pub async fn index_repository(
     let ns = Namespace::for_revision(rev);
     qdrant.ensure(schema).await?;
     let previous = qdrant.manifest(&ns, schema)?;
-    let (changed, files) = collect_snapshot(repo_dir, head_sha, token, ignore, progress, max_input_bytes, previous.as_ref()).await?;
+    let (changed, files) = collect_snapshot(repo_dir, head_sha, token, ignore, progress, max_input_bytes, previous.as_ref(), embedder.index_concurrency()).await?;
     persist_changes(changed, files, previous.as_ref(), rev, schema, embedder, qdrant, progress).await?;
     Ok(progress.chunks)
 }
 
 async fn collect_snapshot(
     repo_dir: &Path, head_sha: &str, token: &str, ignore: Option<&IgnorePolicy>,
-    progress: &mut IndexProgress, max_input_bytes: usize, previous: Option<&Manifest>,
+    progress: &mut IndexProgress, max_input_bytes: usize, previous: Option<&Manifest>, concurrency: usize,
 ) -> Result<(ScratchRecords<Chunk>, SnapshotFiles)> {
     let previous_files = previous.and_then(|m| m.files.as_ref());
     let tree = list_blobs(repo_dir, head_sha, token).await?;
@@ -77,19 +78,27 @@ async fn collect_snapshot(
     let mut changed = ScratchRecords::new()?;
     progress.scan = Scan { measured: true, stage: "reading".into(), total: tree.len(), ..Scan::default() };
     progress.stage("reading", "Checking files against the previous index.".into());
-    for (path, blob) in tree {
+    // Bound lazy reads separately from embedding. Preserve tree order for scratch
+    // records and check exclusions and reusable blobs before scheduling any I/O.
+    let mut reads = stream::iter(tree).map(|(path, blob)| async move {
+        let eligible = candidate(&path) && !ignore.is_some_and(|policy| policy.excluded(&path));
+        let cached = previous_files.and_then(|fs| fs.get(&path)).filter(|f| f.blob == blob);
+        let content = if eligible && cached.is_none() {
+            read_pinned_blob(repo_dir, &blob, token).await?.filter(|s| accepts(&path, s))
+        } else { None };
+        Ok::<_, crate::error::EngineError>((path, blob, eligible, cached, content))
+    }).buffered(concurrency.clamp(1, 4));
+    while let Some(read) = reads.next().await {
+        let (path, blob, eligible, cached, content) = read?;
         progress.scan.processed += 1;
         let mut count = 0;
-        if candidate(&path) && !ignore.is_some_and(|policy| policy.excluded(&path)) {
-            if let Some(cached) = previous_files.and_then(|fs| fs.get(&path)).filter(|f| f.blob == blob) {
+        if eligible {
+            if let Some(cached) = cached {
                 count = cached.points.len();
                 progress.reused += count;
                 progress.scan.read += usize::from(cached.text);
                 files.insert(path, cached.clone());
             } else {
-                // A fetch error must leave the previous complete manifest active.
-                // Only cache an exclusion after successfully examining this object.
-                let content = read_pinned_blob(repo_dir, &blob, token).await?.filter(|s| accepts(&path, s));
                 let mut file = IndexedFile { blob, text: content.is_some(), ..Default::default() };
                 if let Some(content) = content {
                     let chunks = chunk_file(&path, &content);
@@ -134,7 +143,7 @@ pub async fn review_snapshot(
 ) -> Result<Manifest> {
     qdrant.ensure(schema).await?;
     let (changed, mut files) = collect_snapshot(repo_dir, &rev.revision_id, token, ignore,
-        progress, max_input_bytes, previous).await?;
+        progress, max_input_bytes, previous, 1).await?;
     persist_store(changed, &mut files, previous, rev, schema, embedder, qdrant, progress).await?;
     Ok(Manifest { snapshot: snapshot_id(rev, schema), revision: Some(rev.clone()), files: Some(files) })
 }
@@ -143,8 +152,10 @@ async fn persist_store(store: ScratchRecords<Chunk>, files: &mut SnapshotFiles, 
     rev: &SourceRevision, schema: &Schema, embedder: &impl super::pull::DocumentVectors,
     qdrant: &Qdrant, progress: &mut IndexProgress) -> Result<()> {
     let mut records = store.records()?;
+    // Even a page of tiny chunks should supply a full wave of requests.
+    let page_size = 256.max(96 * embedder.index_concurrency().clamp(1, 8));
     loop {
-        let batch = records.by_ref().take(256).collect::<Result<Vec<_>>>()?;
+        let batch = records.by_ref().take(page_size).collect::<Result<Vec<_>>>()?;
         if batch.is_empty() { break; }
         persist_points(&batch, files, previous, rev, schema, embedder, qdrant, progress, None).await?;
     }
@@ -205,6 +216,8 @@ async fn persist_points(chunks: &[Chunk], files: &mut SnapshotFiles, previous: O
     let adaptive = embedder.adaptive_batches();
     let (batch_size, batch_bytes) = if adaptive && remaining.is_none() { (96, 120_000) }
         else { (EMBED_BATCH, EMBED_BATCH_BYTES) };
+    let mut batches = Vec::new();
+    let mut complete = true;
     let mut i = 0;
     while i < pending.len() {
         let mut batch: Vec<&Chunk> = Vec::new();
@@ -219,9 +232,14 @@ async fn persist_points(chunks: &[Chunk], files: &mut SnapshotFiles, previous: O
             i += 1;
         }
         if let Some(left) = remaining.as_deref_mut() {
-            if bytes > *left { return Ok(false); }
+            if bytes > *left { complete = false; break; }
             *left -= bytes;
         }
+        batches.push(batch);
+    }
+    let origin = if guard.is_some() { shared_origin } else { &snapshot };
+    let namespace = &namespace;
+    let work = batches.into_iter().map(|batch| async move {
         let inputs: Vec<String> = batch.iter().map(|c| c.input()).collect();
         let vectors = embedder.documents(&inputs).await?;
         // Pace requests to stay under the Bedrock tokens-per-minute quota.
@@ -232,19 +250,43 @@ async fn persist_points(chunks: &[Chunk], files: &mut SnapshotFiles, previous: O
         let points: Vec<serde_json::Value> = batch
             .iter()
             .zip(vectors)
-            .map(|(c, vector)| chunk_point(&namespace, schema, if guard.is_some() { shared_origin } else { &snapshot }, c, vector))
+            .map(|(c, vector)| chunk_point(namespace, schema, origin, c, vector))
             .collect();
         // Upsert in smaller sub-batches to keep each request well under any
         // request-size limit (96 points * 1024 floats + content can be several MB).
         for sub in points.chunks(16) {
             qdrant.upsert(schema, sub.to_vec()).await?;
         }
-        progress.embedded += batch.len();
-        progress.embedding();
-        tracing::info!(embedded = progress.embedded, total, "indexing progress");
-    }
+        Ok(batch.len())
+    });
+    write_batches(work, embedder.index_concurrency(), progress, total).await?;
+    Ok(complete)
+}
 
-    Ok(true)
+// Stop issuing work on the first failure, but finish already paid requests
+// and their durable writes before releasing the page lock. A failed page
+// never reaches manifest publication.
+async fn write_batches(
+    mut work: impl Iterator<Item = impl std::future::Future<Output = Result<usize>>>,
+    concurrency: usize, progress: &mut IndexProgress, total: usize,
+) -> Result<()> {
+    let mut running = stream::FuturesUnordered::new();
+    let mut failure = None;
+    loop {
+        while failure.is_none() && running.len() < concurrency.clamp(1, 8) {
+            let Some(batch) = work.next() else { break };
+            running.push(batch);
+        }
+        match running.next().await {
+            Some(Ok(count)) => {
+                progress.embedded += count;
+                progress.embedding();
+                tracing::info!(embedded = progress.embedded, total, "indexing progress");
+            }
+            Some(Err(e)) => { failure.get_or_insert(e); }
+            None => return failure.map_or(Ok(()), Err),
+        }
+    }
 }
 
 async fn publish_files(files: SnapshotFiles, rev: &SourceRevision, schema: &Schema, qdrant: &Qdrant,
@@ -637,7 +679,7 @@ mod tests {
         let listing: String = (0..16).map(|i| format!("100644 blob {blob}\tf{i:02}.rs\n")).collect();
         let tree = object(&["mktree"], listing.as_bytes());
         let mut progress = IndexProgress::default();
-        let (store, files) = collect_snapshot(dir.path(), &tree, "", None, &mut progress, 0, None).await.unwrap();
+        let (store, files) = collect_snapshot(dir.path(), &tree, "", None, &mut progress, 0, None, 4).await.unwrap();
         assert_eq!(files.len(), 16);
         assert!(progress.chunks > 30_000);
         let mut count = 0;
@@ -703,3 +745,6 @@ mod budget_tests {
         assert!(check_input_budget(exact,0).is_ok());
     }
 }
+
+#[cfg(test)]
+mod parallel_tests;

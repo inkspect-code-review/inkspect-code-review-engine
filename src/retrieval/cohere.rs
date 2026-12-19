@@ -20,6 +20,7 @@ const TRANSIENT: &str = "embedding service unavailable";
 
 pub struct Bedrock {
     document_rate: super::embedding_rate::DocumentRate,
+    pub(crate) index_concurrency: usize,
     embed_client: Client,
     rerank_client: Client,
     embed_model: String,
@@ -51,6 +52,7 @@ impl Bedrock {
             .await;
         Ok(Bedrock {
             adaptive_document_rate,
+            index_concurrency: 1,
             document_rate: super::embedding_rate::DocumentRate::new(embed_region, embed_model),
             embed_client: Client::new(&embed_cfg),
             rerank_client: Client::new(&rerank_cfg),
@@ -58,6 +60,18 @@ impl Bedrock {
             rerank_model: rerank_model.to_string(),
             dimensions,
         })
+    }
+
+    pub(crate) fn for_index(mut self, concurrency: usize, region: &str) -> Self {
+        self.index_concurrency = concurrency.clamp(1, 8);
+        if self.adaptive_document_rate && self.index_concurrency > 1 {
+            // The parallel gateway manages its own upstream capacities. A
+            // single-provider cooldown must not pause unrelated index jobs.
+            self.document_rate = super::embedding_rate::DocumentRate::new(
+                region, &format!("parallel-index:{}", self.embed_model),
+            );
+        }
+        self
     }
 
     /// Embed a batch of texts with the given input_type, applying the same

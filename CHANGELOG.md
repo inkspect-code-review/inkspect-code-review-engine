@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.26](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.25...v0.3.26) — 2026-12-19
+
+- 2026-12-19 — Add optional parallel file reads and embedding batches for full repository indexing. Keep serial execution by default, preserve saved chunks and publish the index only after all writes succeed. Cover concurrency limits, interrupted batches and out-of-order results with tests.
+
 ## [0.3.25](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.24...v0.3.25) — 2026-12-18
 
 - 2026-12-18 — Compare verified hybrid review findings across overlapping line ranges, including findings whose IDs changed during verification. Merge evidence when the same fix resolves both reports. Cover separate defects on the same line and invalid comparison responses with regression tests.

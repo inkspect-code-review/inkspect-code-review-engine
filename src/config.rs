@@ -150,6 +150,9 @@ pub struct RetrievalConfig {
     /// without reserving a fixed local token allowance for every successful batch.
     #[serde(default)]
     pub adaptive_document_rate: bool,
+    /// Optional parallelism for full repository indexing. Zero keeps serial execution.
+    #[serde(default)]
+    pub index_concurrency: usize,
     pub region: String,
     /// Inference-profile embed model, e.g. "eu.cohere.embed-v4:0". The schema
     /// model stored in Qdrant is always the base id "cohere.embed-v4:0".
@@ -174,6 +177,7 @@ impl Default for RetrievalConfig {
         // Matches engine DefaultConfig() + review-bedrock-rag.example.json.
         Self {
             adaptive_document_rate: false,
+            index_concurrency: 0,
             region: "eu-west-2".into(),
             embed_model: "eu.cohere.embed-v4:0".into(),
             rerank_region: "eu-central-1".into(),
