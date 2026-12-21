@@ -395,6 +395,7 @@ mod tests {
                     &mut crate::index_progress::IndexProgress::default(),
                     0,
                     None,
+                    "",
                 )
                 .await
                 .unwrap();

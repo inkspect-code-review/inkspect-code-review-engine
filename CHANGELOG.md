@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.28](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.27...v0.3.28) — 2026-12-21
+
+- 2026-12-21 — Build PR context from changed paths when the current or archived index matches the merge base. Keep deletions, renames and concurrent reviews isolated. Compare the full file tree if no matching index is available.
+
 ## [0.3.27](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.26...v0.3.27) — 2026-12-19
 
 - 2026-12-19 — Add a final evidence check for Agentic reviews with one unanswered question and no findings. Verify quoted source at the reviewed revision and follow Rust parsers into checksum-verified offline dependencies. Cover BOM-prefixed manifests, missing evidence and exhausted budgets.

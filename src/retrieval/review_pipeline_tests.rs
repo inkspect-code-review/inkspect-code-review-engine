@@ -298,6 +298,25 @@ async fn merged_tree_reuses_only_current_chunks_and_preserves_previous_sources()
     index_repository(dir.path(),&first,&rev,&schema,&embed,&db,"",None,&mut IndexProgress::default(),0).await.unwrap();
     let before = db.manifest(&ns,&schema).unwrap().unwrap();
     assert_eq!(embed.0.borrow().len(),5);
+    // A one-file PR inherits the remaining four paths without scanning them.
+    let one_edit = tree(dir.path(), &[("keep.rs","keep"), ("edited.rs","different"),
+        ("deleted.rs","gone"), ("nowignored.rs","excluded"), ("before.rs","moved")]);
+    let pr = SourceRevision { revision_id: one_edit, ..rev.clone() };
+    let mut delta = IndexProgress::default();
+    let review = review_snapshot(dir.path(), &pr, &schema, &embed, &db, "", None,
+        &mut delta, 0, Some(&before), &first).await.unwrap();
+    assert_eq!((delta.scan.processed, delta.reused, delta.embedded, delta.chunks), (1, 4, 1, 5));
+    assert_eq!(db.source(&ns,&schema,&review,"edited.rs",1,1).unwrap().as_deref(),Some("different"));
+    assert_eq!(db.source(&ns,&schema,&review,"keep.rs",1,1).unwrap().as_deref(),Some("keep"));
+    assert_eq!(db.manifest(&ns,&schema).unwrap().unwrap().revision.as_ref(), Some(&rev));
+    // The total budget includes untouched files and an older merge base needs a tree comparison.
+    let limit = before.files.as_ref().unwrap()["keep.rs"].input_bytes;
+    assert!(review_snapshot(dir.path(), &pr, &schema, &embed, &db, "", None,
+        &mut IndexProgress::default(), limit, Some(&before), &first).await.is_err());
+    let mut fallback = IndexProgress::default();
+    review_snapshot(dir.path(), &pr, &schema, &embed, &db, "", None,
+        &mut fallback, 0, Some(&before), &next).await.unwrap();
+    assert_eq!(fallback.scan.processed, 5);
     // Older releases stored just a revision and snapshot. Their vectors must
     // remain reusable on the first incremental refresh after upgrading.
     let route = format!("{}/points", db.collection_route(&schema));
@@ -352,21 +371,33 @@ async fn merged_tree_reuses_only_current_chunks_and_preserves_previous_sources()
     // changing another review's membership, even after a failed preparation.
     use crate::retrieval::indexer::review_snapshot;
     let shared = db.manifest(&ns, &schema).unwrap().unwrap();
+    // A branch advance must not force PRs based on an archived index to
+    // scan the new branch or bring unrelated files into the review.
+    let archived = crate::retrieval::indexer::archived_review_base(&db, Some(&shared), &pr, &schema, &next).unwrap();
+    let mut old_delta = IndexProgress::default();
+    let old_review = review_snapshot(dir.path(), &pr, &schema, &embed, &db, "", Some(&ignore),
+        &mut old_delta, 0, Some(&archived), &next).await.unwrap();
+    assert_eq!(old_delta.scan.processed, 3);
+    assert!(old_review.files.as_ref().unwrap().contains_key("keep.rs"));
+    assert!(!old_review.files.as_ref().unwrap().contains_key("long.rs"));
+    assert!(!old_review.files.as_ref().unwrap().contains_key("after.rs"));
+    assert!(!old_review.files.as_ref().unwrap().contains_key("nowignored.rs"));
+    assert!(crate::retrieval::indexer::archived_review_base(&db, Some(&shared), &pr, &schema, &first).is_none());
     let mut first_pr = rev.clone();
     first_pr.revision_id = first.clone();
     let mut next_pr = rev.clone();
     next_pr.revision_id = next.clone();
     let (left, right) = tokio::join!(
         async { review_snapshot(dir.path(), &first_pr, &schema, &embed, &db, "", None,
-            &mut IndexProgress::default(), 0, Some(&shared)).await.unwrap() },
+            &mut IndexProgress::default(), 0, Some(&shared), &text_b).await.unwrap() },
         async { review_snapshot(dir.path(), &next_pr, &schema, &embed, &db, "", Some(&ignore),
-            &mut IndexProgress::default(), 0, Some(&shared)).await.unwrap() },
+            &mut IndexProgress::default(), 0, Some(&shared), &text_b).await.unwrap() },
     );
     assert_eq!(db.source(&ns,&schema,&left,"edited.rs",1,1).unwrap().as_deref(),Some("old"));
     assert_eq!(db.source(&ns,&schema,&right,"edited.rs",1,1).unwrap().as_deref(),Some("new"));
     assert!(db.source(&ns,&schema,&right,"nowignored.rs",1,1).unwrap().is_none());
     assert!(review_snapshot(dir.path(), &rev, &schema, &embed, &db, "", None,
-        &mut IndexProgress::default(), 0, Some(&shared)).await.is_err());
+        &mut IndexProgress::default(), 0, Some(&shared), &text_b).await.is_err());
     assert_eq!(db.manifest(&ns,&schema).unwrap().unwrap().revision,shared.revision);
 
     // A cold index larger than two MB spans budgeted slices. No intermediate

@@ -29,6 +29,7 @@ use crate::ignore::IgnorePolicy;
 use crate::index_progress::{IndexProgress, Scan};
 
 use super::scratch::ScratchRecords;
+mod delta;
 mod source;
 pub(crate) use source::{accepts, candidate};
 pub mod slice;
@@ -72,9 +73,19 @@ async fn collect_snapshot(
     repo_dir: &Path, head_sha: &str, token: &str, ignore: Option<&IgnorePolicy>,
     progress: &mut IndexProgress, max_input_bytes: usize, previous: Option<&Manifest>, concurrency: usize,
 ) -> Result<(ScratchRecords<Chunk>, SnapshotFiles)> {
-    let previous_files = previous.and_then(|m| m.files.as_ref());
     let tree = list_blobs(repo_dir, head_sha, token).await?;
-    let mut files = SnapshotFiles::new();
+    collect_files(repo_dir, tree, SnapshotFiles::new(), token, ignore, progress, max_input_bytes, previous, concurrency).await
+}
+
+async fn collect_files(
+    repo_dir: &Path, tree: Vec<(String, String)>, mut files: SnapshotFiles, token: &str,
+    ignore: Option<&IgnorePolicy>, progress: &mut IndexProgress, max_input_bytes: usize,
+    previous: Option<&Manifest>, concurrency: usize,
+) -> Result<(ScratchRecords<Chunk>, SnapshotFiles)> {
+    let previous_files = previous.and_then(|m| m.files.as_ref());
+    let inherited: usize = files.values().map(|f| f.points.len()).sum();
+    progress.chunks += inherited;
+    progress.reused += inherited;
     let mut changed = ScratchRecords::new()?;
     progress.scan = Scan { measured: true, stage: "reading".into(), total: tree.len(), ..Scan::default() };
     progress.stage("reading", "Checking files against the previous index.".into());
@@ -133,17 +144,45 @@ async fn persist_changes(chunks: ScratchRecords<Chunk>, mut files: SnapshotFiles
     publish_files(files, rev, schema, qdrant, progress).await
 }
 
+/// Only a complete file map for the verified merge base can seed a PR delta.
+/// A branch tip may already contain changes that the PR does not have.
+pub(crate) fn review_base<'a>(previous: Option<&'a Manifest>, rev: &SourceRevision,
+    schema: &Schema, merge_base: &str) -> Option<&'a SnapshotFiles> {
+    let manifest = previous?;
+    let base = manifest.revision.as_ref()?;
+    if !base.same_repository(rev) || base.revision_id != merge_base || manifest.snapshot != snapshot_id(base, schema) {
+        return None;
+    }
+    manifest.files.as_ref()
+}
+
+/// Prefer the active index. If the branch advanced, use only a verified
+/// archive for this exact base, without changing the active pointer.
+pub(crate) fn archived_review_base(db: &Qdrant, active: Option<&Manifest>, rev: &SourceRevision,
+    schema: &Schema, merge_base: &str) -> Option<Manifest> {
+    let current = active?.revision.as_ref()?;
+    if !current.same_repository(rev) || current.revision_id == merge_base { return None; }
+    let base = SourceRevision { revision_id: merge_base.to_owned(), ..rev.clone() };
+    let archived = db.archived_manifest(&Namespace::for_revision(rev), schema, &snapshot_id(&base, schema)).ok()??;
+    review_base(Some(&archived), rev, schema, merge_base)?;
+    Some(archived)
+}
+
 /// Keep this review's file membership in memory. Only immutable chunk points
 /// are shared with concurrent reviews and the default-branch indexer.
 pub async fn review_snapshot(
     repo_dir: &Path, rev: &SourceRevision, schema: &Schema,
     embedder: &impl super::pull::DocumentVectors, qdrant: &Qdrant, token: &str,
     ignore: Option<&IgnorePolicy>, progress: &mut IndexProgress, max_input_bytes: usize,
-    previous: Option<&Manifest>,
+    previous: Option<&Manifest>, merge_base: &str,
 ) -> Result<Manifest> {
     qdrant.ensure(schema).await?;
-    let (changed, mut files) = collect_snapshot(repo_dir, &rev.revision_id, token, ignore,
-        progress, max_input_bytes, previous, 1).await?;
+    let (changed, mut files) = if let Some(base) = review_base(previous, rev, schema, merge_base) {
+        let (tree, inherited) = delta::changes(repo_dir, merge_base, &rev.revision_id, token, base, ignore).await?;
+        collect_files(repo_dir, tree, inherited, token, ignore, progress, max_input_bytes, previous, 1).await?
+    } else {
+        collect_snapshot(repo_dir, &rev.revision_id, token, ignore, progress, max_input_bytes, previous, 1).await?
+    };
     persist_store(changed, &mut files, previous, rev, schema, embedder, qdrant, progress).await?;
     Ok(Manifest { snapshot: snapshot_id(rev, schema), revision: Some(rev.clone()), files: Some(files) })
 }

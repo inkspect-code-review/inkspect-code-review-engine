@@ -141,11 +141,20 @@ impl Qdrant {
 
     /// Fetch the repository manifest point. Returns None when no index exists.
     pub fn manifest(&self, ns: &Namespace, schema: &Schema) -> Result<Option<Manifest>> {
-        let id = super::hash::point_id(&GoJson::Array(vec![
-            GoJson::s(MANIFEST_PREFIX),
-            ns.go_json(),
-            schema.go_json(),
-        ]));
+        self.read_manifest(ns, schema, Self::manifest_id(ns, schema), "manifest")
+    }
+
+    fn archive_id(ns: &Namespace, schema: &Schema, snapshot: &str) -> String {
+        super::hash::point_id(&GoJson::Array(vec![GoJson::s("stale-manifest"),
+            ns.go_json(), schema.go_json(), GoJson::s(snapshot)]))
+    }
+
+    /// An older PR can still use its exact base after a default branch refresh.
+    pub(super) fn archived_manifest(&self, ns: &Namespace, schema: &Schema, snapshot: &str) -> Result<Option<Manifest>> {
+        self.read_manifest(ns, schema, Self::archive_id(ns, schema, snapshot), "snapshot_manifest")
+    }
+
+    fn read_manifest(&self, ns: &Namespace, schema: &Schema, id: String, expected_kind: &str) -> Result<Option<Manifest>> {
         let route = format!("{}/points", self.collection_route(schema));
         let body = serde_json::json!({
             "ids": [id],
@@ -168,7 +177,7 @@ impl Qdrant {
             .get("snapshot")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if kind != "manifest" || snapshot.is_empty() {
+        if kind != expected_kind || snapshot.is_empty() {
             return Err(err(Code::Retrieval, "invalid manifest payload"));
         }
         let files = if let Some(count)=point.payload.get("file_pages") {
@@ -185,7 +194,7 @@ impl Qdrant {
             }
             Some(files)
         } else {
-            point.payload.get("files_v1").cloned().map(serde_json::from_value).transpose()
+            point.payload.get("files_v1").filter(|v| !v.is_null()).cloned().map(serde_json::from_value).transpose()
                 .map_err(|_| err(Code::Retrieval,"invalid snapshot file map"))?
         };
         Ok(Some(Manifest {
@@ -500,8 +509,7 @@ impl Qdrant {
     /// Preserve the previous complete manifest before replacing the active pointer.
     pub async fn archive_previous(&self, ns: &Namespace, schema: &Schema, previous: &Manifest, next: &str) -> Result<()> {
         if previous.snapshot == next { return Ok(()); }
-        let id = super::hash::point_id(&GoJson::Array(vec![GoJson::s("stale-manifest"),
-            ns.go_json(), schema.go_json(), GoJson::s(&previous.snapshot)]));
+        let id = Self::archive_id(ns, schema, &previous.snapshot);
         self.upsert(schema, vec![serde_json::json!({
             "id": id, "vector": vec![0.0f32; schema.dimensions as usize],
             "payload": { "kind": "snapshot_manifest", "freshness": "stale", "snapshot": previous.snapshot,

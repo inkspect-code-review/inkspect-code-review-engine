@@ -503,13 +503,17 @@ async fn retrieve(
     if host.token_planned_review && (!host.require_indexed_context || host.prepare_review_snapshot) {
         let review_manifest = if host.require_indexed_context {
             let mut progress = crate::index_progress::IndexProgress::new();
-            record_index_start()?;
+            let archived = crate::retrieval::indexer::archived_review_base(&qdrant, manifest.as_ref(), target, &schema, &job.base_sha);
+            let previous = archived.as_ref().or(manifest.as_ref());
+            let delta = crate::retrieval::indexer::review_base(previous, target, &schema, &job.base_sha).is_some();
+            if !delta { record_index_start()?; }
             let prepared = crate::retrieval::indexer::review_snapshot(
                 repo_dir, target, &schema, &bedrock, &qdrant, token, policy,
-                &mut progress, host.index_max_input_bytes, manifest.as_ref(),
+                &mut progress, host.index_max_input_bytes, previous, &job.base_sha,
             ).await?;
             crate::telemetry::record(serde_json::json!({"kind":"review.index",
-                "revision":job.head_sha,"reused":progress.embedded == 0,"chunks":progress.chunks}))?;
+                "revision":job.head_sha,"reused":progress.embedded == 0,"chunks":progress.chunks,
+                "delta":delta,"files_processed":progress.scan.processed,"embedded":progress.embedded,"reused_chunks":progress.reused}))?;
             Some(prepared)
         } else {
             if let Some(m) = &manifest {
