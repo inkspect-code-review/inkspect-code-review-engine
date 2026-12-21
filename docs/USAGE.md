@@ -336,7 +336,9 @@ the duration of the review. Cache writes count toward provider usage.
 
 When a single Agentic review part ends with one explicit evidence question
 and no findings, the engine can make one final model call after discovery
-and assessment. It uses the remaining retrieval and request budgets.
+and assessment. This check can use up to two additional lookups and
+24,000 bytes within the remaining host retrieval and request budgets.
+Exhausting the two discovery rounds alone does not disable this check.
 The engine looks up identifiers from the question at the reviewed head.
 For an imported Rust type parsed with `.parse::<Type>()`, it can also
 trace `FromStr` and a direct dependency in the offline cache described

@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.29](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.28...v0.3.29) — 2026-12-21
+
+- 2026-12-19 — Keep the final evidence check available after both discovery rounds when the host still permits source reads. Test nearly exhausted and fully exhausted discovery rounds and enforce the host limit.
+
 ## [0.3.28](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.27...v0.3.28) — 2026-12-21
 
 - 2026-12-21 — Build PR context from changed paths when the current or archived index matches the merge base. Keep deletions, renames and concurrent reviews isolated. Compare the full file tree if no matching index is available.

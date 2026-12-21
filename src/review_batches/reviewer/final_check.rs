@@ -220,7 +220,7 @@ pub(super) async fn verify(
     }
     let Some(evidence) = collect(repo, &mut pending, limits.crate_cache.as_deref()).await else {
         return crate::telemetry::record(
-            json!({"kind":"review.final_check","status":"no_evidence"}),
+            json!({"kind":"review.final_check","status":"no_evidence","reads_available":pending.remaining_tools,"bytes_available":pending.bytes_left}),
         );
     };
     let extra = json!({"question":pending.question,"fresh_sources":evidence.sources}).to_string();

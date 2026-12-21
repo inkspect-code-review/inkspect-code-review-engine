@@ -208,7 +208,16 @@ fn rust_anything_2714_real_locked_parser_chain() {
 // local code. A clean supplemental diff pass alone must not clear the gap.
 #[tokio::test]
 async fn rust_anything_2714_checks_staged_manifest_after_both_rounds() {
-    for mode in ["verified", "no_cache", "bad_quote", "unresolved", "limit"] {
+    for mode in [
+        "verified",
+        "last_slot",
+        "all_used",
+        "host_limit",
+        "no_cache",
+        "bad_quote",
+        "unresolved",
+        "limit",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         let lock = fixtures(cache.path());
@@ -242,7 +251,13 @@ async fn rust_anything_2714_checks_staged_manifest_after_both_rounds() {
         let mut host: HostConfig =
             serde_json::from_str(include_str!("../../../../examples/host.example.json")).unwrap();
         host.review_strategy = ReviewStrategy::Agentic;
-        host.retrieval.max_files = 12;
+        // The two investigation rounds can use 12 slots, including initial
+        // context. A larger host allowance should still fund the final read.
+        host.retrieval.max_files = match mode {
+            "last_slot" => 13,
+            "all_used" => 14,
+            _ => 12,
+        };
         host.retrieval.content_bytes = 48_000;
         if mode == "limit" {
             host.input_nano_usd = 0;
@@ -281,8 +296,17 @@ async fn rust_anything_2714_checks_staged_manifest_after_both_rounds() {
                 } else {
                     let user = body["messages"][0]["content"][0]["text"].as_str().unwrap();
                     let reply = match turns {
-                        0 => json!({"requests":[{"tool":"find_references","query":"strip_unit"}]}),
-                        1 => json!({"requests":[{"tool":"find_references","query":"without_bom"}]}),
+                        0 | 1 => {
+                            let symbol = if turns == 0 {"strip_unit"} else {"without_bom"};
+                            let mut requests = vec![json!({"tool":"find_references","query":symbol})];
+                            if matches!(mode,"last_slot"|"all_used"|"host_limit") {
+                                let count = if turns == 0 || mode == "all_used" { 6 } else { 5 };
+                                for i in 1..count {
+                                    requests.push(json!({"tool":"list_files","query":format!("module_{turns}_{i}")}));
+                                }
+                            }
+                            json!({"requests":requests})
+                        },
                         2 => {
                             assert!(
                                 user.contains("\"rounds_left\":0") && user.contains("staged.parse()"),
@@ -351,13 +375,13 @@ async fn rust_anything_2714_checks_staged_manifest_after_both_rounds() {
             calls,
             match mode {
                 "limit" => 3,
-                "no_cache" => 4,
+                "no_cache" | "host_limit" => 4,
                 _ => 5,
             },
             "{mode}"
         );
         assert!(report.findings.is_empty());
-        if mode == "verified" {
+        if matches!(mode, "verified" | "last_slot" | "all_used") {
             assert_eq!(report.decision, Decision::ReadyForReview);
             assert!(report.run.coverage_complete && report.verification_gaps.is_empty());
             assert!(report.summary.contains("already skips"));

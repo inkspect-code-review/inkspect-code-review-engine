@@ -774,8 +774,21 @@ async fn part(
     } else {
         0
     };
-    let mut bytes_left = host.retrieval.content_bytes.min(ROUND_BYTES * ROUNDS);
-    let mut remaining_tools = host.retrieval.max_files.min(REQUESTS * ROUNDS);
+    let discovery_bytes = host.retrieval.content_bytes.min(ROUND_BYTES * ROUNDS);
+    let discovery_tools = host.retrieval.max_files.min(REQUESTS * ROUNDS);
+    let mut bytes_left = discovery_bytes;
+    let mut remaining_tools = discovery_tools;
+    // The two discovery rounds cap what the model can request. The final
+    // engine lookup may use up to two reads from the unused host allowance.
+    let prepare_check = |report: &Report, user, ledger, bytes_left: usize, remaining_tools: usize| {
+        let bytes_used = discovery_bytes - bytes_left;
+        let tools_used = discovery_tools - remaining_tools;
+        let bytes_left = (host.retrieval.content_bytes - bytes_used).min(ROUND_BYTES);
+        let remaining_tools = (host.retrieval.max_files - tools_used).min(2);
+        (remaining_tools > 0 && bytes_left >= 512).then(|| final_check::Pending {
+            question: report.summary.clone(), user, ledger, bytes_left, remaining_tools,
+        })
+    };
     if !initial.is_empty() {
         let mut extended = ledger.clone();
         let support = tools::semantic_results(initial, &mut extended, bytes_left.min(8192));
@@ -1022,11 +1035,9 @@ async fn part(
                             crate::telemetry::record(json!({"kind":"review.semantic_evidence",
                                 "sources":semantic_sources.len(),"findings_with_matching_source":cited}))?;
                         }
-                        if question && remaining_tools > 0 && bytes_left >= 512 {
+                        if question {
                             if let Some(slot) = check {
-                                *slot = Some(final_check::Pending {
-                                    question: report.summary.clone(), user, ledger, bytes_left, remaining_tools,
-                                });
+                                *slot = prepare_check(&report, user, ledger, bytes_left, remaining_tools);
                             }
                         }
                         return Ok(Some(report));
@@ -1126,12 +1137,8 @@ async fn part(
                 // Retain the original uncertainty. A miss must not trigger
                 // another billable turn with the same context.
                 let report = finish(*submission, &ledger, model, job, (target, base), diff, limits)?;
-                if remaining_tools > 0 && bytes_left >= 512 {
-                    if let Some(slot) = check {
-                        *slot = Some(final_check::Pending {
-                            question: report.summary.clone(), user, ledger, bytes_left, remaining_tools,
-                        });
-                    }
+                if let Some(slot) = check {
+                    *slot = prepare_check(&report, user, ledger, bytes_left, remaining_tools);
                 }
                 return Ok(Some(report));
             }
