@@ -742,6 +742,9 @@ async fn part(
     } else {
         prompts::review_system_prompt(&prompt.nonce, limits.language)
     };
+    if agent && (job.followup.is_some() || !job.prior_findings.is_empty()) {
+        system.push_str("\nAn open prior thread alone does not make the current review incomplete. Leave unverified repairs out of resolved_findings. Use needs_evidence only if the missing fact blocks assessment of the current edits. Keep the outstanding question in the summary only. Base scores and alignment on established facts.\n");
+    }
     if let Some(locale) = &limits.locale {
         system = prompts::pinned_language_prompt(&system, locale);
     }

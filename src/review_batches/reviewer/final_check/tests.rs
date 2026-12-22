@@ -204,6 +204,51 @@ fn rust_anything_2714_real_locked_parser_chain() {
     assert!(fresh.resolution(&reply.to_string(), QUESTION, "").is_some());
 }
 
+fn mock_reviewer(
+    respond: impl Fn(usize, &str) -> Value + Send + 'static,
+) -> (ReviewModel, impl FnOnce() -> usize) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    use aws_sdk_bedrockruntime::{
+        config::{Credentials, Region},
+        Client, Config,
+    };
+    let model = ReviewModel::with_test_client(Client::from_conf(
+        Config::builder()
+            .behavior_version_latest()
+            .region(Region::new("us-east-1"))
+            .retry_config(aws_config::retry::RetryConfig::disabled())
+            .credentials_provider(Credentials::new("fixture", "fixture", None, None, "test"))
+            .endpoint_url(format!("http://{address}"))
+            .build(),
+    ));
+    let server = std::thread::spawn(move || {
+        let mut turns = 0;
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            if stream.peek(&mut [0]).unwrap() == 0 {
+                break;
+            }
+            let (request, body) = crate::review_batches::tests::read_request(&stream);
+            let response = if request.contains("/count-tokens ") {
+                json!({"inputTokens":1000})
+            } else {
+                let user = body["messages"][0]["content"][0]["text"].as_str().unwrap();
+                let reply = respond(turns, user);
+                turns += 1;
+                json!({"output":{"message":{"role":"assistant","content":[{"text":reply.to_string()}]}},
+                    "stopReason":"end_turn","usage":{"inputTokens":50,"outputTokens":10,"totalTokens":60}})
+            }.to_string();
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
+        }
+        turns
+    });
+    (model, move || {
+        drop(std::net::TcpStream::connect(address));
+        server.join().unwrap()
+    })
+}
+
 // erkamyaman/rust-anything#2714. Both investigation rounds are spent on
 // local code. A clean supplemental diff pass alone must not clear the gap.
 #[tokio::test]
@@ -268,90 +313,62 @@ async fn rust_anything_2714_checks_staged_manifest_after_both_rounds() {
         }
         let mut limits = RequestLimits::new(None, &host);
         limits.crate_cache = (mode != "no_cache").then(|| cache.path().to_owned());
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        use aws_sdk_bedrockruntime::{
-            config::{Credentials, Region},
-            Client, Config,
-        };
-        let model = ReviewModel::with_test_client(Client::from_conf(
-            Config::builder()
-                .behavior_version_latest()
-                .region(Region::new("us-east-1"))
-                .retry_config(aws_config::retry::RetryConfig::disabled())
-                .credentials_provider(Credentials::new("fixture", "fixture", None, None, "test"))
-                .endpoint_url(format!("http://{address}"))
-                .build(),
-        ));
-        let server = std::thread::spawn(move || {
-            let mut turns = 0;
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                if stream.peek(&mut [0]).unwrap() == 0 {
-                    break;
-                }
-                let (request, body) = crate::review_batches::tests::read_request(&stream);
-                let response = if request.contains("/count-tokens ") {
-                    json!({"inputTokens":1000})
+        let (model, finish_calls) = mock_reviewer(move |turns, user| match turns {
+            0 | 1 => {
+                let symbol = if turns == 0 {
+                    "strip_unit"
                 } else {
-                    let user = body["messages"][0]["content"][0]["text"].as_str().unwrap();
-                    let reply = match turns {
-                        0 | 1 => {
-                            let symbol = if turns == 0 {"strip_unit"} else {"without_bom"};
-                            let mut requests = vec![json!({"tool":"find_references","query":symbol})];
-                            if matches!(mode,"last_slot"|"all_used"|"host_limit") {
-                                let count = if turns == 0 || mode == "all_used" { 6 } else { 5 };
-                                for i in 1..count {
-                                    requests.push(json!({"tool":"list_files","query":format!("module_{turns}_{i}")}));
-                                }
-                            }
-                            json!({"requests":requests})
-                        },
-                        2 => {
-                            assert!(
-                                user.contains("\"rounds_left\":0") && user.contains("staged.parse()"),
-                                "{user}"
-                            );
-                            json!({"submit_review":{"summary":QUESTION,"decision":"needs_evidence","findings":[],"scores":{
-                                "code_quality":{"score":5,"rationale":"Narrow change"},"security":{"score":5,"rationale":"No exposure"}}}})
-                        }
-                        3 => {
-                            assert!(user.contains("known_candidates"));
-                            json!({"summary":"Looks fine","decision":"ready","findings":[]})
-                        }
-                        4 => {
-                            let input: Value =
-                                serde_json::from_str(user.lines().last().unwrap()).unwrap();
-                            assert_eq!(input["question"], QUESTION);
-                            let sources = input["fresh_sources"].as_array().unwrap();
-                            assert_eq!(sources[0]["content"], IMPORT);
-                            let index = sources
-                                .iter()
-                                .position(|s| {
-                                    s["content"].as_str().unwrap().contains("starts_with(BOM)")
-                                })
-                                .unwrap();
-                            let quote = if mode == "bad_quote" {
-                                "reject(BOM)"
-                            } else {
-                                "input.as_bytes().starts_with(BOM)"
-                            };
-                            if mode == "unresolved" {
-                                json!({"status":"unresolved"})
-                            } else {
-                                json!({"status":"resolved","summary":"Discovery strips the BOM. The staged parser already skips it.",
-                                "evidence":[{"source":1,"quote":"Document::parse(s)?"},{"source":index,"quote":quote}]})
-                            }
-                        }
-                        _ => panic!("unexpected model turn"),
+                    "without_bom"
+                };
+                let mut requests = vec![json!({"tool":"find_references","query":symbol})];
+                if matches!(mode, "last_slot" | "all_used" | "host_limit") {
+                    let count = if turns == 0 || mode == "all_used" {
+                        6
+                    } else {
+                        5
                     };
-                    turns += 1;
-                    json!({"output":{"message":{"role":"assistant","content":[{"text":reply.to_string()}]}},
-                        "stopReason":"end_turn","usage":{"inputTokens":50,"outputTokens":10,"totalTokens":60}})
-                }.to_string();
-                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
+                    for i in 1..count {
+                        requests.push(
+                            json!({"tool":"list_files","query":format!("module_{turns}_{i}")}),
+                        );
+                    }
+                }
+                json!({"requests":requests})
             }
-            turns
+            2 => {
+                assert!(
+                    user.contains("\"rounds_left\":0") && user.contains("staged.parse()"),
+                    "{user}"
+                );
+                json!({"submit_review":{"summary":QUESTION,"decision":"needs_evidence","findings":[],"scores":{
+                                "code_quality":{"score":5,"rationale":"Narrow change"},"security":{"score":5,"rationale":"No exposure"}}}})
+            }
+            3 => {
+                assert!(user.contains("known_candidates"));
+                json!({"summary":"Looks fine","decision":"ready","findings":[]})
+            }
+            4 => {
+                let input: Value = serde_json::from_str(user.lines().last().unwrap()).unwrap();
+                assert_eq!(input["question"], QUESTION);
+                let sources = input["fresh_sources"].as_array().unwrap();
+                assert_eq!(sources[0]["content"], IMPORT);
+                let index = sources
+                    .iter()
+                    .position(|s| s["content"].as_str().unwrap().contains("starts_with(BOM)"))
+                    .unwrap();
+                let quote = if mode == "bad_quote" {
+                    "reject(BOM)"
+                } else {
+                    "input.as_bytes().starts_with(BOM)"
+                };
+                if mode == "unresolved" {
+                    json!({"status":"unresolved"})
+                } else {
+                    json!({"status":"resolved","summary":"Discovery strips the BOM. The staged parser already skips it.",
+                                "evidence":[{"source":1,"quote":"Document::parse(s)?"},{"source":index,"quote":quote}]})
+                }
+            }
+            _ => panic!("unexpected model turn"),
         });
         let result = super::super::run(
             &model,
@@ -368,8 +385,7 @@ async fn rust_anything_2714_checks_staged_manifest_after_both_rounds() {
             &mut limits,
         )
         .await;
-        drop(std::net::TcpStream::connect(address));
-        let calls = server.join().unwrap();
+        let calls = finish_calls();
         let report = result.unwrap();
         assert_eq!(
             calls,
@@ -450,4 +466,150 @@ async fn local_check_only_cites_new_source_from_the_reviewed_head() {
     pending.ledger.clear();
     pending.user = earlier;
     assert!(collect(&mut repo, &mut pending, None).await.is_none());
+}
+
+// PR #334, reduced to a documentation follow-up. The captured excerpt lacks
+// a heading. Only a separate, pinned passage can tie the option to its profile.
+#[tokio::test]
+async fn wiki_334_checks_lowercase_profile_after_followup_without_closing_other_threads() {
+    const GAP: &str = "The follow-up clarifies IDA support. Confirm whether the hexrays profile accepts the idat option.";
+    const PASSAGE: &str = "The hexrays profile supports both idalib and idat backends.";
+    const EXCERPT: &str = "This profile supports both idalib and idat backends.";
+    const PAGE: &str = "The `hexrays` profile accepts `idat`.";
+    for mode in [
+        "verified",
+        "prior_only",
+        "scope_only",
+        "missing",
+        "exhausted",
+        "bad_quote",
+        "extra_thread",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = if mode == "missing" { EXCERPT } else { PASSAGE };
+        let mut job = crate::review_batches::source_fixture::trees(
+            dir.path(),
+            &[
+                ("guide.md", b"Old text", PAGE.as_bytes()),
+                ("excerpt.md", EXCERPT.as_bytes(), EXCERPT.as_bytes()),
+                ("provider.md", PASSAGE.as_bytes(), provider.as_bytes()),
+            ],
+        );
+        if mode != "prior_only" {
+            job.followup = Some(
+                serde_json::from_value(json!({
+                    "incremental":true,"previous_head":"a".repeat(40),
+                    "ranges":[{"path":"guide.md","start_line":1,"end_line":1}]
+                }))
+                .unwrap(),
+            );
+        }
+        if mode != "scope_only" {
+            for thread in ["fixed", "open"] {
+                job.prior_findings.push(crate::config::PriorFinding {
+                    thread: thread.into(),
+                    path: "guide.md".into(),
+                    title: "Profile".into(),
+                    reason: "Ambiguous backend".into(),
+                    suggestion: "Name the profile".into(),
+                });
+            }
+        }
+        let diff = DiffSummary {
+            files: vec![ChangedFile {
+                path: "guide.md".into(),
+                base_path: "guide.md".into(),
+                kind: "modified".into(),
+                unknown: false,
+                excerpt: String::new(),
+                hunk_text: format!("@@ -1 +1 @@\n-Old text\n+{PAGE}\n"),
+                edits: vec![crate::git::parse_hunk_header("-1 +1 @@").unwrap()],
+            }],
+        };
+        let head = PinnedHead {
+            dir: dir.path(),
+            token: "",
+            policy: None,
+        };
+        let mut host: HostConfig =
+            serde_json::from_str(include_str!("../../../../examples/host.example.json")).unwrap();
+        host.review_strategy = ReviewStrategy::Agentic;
+        host.retrieval.max_files = if mode == "exhausted" { 2 } else { 4 };
+        host.retrieval.content_bytes = 48_000;
+        let (model, finish_calls) = mock_reviewer(move |turn, user| match turn {
+            0 => json!({"requests":[{"tool":"read_file","path":"guide.md","start":1}]}),
+            1 => json!({"requests":[{"tool":"read_file","path":"excerpt.md","start":1}]}),
+            2 => {
+                assert!(user.contains(EXCERPT) && user.contains("\"rounds_left\":0"));
+                let resolved = if mode == "scope_only" {
+                    json!([])
+                } else {
+                    json!([{"thread":"fixed","location":"A1","explanation":"The guide names the profile."}])
+                };
+                json!({"submit_review":{"summary":GAP,"decision":"needs_evidence","findings":[],
+                    "resolved_findings":resolved,"scores":{
+                    "code_quality":{"score":5,"rationale":"Clearer wording"},
+                    "security":{"score":5,"rationale":"No exposure"}}}})
+            }
+            3 => {
+                let input: Value = serde_json::from_str(user.lines().last().unwrap()).unwrap();
+                assert_eq!(input["question"], GAP);
+                assert_eq!(input["fresh_sources"][0]["path"], "provider.md");
+                assert_eq!(input["fresh_sources"][0]["content"], PASSAGE);
+                let quote = if mode == "bad_quote" {
+                    "idat is required"
+                } else {
+                    PASSAGE
+                };
+                let mut answer = json!({"status":"resolved","summary":"The provider confirms both backends.",
+                    "evidence":[{"source":0,"quote":quote}]});
+                if mode == "extra_thread" {
+                    answer["resolved_findings"] = json!([{"thread":"open"}]);
+                }
+                answer
+            }
+            _ => panic!("unexpected model turn"),
+        });
+        let result = super::super::run(
+            &model,
+            &host,
+            &job,
+            "Clarify provider support",
+            "",
+            &diff,
+            &[],
+            &job.target_revision(),
+            &SourceRevision::default(),
+            None,
+            Some(&head),
+            &mut RequestLimits::new(None, &host),
+        )
+        .await;
+        assert_eq!(
+            finish_calls(),
+            if matches!(mode, "missing" | "exhausted") {
+                3
+            } else {
+                4
+            },
+            "{mode}"
+        );
+        let report = result.unwrap();
+        assert!(report.findings.is_empty());
+        assert_eq!(
+            report.resolved_findings.len(),
+            usize::from(mode != "scope_only")
+        );
+        if mode != "scope_only" {
+            assert_eq!(report.resolved_findings[0].thread, "fixed");
+        }
+        if matches!(mode, "verified" | "prior_only" | "scope_only") {
+            assert_eq!(report.decision, Decision::ReadyForReview);
+            assert!(report.run.coverage_complete && report.verification_gaps.is_empty());
+        } else {
+            assert_eq!(report.decision, Decision::NeedsEvidence);
+            assert_eq!(report.summary, GAP);
+            assert!(!report.run.coverage_complete && report.verification_gaps[0].blocking);
+        }
+    }
 }

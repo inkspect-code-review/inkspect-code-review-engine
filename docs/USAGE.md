@@ -340,6 +340,8 @@ and assessment. This check can use up to two additional lookups and
 24,000 bytes within the remaining host retrieval and request budgets.
 Exhausting the two discovery rounds alone does not disable this check.
 The engine looks up identifiers from the question at the reviewed head.
+It can recognize lowercase names marked as inline code in the patch
+even when the question omits the backticks.
 For an imported Rust type parsed with `.parse::<Type>()`, it can also
 trace `FromStr` and a direct dependency in the offline cache described
 above. This lookup needs a unique lock entry and matching archive checksum
@@ -349,8 +351,12 @@ The final call must explain the result and quote the new source. A parser
 check needs quotes from both the entry point and the disputed behavior.
 A clean supplemental pass alone cannot close a gap. Missing sources,
 budget limits and unsupported answers preserve the original decision.
-The journal records the outcome in `review.final_check`. Split reviews,
-follow-ups and reviews with candidates keep their existing checks.
+The same check applies to follow-ups and reviews with prior findings.
+It can clear the current coverage gap without changing which prior
+threads the reviewer explicitly verified as fixed. It does not open
+external links to corroborate documentation. The journal records the
+outcome in `review.final_check`. Split reviews and reviews with candidates
+keep their existing checks.
 
 The model must cite an added-line ID for each finding. Unknown source
 IDs cannot produce links. A source link establishes what the reviewer saw.
