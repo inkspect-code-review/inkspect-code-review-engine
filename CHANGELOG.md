@@ -9,6 +9,7 @@ link related commits where available; do not invent released version numbers.
 
 ## [0.3.31](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.30...v0.3.31) — 2026-12-22
 
+- 2026-12-22 — Run Rust CI on Linux only. Keep the release build and version checks on main.
 - 2026-12-22 — Run the final evidence check on eligible Agentic follow-ups and reviews with prior findings. Recognize lowercase names from inline code in the patch. Cover documentation attribution, missing evidence, exhausted lookups and preservation of verified thread resolutions.
 
 ## [0.3.30](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.29...v0.3.30) — 2026-12-22

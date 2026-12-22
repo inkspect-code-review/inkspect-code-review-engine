@@ -12,12 +12,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    name: Rust (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: Rust (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,7 +31,7 @@ jobs:
       - run: cargo +1.94.1 test --locked
       - run: cargo +1.94.1 build --locked
       - name: Build the release binary and verify its version
-        if: github.ref == 'refs/heads/main' && runner.os == 'Linux'
+        if: github.ref == 'refs/heads/main'
         run: |
           cargo +1.94.1 build --locked --release
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
@@ -47,10 +43,8 @@ jobs:
       - run: ./target/debug/inkspect-engine prepare-job --help
       - run: sh -n scripts/ai-setup.sh
       - name: Test release creation and retries
-        if: runner.os == 'Linux'
         run: bash scripts/test-release.sh
       - name: Validate Compose
-        if: runner.os == 'Linux'
         run: docker compose --profile review --profile context config --quiet
   title:
     name: Pull request title

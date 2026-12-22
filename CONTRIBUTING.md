@@ -35,7 +35,7 @@ parsing. Do not add automatic retries of ambiguous paid requests or GitHub write
 
 Choose the next semantic version for each production engine build. Update the package version in
 `Cargo.toml`, the local crate entry in `Cargo.lock`, and the matching version section in
-`CHANGELOG.md` together. After Linux and macOS CI pass on main, CI publishes the tested commit
+`CHANGELOG.md` together. After Linux CI passes on main, CI publishes the tested commit
 as `v<package version>` on GitHub. Retrying the same version resumes its existing release.
 Documentation-only commits can reuse a release when the engine build inputs are identical.
 
