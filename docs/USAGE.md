@@ -498,7 +498,17 @@ revision. It checks for shared source evidence, similar diagnoses and similar
 remedies. Matching candidates retain the higher severity and, at equal severity,
 the wider location. The journal records the number removed in
 `review.duplicates_removed`. This comparison uses no model requests.
-The final assessment sees the remaining findings.
+
+#### Duplicate findings after additional discovery
+
+When a snapshot or diff discovery pass completes, Agentic can ask the review
+model to compare verified findings before the final assessment. This applies
+to both CLI and excerpt verification. Eligible pairs have overlapping ranges
+or sit on adjacent lines covered by a single head excerpt that both cite.
+The model must identify the same faulty operation with one correction that
+resolves both claims. The engine combines their evidence and records each
+merge in `review.repeat`. If the budget prevents comparison or the reply
+is invalid, both findings stay in the report.
 
 ### PR vector reuse and on-demand search
 

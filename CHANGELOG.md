@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.30](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.29...v0.3.30) — 2026-12-22
+
+- 2026-12-22 — Compare verified hybrid findings on adjacent lines when both cite the same source excerpt covering those lines. Merge evidence only when one correction resolves both findings.
+
 ## [0.3.29](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.28...v0.3.29) — 2026-12-21
 
 - 2026-12-19 — Keep the final evidence check available after both discovery rounds when the host still permits source reads. Test nearly exhausted and fully exhausted discovery rounds and enforce the host limit.
