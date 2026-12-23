@@ -339,7 +339,11 @@ and no findings, the engine can make one final model call after discovery
 and assessment. This check can use up to two additional lookups and
 24,000 bytes within the remaining host retrieval and request budgets.
 Exhausting the two discovery rounds alone does not disable this check.
-The engine looks up identifiers from the question at the reviewed head.
+With a repository index and remaining query allowance, the final check
+can spend one lookup on a semantic search for the outstanding question.
+It checks repository hits against the reviewed head before reranking and
+excludes PR diff fragments from this search. Remaining lookups can search
+for exact identifiers even if the semantic service is unavailable.
 It can recognize lowercase names marked as inline code in the patch
 even when the question omits the backticks.
 For an imported Rust type parsed with `.parse::<Type>()`, it can also
@@ -355,6 +359,7 @@ The same check applies to follow-ups and reviews with prior findings.
 It can clear the current coverage gap without changing which prior
 threads the reviewer explicitly verified as fixed. It does not open
 external links to corroborate documentation. The journal records the
+search method and fresh source count in `review.final_lookup` and the
 outcome in `review.final_check`. Split reviews and reviews with candidates
 keep their existing checks.
 
@@ -517,6 +522,11 @@ merge in `review.repeat`. If the budget prevents comparison or the reply
 is invalid, both findings stay in the report.
 
 ### PR vector reuse and on-demand search
+
+Agentic keeps documentation-only changes in the primary review while
+making them searchable. A Markdown follow-up can search both the PR
+and the indexed repository, even when no implementation files changed.
+Repository evidence for these reviews follows relevance order.
 
 With a CLI verifier and a repository index, Agentic spends one available
 query before discovery to find additional source context for the first part.

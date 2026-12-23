@@ -30,6 +30,20 @@ pub struct Bedrock {
 }
 
 impl Bedrock {
+    #[cfg(test)]
+    pub(crate) fn with_test_client(client: Client, dimensions: u32) -> Self {
+        Self {
+            document_rate: super::embedding_rate::DocumentRate::new("us-east-1", "mock"),
+            index_concurrency: 1,
+            embed_client: client.clone(),
+            rerank_client: client,
+            embed_model: "mock-embed".into(),
+            rerank_model: "mock-rerank".into(),
+            dimensions,
+            adaptive_document_rate: false,
+        }
+    }
+
     pub async fn new(
         embed_region: &str,
         embed_model: &str,

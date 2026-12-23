@@ -1590,6 +1590,9 @@ mod tests {
                 size = length.trim().parse().unwrap();
             }
         }
+        if request.starts_with("GET ") && size == 0 {
+            return (request, Value::Null);
+        }
         let mut bytes = vec![0; size];
         reader.read_exact(&mut bytes).unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();

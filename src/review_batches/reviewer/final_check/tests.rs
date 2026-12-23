@@ -204,16 +204,12 @@ fn rust_anything_2714_real_locked_parser_chain() {
     assert!(fresh.resolution(&reply.to_string(), QUESTION, "").is_some());
 }
 
-fn mock_reviewer(
-    respond: impl Fn(usize, &str) -> Value + Send + 'static,
-) -> (ReviewModel, impl FnOnce() -> usize) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
+fn test_client(address: std::net::SocketAddr) -> aws_sdk_bedrockruntime::Client {
     use aws_sdk_bedrockruntime::{
         config::{Credentials, Region},
         Client, Config,
     };
-    let model = ReviewModel::with_test_client(Client::from_conf(
+    Client::from_conf(
         Config::builder()
             .behavior_version_latest()
             .region(Region::new("us-east-1"))
@@ -221,7 +217,15 @@ fn mock_reviewer(
             .credentials_provider(Credentials::new("fixture", "fixture", None, None, "test"))
             .endpoint_url(format!("http://{address}"))
             .build(),
-    ));
+    )
+}
+
+fn mock_reviewer(
+    respond: impl Fn(usize, &str) -> Value + Send + 'static,
+) -> (ReviewModel, impl FnOnce() -> usize) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let model = ReviewModel::with_test_client(test_client(address));
     let server = std::thread::spawn(move || {
         let mut turns = 0;
         for stream in listener.incoming() {
@@ -445,6 +449,7 @@ async fn local_check_only_cites_new_source_from_the_reviewed_head() {
         ledger: Ledger::new(),
         bytes_left: 4000,
         remaining_tools: 1,
+        semantic_left: 0,
     };
     let fresh = collect(&mut repo, &mut pending, None).await.unwrap();
     let answer = |quote: &str| {
@@ -613,3 +618,5 @@ async fn wiki_334_checks_lowercase_profile_after_followup_without_closing_other_
         }
     }
 }
+
+mod semantic;

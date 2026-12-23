@@ -14,6 +14,7 @@ pub(crate) struct Index {
     db: Qdrant,
     provider: Bedrock,
     candidates: usize,
+    prefer_implementation: bool,
 }
 
 #[derive(Clone)]
@@ -36,12 +37,19 @@ pub(crate) async fn prepare(
     let namespace = Namespace::for_revision(&job.target_revision());
     let mut context = Context::new(cfg);
     let mut parts = collect(files, "semantic", &mut context, job, limit, manifest.as_ref())?;
-    if !parts
-        .iter()
-        .any(|part| implementation(&part.file.path))
-    {
+    let prefer_implementation = parts.iter().any(|part| implementation(&part.file.path));
+    if !prefer_implementation {
+        // The pipeline removes contextual documents from the primary diff.
+        // A documentation-only review needs both that diff and the index.
         context.documents.clear();
-        return Ok(context);
+        if !parts.iter().any(|part| {
+            let path = &part.file.path;
+            documentation(path)
+                || path.to_ascii_lowercase().ends_with(".mdx")
+                || path.rsplit('/').next().is_some_and(|s| s.eq_ignore_ascii_case("README"))
+        }) {
+            return Ok(context);
+        }
     }
     let route = format!("/collections/{}_review", schema.collection());
     db.ensure_at(&schema, &route).await?;
@@ -89,6 +97,7 @@ pub(crate) async fn prepare(
         db,
         provider,
         candidates: cfg.candidates.min(8),
+        prefer_implementation,
     });
     Ok(context)
 }
@@ -326,7 +335,7 @@ impl Index {
                 .await?;
             super::super::review::validate_ranking(&ranked, texts.len())?;
             let mut ranked = ranked;
-            if seen.is_some() {
+            if seen.is_some() && self.prefer_implementation {
                 ranked.sort_by_key(|&(i, _)| !implementation(&hits[i].source.path));
             }
             let mut seen = HashSet::new();
@@ -412,6 +421,7 @@ mod tests {
                     .await
                     .unwrap(),
                 candidates: 0,
+                prefer_implementation: true,
             }
         }
     }

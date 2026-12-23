@@ -783,13 +783,13 @@ async fn part(
     let mut remaining_tools = discovery_tools;
     // The two discovery rounds cap what the model can request. The final
     // engine lookup may use up to two reads from the unused host allowance.
-    let prepare_check = |report: &Report, user, ledger, bytes_left: usize, remaining_tools: usize| {
+    let prepare_check = |report: &Report, user, ledger, bytes_left: usize, remaining_tools: usize, semantic_left| {
         let bytes_used = discovery_bytes - bytes_left;
         let tools_used = discovery_tools - remaining_tools;
         let bytes_left = (host.retrieval.content_bytes - bytes_used).min(ROUND_BYTES);
         let remaining_tools = (host.retrieval.max_files - tools_used).min(2);
         (remaining_tools > 0 && bytes_left >= 512).then(|| final_check::Pending {
-            question: report.summary.clone(), user, ledger, bytes_left, remaining_tools,
+            question: report.summary.clone(), user, ledger, bytes_left, remaining_tools, semantic_left,
         })
     };
     if !initial.is_empty() {
@@ -1040,7 +1040,7 @@ async fn part(
                         }
                         if question {
                             if let Some(slot) = check {
-                                *slot = prepare_check(&report, user, ledger, bytes_left, remaining_tools);
+                                *slot = prepare_check(&report, user, ledger, bytes_left, remaining_tools, semantic_left);
                             }
                         }
                         return Ok(Some(report));
@@ -1141,7 +1141,8 @@ async fn part(
                 // another billable turn with the same context.
                 let report = finish(*submission, &ledger, model, job, (target, base), diff, limits)?;
                 if let Some(slot) = check {
-                    *slot = prepare_check(&report, user, ledger, bytes_left, remaining_tools);
+                    // Early recovery already tried the same repository query.
+                    *slot = prepare_check(&report, user, ledger, bytes_left, remaining_tools, 0);
                 }
                 return Ok(Some(report));
             }

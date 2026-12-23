@@ -79,6 +79,8 @@ where
             "-c",
             "core.quotePath=false",
             "-c",
+            "http.followRedirects=false",
+            "-c",
             "protocol.allow=never",
             "-c",
             "protocol.https.allow=always",

@@ -69,7 +69,7 @@ impl Qdrant {
     }
 
     #[cfg(test)]
-    pub(super) fn test_server(endpoint: String) -> Self {
+    pub(crate) fn test_server(endpoint: String) -> Self {
         assert!(endpoint.starts_with("http://127.0.0.1:"));
         Self {endpoint,api_key:None,client:reqwest::Client::new()}
     }
