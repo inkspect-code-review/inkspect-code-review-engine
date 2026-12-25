@@ -431,14 +431,7 @@ async fn match_parts(
             points.push(json!({"id":part.id,"vector":vector,
                 "payload":{"scope":scope,"document":part.doc,"expires":now+86400}}));
         }
-        completed(
-            p.qdrant
-                .put(
-                    &format!("{route}/points?wait=true"),
-                    &json!({"points":points}),
-                )
-                .await?,
-        )?;
+        completed(p.qdrant.put_review_points(route, points).await?)?;
     }
     totals.record()?;
     let by_id: HashMap<_, _> = parts.iter().map(|v| (v.id.as_str(), v)).collect();

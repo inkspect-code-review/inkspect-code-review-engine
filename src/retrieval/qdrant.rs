@@ -15,6 +15,10 @@ const MANIFEST_PREFIX: &str = "manifest";
 #[path = "review_pipeline_tests.rs"]
 mod review_pipeline_tests;
 
+#[cfg(test)]
+#[path = "qdrant_write_tests.rs"]
+mod qdrant_write_tests;
+
 /// Resolved manifest describing the current index snapshot for a repository.
 #[derive(Default)]
 pub struct Manifest {
@@ -354,26 +358,52 @@ impl Qdrant {
     // ---- Write path (repository indexing) --------------------------------
     //
     pub(super) async fn put(&self, route: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
-        let mut req = self
-            .client
-            .put(format!("{}{}", self.endpoint, route))
-            .json(body);
-        if let Some(key) = &self.api_key {
-            req = req.header("api-key", key);
-        }
-        let res = req
-            .send()
-            .await
-            .map_err(|_| err(Code::Retrieval, "qdrant unavailable"))?;
-        if res.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(serde_json::Value::Null);
-        }
-        if !res.status().is_success() {
-            return Err(err(Code::Retrieval, "qdrant put failed"));
-        }
-        let envelope: QdrantEnvelope = res
-            .json()
-            .await
+        self.put_with_backoff(route, body, &[]).await
+    }
+
+    // PR points are keyed by content or by review scope. Replaying the same
+    // batch after a lost response never repeats embedding or moves a manifest.
+    pub(super) async fn put_review_points(
+        &self, collection: &str, points: Vec<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        self.put_with_backoff(
+            &format!("{collection}/points?wait=true"),
+            &serde_json::json!({"points":points}),
+            &[100, 200, 400],
+        ).await
+    }
+
+    async fn put_with_backoff(
+        &self, route: &str, body: &serde_json::Value, delays_ms: &[u64],
+    ) -> Result<serde_json::Value> {
+        let url = format!("{}{}", self.endpoint, route);
+        let mut delays = delays_ms.iter();
+        let bytes = loop {
+            let mut req = self.client.put(&url).json(body);
+            if let Some(key) = &self.api_key {
+                req = req.header("api-key", key);
+            }
+            let retryable = match req.send().await {
+                Ok(res) if res.status() == reqwest::StatusCode::NOT_FOUND => {
+                    return Ok(serde_json::Value::Null);
+                }
+                Ok(res) if !res.status().is_success() => {
+                    return Err(err(Code::Retrieval, "qdrant put failed"));
+                }
+                Ok(res) => match res.bytes().await {
+                    Ok(bytes) => break bytes,
+                    // A body read can fail after a successful HTTP header.
+                    // Only parse JSON after receiving the complete body.
+                    Err(_) => true,
+                },
+                Err(e) => e.is_request() || e.is_timeout() || e.is_body(),
+            };
+            let Some(&delay) = delays.next().filter(|_| retryable) else {
+                return Err(err(Code::Retrieval, "qdrant unavailable"));
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        };
+        let envelope: QdrantEnvelope = serde_json::from_slice(&bytes)
             .map_err(|_| err(Code::Retrieval, "qdrant response decode failed"))?;
         if envelope.status != "ok" {
             return Err(err(Code::Retrieval, "qdrant status not ok"));

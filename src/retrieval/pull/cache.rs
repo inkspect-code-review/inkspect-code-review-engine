@@ -113,13 +113,7 @@ pub(super) async fn page(
             points.push(json!({"id":id,"vector":v,"payload":{"kind":"review_document_v1","expires":now+LIFETIME}}));
             saved.insert(id.clone(), v);
         }
-        completed(
-            db.put(
-                &format!("{route}/points?wait=true"),
-                &json!({"points":points}),
-            )
-            .await?,
-        )?;
+        completed(db.put_review_points(route, points).await?)?;
     }
     let vectors = if need_vectors {
         ids.iter().map(|id| saved[id].clone()).collect()

@@ -7,6 +7,9 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.32](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.31...v0.3.32) — 2026-12-25
+
+- 2026-12-25 — Retry interrupted Qdrant writes for PR vectors up to three times with increasing delays. Reuse the same vectors and point IDs on every attempt.
 - 2026-12-23: Reject redirects when fetching missing source files, matching the existing clone settings.
 - 2026-12-22 — Enable Agentic semantic search for documentation-only changes while keeping them in the primary review. Search verified repository sources during the final evidence check within the existing query and lookup limits. Test Markdown follow-ups, stale results, repeated evidence and fallback to literal search.
 
