@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.33](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.32...v0.3.33) — 2026-12-27
+
+- 2026-12-27 — Compare verified findings across files when they share at least two source excerpts covering at least half the smaller citation set. Merge only when the reviewer confirms that one correction resolves both findings.
+
 ## [0.3.32](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.31...v0.3.32) — 2026-12-25
 
 - 2026-12-25 — Retry interrupted Qdrant writes for PR vectors up to three times with increasing delays. Reuse the same vectors and point IDs on every attempt.
