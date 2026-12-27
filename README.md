@@ -44,6 +44,10 @@ Place a UTF-8 `REVIEW.md` at the repository root for shared review criteria or i
 
 When a finding cites an applicable rule, its PR comment links to the verified line at that commit. Workspace rules marked for every PR enter every review part in full. Together those documents may contain up to 96,000 content bytes across 100 documents. For other documents the engine selects passages using changed paths and identifiers on added and removed lines. Configured retrieval can also rerank passages against the diff. Each review part receives matches for its own files; the same process runs when the repository has no review rules.
 
+## Forward engine errors
+
+[Configure error forwarding](docs/ERROR_FORWARDING.md) to write failures to a JSONL file or send them to an HTTPS webhook.
+
 ## Other workflows
 
 - [Run Agentic reviews on ReviewBench](docs/REVIEWBENCH.md).
@@ -53,26 +57,4 @@ When a finding cites an applicable rule, its PR comment links to the verified li
 - [Run with Docker Compose](docs/USAGE.md#docker-compose) or [use the engine in CI](docs/USAGE.md#self-hosting-and-ci).
 - [Integrate inline snapshot reviews](docs/USAGE.md#inline-snapshot-reviews-for-integrations) or [troubleshoot a run](docs/USAGE.md#troubleshooting).
 
-[MIT license](LICENSE) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
-[Support](SUPPORT.md) · [Changelog](CHANGELOG.md) · [Community guidelines](CODE_OF_CONDUCT.md)
-
-### Forward engine errors
-
-Set `INKSPECT_ERROR_FEED` to an append-only JSONL file in a private directory
-writable by the engine. A log shipper can tail this file and forward failures
-to another destination. For a direct JSON POST, set `INKSPECT_ERROR_WEBHOOK_URL`
-to an HTTPS receiver and optionally set `INKSPECT_ERROR_WEBHOOK_TOKEN` for
-bearer authentication. The engine attempts delivery once with a three-second
-timeout. Configure these options in the engine process environment. Workers
-with an isolated subprocess environment can ship the existing per-operation
-`usage.jsonl` files, selecting only `kind == "engine.failed"`.
-
-The normal per-operation usage journal receives the
-same event. On replay, use `event_id` to deduplicate records.
-
-Each `engine.failed` record includes `schema_version` (currently 1),
-`event_id`, `occurred_ms` (Unix milliseconds), `engine_version`, `code`
-and `diagnostic_code`, with `run_id` and the engine source location (`engine_source`) when available. Git failures can also carry `git.operation`,
-`git.cause`, `git.exit_code`, `git.signal` and `git.os_error`.
-Collectors should accept additional fields. Raw stderr and credentials stay
-out of the feed. A failed write is logged and preserves the engine exit status.
+[MIT license](https://github.com/inkspect-code-review/inkspect-code-review-engine/blob/main/LICENSE) · [Contributing](https://github.com/inkspect-code-review/inkspect-code-review-engine/blob/main/CONTRIBUTING.md) · [Security](https://github.com/inkspect-code-review/inkspect-code-review-engine/blob/main/SECURITY.md) · [Support](https://github.com/inkspect-code-review/inkspect-code-review-engine/blob/main/SUPPORT.md) · [Changelog](https://github.com/inkspect-code-review/inkspect-code-review-engine/blob/main/CHANGELOG.md) · [Community guidelines](https://github.com/inkspect-code-review/inkspect-code-review-engine/blob/main/CODE_OF_CONDUCT.md)
