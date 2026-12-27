@@ -7,6 +7,11 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.34](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.33...v0.3.34) — 2026-12-27
+
+- 2026-12-27 — Allow quoted API key prefixes and validation patterns in local snapshots. Keep rejecting keys with partial or complete values. Add regression tests for both cases.
+- 2026-12-27 — Use the current default HTTPS client for Amazon Bedrock and remove the legacy Rustls client from the SDK dependency graph.
+
 ## [0.3.33](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.32...v0.3.33) — 2026-12-27
 
 - 2026-12-27 — Compare verified findings across files when they share at least two source excerpts covering at least half the smaller citation set. Merge only when the reviewer confirms that one correction resolves both findings.
