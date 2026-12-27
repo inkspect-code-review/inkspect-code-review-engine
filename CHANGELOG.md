@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.36](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.35...v0.3.36) — 2026-12-27
+
+- 2026-12-27 — Recover omitted incremental review ranges from the pinned Git delta. Fall back to the full review when the requested ranges cannot be verified. Add regression tests for large files, edit boundaries and fallback behavior.
+
 ## [0.3.35](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.34...v0.3.35) — 2026-12-27
 
 - 2026-12-27 — Keep the standard @inkspectbot follow-up command for the renamed GitHub App.

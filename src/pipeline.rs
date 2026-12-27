@@ -19,6 +19,8 @@ use crate::retrieval::qdrant::Qdrant;
 use crate::retrieval::{Pipeline as Retrieval, Schema, SourceVerifier};
 use crate::{review, sandbox};
 
+mod incremental;
+
 // Use the actual previous-head patch as the primary input. Bring back just the
 // PR hunks needed to check diagnoses outside it. Open threads from older
 // reports may have only a path, so retain their historical hunks on that path.
@@ -184,11 +186,10 @@ pub(crate) async fn review_prepared(
     // The full diff, JSON envelopes and symbol index coexist while planning.
     // Bound raw source reads using the worker's configured memory allowance.
     let source_bytes = host.token_planned_review.then(|| u64::from(host.sandbox.memory_mib).saturating_mul(1024 * 1024) / 16);
-    let incremental = job.followup.as_ref().filter(|scope| scope.incremental);
-    let diff_base = incremental.map_or(job.base_sha.as_str(), |scope| &scope.previous_head);
-    let (mut diff, excluded_files) =
-        git::scoped_diff(repo_dir, diff_base, &job.head_sha, token, policy.as_ref(), source_bytes).await?;
-    if let Some(scope) = incremental {
+    let mut review_job = job.clone();
+    let (mut diff, excluded_files) = incremental::review_diff(repo_dir, &job.base_sha,
+        &job.head_sha, token, policy.as_ref(), source_bytes, &mut review_job.followup).await?;
+    if let Some(scope) = review_job.followup.as_ref().filter(|scope| scope.incremental) {
         let paths = scope.previous_findings.iter().filter_map(|f|
             f.current_location.as_ref().map(|loc| loc.path.as_str()))
             .chain(job.prior_findings.iter().map(|f| f.path.as_str())).collect::<std::collections::BTreeSet<_>>();
@@ -200,7 +201,7 @@ pub(crate) async fn review_prepared(
     }
     crate::telemetry::record(serde_json::json!({
         "kind":"review.scope", "head":job.head_sha, "base":job.base_sha,
-        "previous_review_head":job.followup.as_ref().map(|scope| &scope.previous_head),
+        "previous_review_head":review_job.followup.as_ref().map(|scope| &scope.previous_head),
         "excluded_files":excluded_files,
         "files":diff.files.iter().map(|f| serde_json::json!({"path":f.path,"base_path":f.base_path,
             "kind":f.kind,"limited":f.unknown,"edits":f.edits.iter().map(|e| serde_json::json!({
@@ -262,7 +263,6 @@ pub(crate) async fn review_prepared(
         }
     }
 
-    let mut review_job = job.clone();
     if let Some(policy) = &policy {
         review_job.finding_feedback.retain(|item| !policy.excluded(&item.finding.path)
             && item.current_location.as_ref().is_none_or(|loc| !policy.excluded(&loc.path)));

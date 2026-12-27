@@ -315,6 +315,9 @@ pub struct FollowupScope {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incremental: bool,
     pub previous_head: String,
+    /// Paths whose target ranges must come from the pinned previous-head diff.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derive_ranges_for: Vec<String>,
     #[serde(default)]
     pub previous_findings: Vec<PreviousDiagnosis>,
     pub ranges: Vec<crate::domain::Location>,
@@ -343,6 +346,9 @@ pub struct PublishedAdvice {
 impl FollowupScope {
     pub fn valid(&self) -> bool {
         valid_sha(&self.previous_head)
+            && (self.derive_ranges_for.is_empty() || (self.incremental
+                && self.derive_ranges_for.len() <= 512
+                && self.derive_ranges_for.iter().all(|p| !p.is_empty() && p.len() <= 1024)))
             && self.ranges.len() <= 512 && self.previous_findings.len() <= 200
             && self.previous_findings.iter().all(|f| !f.path.is_empty() && f.path.len() <= 1024
                 && f.title.len() + f.reason.len() <= 6144
