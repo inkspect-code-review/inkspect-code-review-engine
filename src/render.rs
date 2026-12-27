@@ -119,7 +119,7 @@ fn rule_link(finding: &Finding) -> Option<String> {
 
 fn app_login(value: &str) -> String {
     let name = value.trim().to_ascii_lowercase();
-    if name != "inkspectsi" && !name.is_empty() && name.len() <= 100
+    if !matches!(name.as_str(), "inkspect-ai-agent" | "inkspectsi") && !name.is_empty() && name.len() <= 100
         && name.as_bytes()[0].is_ascii_alphanumeric()
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
         name
@@ -611,7 +611,7 @@ mod tests {
     #[test]
     fn follow_up_uses_a_valid_explicit_app_mention() {
         assert_eq!(app_login(" Custom-Bot "), "custom-bot");
-        for value in ["", " InkspectSI ", "inkspectbot", "@everyone", "bad`slug", "bot\ncommand", "/bot"] {
+        for value in ["", " Inkspect-AI-Agent ", " InkspectSI ", "inkspectbot", "@everyone", "bad`slug", "bot\ncommand", "/bot"] {
             assert_eq!(app_login(value), "inkspectbot");
         }
     }
