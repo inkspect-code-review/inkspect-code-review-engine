@@ -267,7 +267,13 @@ impl Input {
         let encoded = serde_json::to_string(self).map_err(|_| invalid())?;
         if encoded.len() > 750_000
             || crate::retrieval::indexer::contains_secret(&encoded)
-            || encoded.contains("isk_live_")
+            // A quoted prefix or a validator pattern contains no key material.
+            // Reject even truncated keys, including ones adjacent to other text.
+            || encoded.match_indices("isk_live_").any(|(offset, prefix)| {
+                encoded.as_bytes().get(offset + prefix.len()).is_some_and(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+                })
+            })
         {
             return Err(invalid());
         }
@@ -619,6 +625,24 @@ mod tests {
     fn raw(reference: serde_json::Value) -> Raw {
         serde_json::from_value(serde_json::json!({"review":{"summary":"Updated","decision":"ready","findings":[]},"assessments":[{"criterion_id":"c1","status":"satisfied","reason":"Uses new","references":[reference]}]})).unwrap()
     }
+    #[test]
+    fn snapshot_distinguishes_key_prefix_examples_from_credentials() {
+        let mut i = input();
+        i.files[0].before = Some(r#"strings.HasPrefix(token, "isk_live_")"#.into());
+        i.files[0].after = Some(r#"pattern := "^isk_live_[a-f0-9]{64}$""#.into());
+        i.snapshot_id = digest(&i.files);
+        i.validate()
+            .expect("a quoted key prefix and validation pattern are source code");
+        i.files[0].after = Some(r#"return "isk_live_" + strings.Repeat(letter, 64)"#.into());
+        i.snapshot_id = digest(&i.files);
+        i.validate().expect("a test fixture creates a synthetic key at runtime");
+        for suffix in ["abc".to_string(), "a".repeat(64)] {
+            i.files[0].after = Some(format!("Authorization: Bearer isk_live_{suffix}"));
+            i.snapshot_id = digest(&i.files);
+            assert!(i.validate().is_err());
+        }
+    }
+
     #[test]
     fn digest_and_path_validation() {
         let mut i = input();
