@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "inkspect-engine"
-version = "0.3.36"
+version = "0.3.37"
 dependencies = [
  "anyhow",
  "aws-config",

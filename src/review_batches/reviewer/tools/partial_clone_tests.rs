@@ -2,6 +2,79 @@ use super::*;
 use std::io::Write;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_cannot_consume_the_entire_literal_lookup_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let metadata: Vec<_> = (0..26).map(|i| format!("a/snapshot-{i}.json")).collect();
+    let mut files: Vec<(&str, &[u8], &[u8])> = metadata
+        .iter()
+        .map(|s| (s.as_str(), b"wire_size".as_slice(), b"wire_size".as_slice()))
+        .collect();
+    const PRODUCER: &str = "pkg/stream/codec.py";
+    const BODY: &[u8] = b"def wire_size(data): return len(data.encode())";
+    files.push((PRODUCER, BODY, BODY));
+    files.push(("pkg/stream/send.py", b"before", b"after"));
+    let job = crate::review_batches::source_fixture::trees(dir.path(), &files);
+    let (diff, _) =
+        crate::git::diff_with_policy(dir.path(), &job.base_sha, &job.head_sha, "", None)
+            .await
+            .unwrap();
+    let head = PinnedHead {
+        dir: dir.path(),
+        token: "",
+        policy: None,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let index =
+        Index::literal_fixture(dir.path(), &job, Some(listener.local_addr().unwrap())).await;
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (_, body) = crate::review_batches::tests::read_request(&stream);
+        assert_eq!(body["filter"]["must"][0]["has_id"], json!([PRODUCER]));
+        let reply = json!({"status":"ok","result":{"points":[{"id":PRODUCER}]}}).to_string();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+    });
+    for partial in [false, true] {
+        let lookup = if partial {
+            let mut local = metadata.clone();
+            local.push("pkg/stream/send.py".into());
+            Lookup::partial_inventory(local)
+        } else {
+            Lookup::default()
+        };
+        let mut repo = Repository {
+            head: Some(&head),
+            job: &job,
+            diff: &diff,
+            related: vec![],
+            index: Some(&index),
+            queries_left: 0,
+            searches: HashMap::new(),
+            lookup,
+            opened: BTreeMap::new(),
+            opened_large: BTreeSet::new(),
+            head_paths: None,
+            base_paths: None,
+        };
+        let request = Tool::FindReferences {
+            query: "wire_size".into(),
+        };
+        let result = repo
+            .execute(&request, &mut Ledger::new(), 4800)
+            .await
+            .unwrap();
+        assert_eq!(
+            result["matches"][0]["path"], PRODUCER,
+            "{partial}: {result}"
+        );
+        assert!(result["matches"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("data.encode()"));
+    }
+    server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rustjx_88_finds_both_bootstrap_producers_after_reading_the_consumer() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -96,7 +169,7 @@ async fn check_bootstrap_sources(stub: Option<std::net::SocketAddr>) {
     let mut stale = job.clone();
     stale.head_sha = job.base_sha.clone();
     assert!(index
-        .literal_paths(&stale, "props_json", 6, |_| true)
+        .literal_paths(&stale, "props_json", 6, &SourceOrder::default(), |_| true)
         .await
         .unwrap()
         .is_empty());

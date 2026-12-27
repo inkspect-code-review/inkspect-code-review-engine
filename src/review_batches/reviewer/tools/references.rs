@@ -1,6 +1,6 @@
 //! Compact, line-addressed results from the pinned head. A lexical match
 //! helps locate evidence. It cannot establish which implementation runs.
-use super::{matches, snippet, Ledger};
+use super::{matches, snippet, Ledger, SourceOrder};
 use crate::review_focus::identifiers;
 use serde_json::Value;
 
@@ -166,13 +166,22 @@ pub(super) fn select<'a>(
     symbol: bool,
     ledger: &mut Ledger,
     mut left: usize,
+    order: &SourceOrder<'_>,
 ) -> Vec<Value> {
     let mut hits = Vec::new();
     for (path, first, text) in sources {
         collect(&mut hits, path, first, text, query, symbol, ledger);
     }
     // Prefer a full window over a clipped index excerpt at the same line.
-    hits.sort_by_key(|h| (h.kind, h.path, h.line, std::cmp::Reverse(h.text.len())));
+    hits.sort_by_cached_key(|h| {
+        (
+            h.kind,
+            order.rank(h.path),
+            h.path,
+            h.line,
+            std::cmp::Reverse(h.text.len()),
+        )
+    });
     let mut results = Vec::new();
     for hit in hits {
         if results.len() == MAX_RESULTS
@@ -232,6 +241,7 @@ mod tests {
             true,
             &mut ledger,
             4800,
+            &SourceOrder::default(),
         );
         assert_eq!(results.len(), 3);
         let body = json!(results).to_string();
@@ -265,14 +275,29 @@ mod tests {
         ];
         let mut ledger = Ledger::new();
         snippet("b.rs", true, 48, "resolve();", 48, &mut ledger).unwrap();
-        let hits = select(sources.into_iter(), "resolve", true, &mut ledger, 240);
+        let hits = select(
+            sources.into_iter(),
+            "resolve",
+            true,
+            &mut ledger,
+            240,
+            &SourceOrder::default(),
+        );
         assert!(json!(hits).to_string().len() <= 240);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0]["source"], "S2");
         assert_eq!(hits[0]["path"], "b.rs");
         assert_eq!(hits[0]["last"], 48);
         assert_eq!(ledger.len(), 2);
-        assert!(select(sources.into_iter(), "resolve", true, &mut ledger, 240).is_empty());
+        assert!(select(
+            sources.into_iter(),
+            "resolve",
+            true,
+            &mut ledger,
+            240,
+            &SourceOrder::default()
+        )
+        .is_empty());
         assert_eq!(ledger.len(), 2);
     }
 
@@ -286,6 +311,7 @@ mod tests {
             false,
             &mut ledger,
             4800,
+            &SourceOrder::default(),
         );
         assert_eq!(hits.len(), MAX_RESULTS);
         assert!(json!(hits).to_string().len() <= 4800);

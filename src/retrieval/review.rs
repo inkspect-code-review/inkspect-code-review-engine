@@ -101,7 +101,7 @@ fn is_manifest(path: &str) -> bool {
     matches!(path.rsplit('/').next().unwrap_or(path), "package.json" | "Cargo.toml" | "go.mod"
         | "pyproject.toml" | "requirements.txt" | "Gemfile" | "composer.json" | "Pipfile")
 }
-fn is_test(path: &str) -> bool {
+pub(super) fn is_test(path: &str) -> bool {
     let p = path.to_lowercase();
     p.split('/').any(|part| matches!(part, "test" | "tests" | "__tests__" | "spec" | "specs"))
         || [".test.", ".spec.", "_test.", "/test_"].iter().any(|s| p.contains(s)) || p.starts_with("test_")

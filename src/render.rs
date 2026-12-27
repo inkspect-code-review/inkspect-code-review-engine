@@ -306,6 +306,9 @@ fn render_parts(report: &Report, findings_only: bool) -> GithubSummaryParts {
 
     if !findings_only {
         for gap in &report.verification_gaps {
+            if gap.blocking && report.summary.contains(&gap.reason) {
+                continue;
+            }
             b.push_str(&format!("> {}: {}\n\n", labels.gap, md(&gap.reason)));
         }
     }

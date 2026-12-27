@@ -3,7 +3,42 @@
 use super::*;
 use crate::config::RetrievalConfig;
 use crate::retrieval::{qdrant::Qdrant, Embedder, Retrieved, Schema};
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
+
+// Proximity is a ranking hint, never permission to read or cite a path.
+#[derive(Default)]
+pub(crate) struct SourceOrder<'a> {
+    code: bool,
+    directories: HashSet<&'a str>,
+}
+
+impl<'a> SourceOrder<'a> {
+    pub(crate) fn new(paths: impl Iterator<Item = &'a str>) -> Self {
+        let mut order = Self::default();
+        for path in paths.filter(|path| implementation(path)) {
+            order.code = true;
+            order
+                .directories
+                .extend(path.match_indices('/').map(|(i, _)| &path[..i]));
+        }
+        order
+    }
+
+    pub(crate) fn rank(&self, path: &str) -> (bool, Reverse<usize>) {
+        if !self.code {
+            return (false, Reverse(0));
+        }
+        let shared = path
+            .match_indices('/')
+            .take_while(|(i, _)| self.directories.contains(&path[..*i]))
+            .count();
+        (
+            !implementation(path) || super::super::review::is_test(path),
+            Reverse(shared),
+        )
+    }
+}
 
 pub(crate) struct Index {
     manifest: Option<Manifest>,
@@ -149,6 +184,30 @@ async fn search_diff(
     Ok(hits.into_iter().take(limit).map(|(_, h)| h).collect())
 }
 
+fn prioritize_sources(
+    hits: &[Hit],
+    ranked: &mut [(usize, f64)],
+    order: &SourceOrder<'_>,
+    evidence: bool,
+) {
+    if evidence {
+        ranked.sort_by_key(|&(i, _)| order.rank(&hits[i].source.path));
+    } else {
+        // Reserve one slot for repository code. Keep the provider's
+        // relative ranking for the rest, including the diff.
+        let best = ranked
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(i, score))| score >= 0.05 && !hits[i].diff)
+            .min_by_key(|&(_, &(i, _))| order.rank(&hits[i].source.path));
+        if let Some((pos, &(i, _))) = best {
+            if !order.rank(&hits[i].source.path).0 {
+                ranked[..=pos].rotate_right(1);
+            }
+        }
+    }
+}
+
 impl Index {
     pub fn has_repository(&self) -> bool {
         self.manifest.is_some()
@@ -162,6 +221,7 @@ impl Index {
         job: &ReviewJob,
         query: &str,
         limit: usize,
+        order: &SourceOrder<'_>,
         include: impl Fn(&str) -> bool,
     ) -> Result<Vec<String>> {
         let Some(files) = self
@@ -172,18 +232,35 @@ impl Index {
         else {
             return Ok(Vec::new());
         };
-        let mut points = files
+        let mut candidates: Vec<_> = files
             .iter()
             .filter(|(path, file)| !file.points.is_empty() && include(path))
-            .flat_map(|(path, file)| file.points.values().map(move |id| (id.as_str(), path)));
+            .map(|(path, file)| (order.rank(path), path, file))
+            .collect();
+        candidates.sort_by_key(|(rank, _, _)| *rank);
+        // A full page of metadata can hide all implementation matches.
+        let mut points = candidates
+            .into_iter()
+            .flat_map(|(rank, path, file)| {
+                file.points
+                    .values()
+                    .map(move |id| (rank.0, id.as_str(), path))
+            })
+            .peekable();
         let mut paths = std::collections::BTreeSet::new();
         let route = format!("/collections/{}/points/scroll", self.schema.collection());
         // Bound both the filter size and total work for common terms in
         // large repositories. A partial lookup never proves absence.
         for _ in 0..4 {
-            let batch: HashMap<_, _> = points.by_ref().take(8192).collect();
-            if batch.is_empty() {
+            let Some(&(secondary, _, _)) = points.peek() else {
                 break;
+            };
+            let mut batch = HashMap::new();
+            for _ in 0..8192 {
+                let Some((_, id, path)) = points.next_if(|item| item.0 == secondary) else {
+                    break;
+                };
+                batch.insert(id, path);
             }
             let body = json!({
                 "limit": 24, "with_payload": false, "with_vector": false,
@@ -211,6 +288,8 @@ impl Index {
                 break;
             }
         }
+        let mut paths: Vec<_> = paths.into_iter().collect();
+        paths.sort_by_key(|path| order.rank(path));
         Ok(paths.into_iter().take(limit).cloned().collect())
     }
 
@@ -335,8 +414,9 @@ impl Index {
                 .await?;
             super::super::review::validate_ranking(&ranked, texts.len())?;
             let mut ranked = ranked;
-            if seen.is_some() && self.prefer_implementation {
-                ranked.sort_by_key(|&(i, _)| !implementation(&hits[i].source.path));
+            if self.prefer_implementation {
+                let order = SourceOrder::new(self.fragments.values().map(|p| p.file.path.as_str()));
+                prioritize_sources(&hits, &mut ranked, &order, seen.is_some());
             }
             let mut seen = HashSet::new();
             for (i, score) in ranked {
@@ -363,6 +443,47 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn code_search_reserves_a_slot_for_nearby_source_without_changing_scores() {
+        let hits: Vec<_> = [
+            "pkg/reader/metadata.json",
+            "docs/manual.md",
+            "pkg/reader/consume.rs",
+            "pkg/reader/tests/sample.rs",
+            "pkg/other/producer.rs",
+            "pkg/reader/producer.rs",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, path)| Hit {
+            diff: i == 2,
+            source: Retrieved {
+                path: path.into(),
+                start_line: 1,
+                end_line: 1,
+                content: "sample".into(),
+            },
+        })
+        .collect();
+        let order = SourceOrder::new(["pkg/reader/consume.rs"].into_iter());
+        let original = [(0, 0.9), (1, 0.8), (2, 0.7), (3, 0.6), (4, 0.5), (5, 0.4)];
+        let mut ranked = original;
+        prioritize_sources(&hits, &mut ranked, &order, false);
+        assert_eq!(ranked[0], (5, 0.4));
+        assert_eq!(ranked[1..], original[..5]);
+        ranked[0].1 = 0.01;
+        prioritize_sources(&hits, &mut ranked, &order, false);
+        assert_eq!(ranked[0], (4, 0.5));
+        let mut ranked = original;
+        prioritize_sources(
+            &hits,
+            &mut ranked,
+            &SourceOrder::new(["guide.md"].into_iter()),
+            true,
+        );
+        assert_eq!(ranked, original);
+    }
+
     struct Fake;
     impl Index {
         pub(crate) async fn literal_fixture(

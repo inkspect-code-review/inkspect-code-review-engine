@@ -7,6 +7,11 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.37](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.36...v0.3.37) — 2026-12-27
+
+- 2026-12-27 — Prioritize nearby implementation code in semantic and literal searches, including partial clones where generated metadata can crowd out source files.
+- 2026-12-27 — Run the final evidence check alongside nonblocking P3 findings. Preserve verified findings and explain unresolved questions in the report and GitHub summary. Add regression tests for retrieval, review decisions and localized questions.
+
 ## [0.3.36](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.35...v0.3.36) — 2026-12-27
 
 - 2026-12-27 — Recover omitted incremental review ranges from the pinned Git delta. Fall back to the full review when the requested ranges cannot be verified. Add regression tests for large files, edit boundaries and fallback behavior.

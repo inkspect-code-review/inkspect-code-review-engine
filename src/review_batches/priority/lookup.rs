@@ -161,6 +161,16 @@ impl Lookup {
         sha: &str,
         term: &str,
     ) -> Result<Arc<OnceCell<Vec<String>>>> {
+        self.ranked_paths(head, sha, term, None).await
+    }
+
+    pub(in crate::review_batches) async fn ranked_paths(
+        &self,
+        head: &PinnedHead<'_>,
+        sha: &str,
+        term: &str,
+        order: Option<&crate::retrieval::pull::semantic::SourceOrder<'_>>,
+    ) -> Result<Arc<OnceCell<Vec<String>>>> {
         let hits = self
             .hits
             .lock()
@@ -202,7 +212,13 @@ impl Lookup {
                 })
                 .await?;
             let mut found = Vec::new();
-            let mut paths = allowed.iter().peekable();
+            // Keep the inventory sorted for searched_locally. Apply the
+            // review's path preference before the 24-hit ceiling.
+            let mut paths: Vec<_> = allowed.iter().map(String::as_str).collect();
+            if let Some(order) = order {
+                paths.sort_by_cached_key(|path| order.rank(path));
+            }
+            let mut paths = paths.into_iter().peekable();
             while paths.peek().is_some() && found.len() < 24 {
                 let mut args = vec![
                     "--literal-pathspecs",
@@ -236,9 +252,13 @@ impl Lookup {
                                 .strip_prefix(sha)?
                                 .strip_prefix(':')?;
                             Some(name.to_owned())
-                        })
-                        .take(24 - found.len()),
+                        }),
                 );
+                // The tree walk can return names in a different order.
+                if let Some(order) = order {
+                    found.sort_by_cached_key(|path| order.rank(path));
+                }
+                found.truncate(24);
             }
             Ok::<_, crate::error::EngineError>(found)
         })

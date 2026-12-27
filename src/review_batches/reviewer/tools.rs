@@ -7,7 +7,7 @@ use crate::{
     git::DiffSummary,
     retrieval::{
         indexer,
-        pull::semantic::{Hit, Index},
+        pull::semantic::{Hit, Index, SourceOrder},
         Retrieved,
     },
     review_batches::priority::{lookup::Lookup, PinnedHead},
@@ -592,6 +592,7 @@ impl Repository<'_> {
         let tests = matches!(tool, Tool::ReadTests { .. });
         let symbol = matches!(tool, Tool::FindReferences { .. });
         let related_only = matches!(tool, Tool::RelatedCode { .. });
+        let order = SourceOrder::new(self.diff.files.iter().map(|f| f.path.as_str()));
         let policy = self.head.and_then(|h| h.policy);
         let allowed = |path: &str| {
             valid_path(path) && (!tests || is_test(path)) && !policy.is_some_and(|p| p.excluded(path))
@@ -609,7 +610,10 @@ impl Repository<'_> {
                     .filter(|s| allowed(&s.path) && s.content.contains(query))
                     .map(|s| s.path.clone())
                     .collect();
-                let local = self.lookup.paths_for(head, &self.job.head_sha, query).await;
+                let local = self
+                    .lookup
+                    .ranked_paths(head, &self.job.head_sha, query, Some(&order))
+                    .await;
                 let grep_ok = local.is_ok();
                 match local {
                     Ok(found) => {
@@ -625,9 +629,10 @@ impl Repository<'_> {
                     paths.extend(self.opened_large.iter().filter(|p| allowed(p)).cloned());
                     // Even a local hit may be just the consumer. Fill unused
                     // read slots with producers absent from the grep inventory.
-                    let slots = MAX_READS.saturating_sub(paths.len());
+                    let slots = MAX_READS.saturating_sub(paths.iter()
+                        .filter(|p| !order.rank(p).0).count());
                     if let Some(index) = self.index.filter(|i| i.has_repository() && slots > 0) {
-                        let lookup = index.literal_paths(self.job, query, slots, |p| {
+                        let lookup = index.literal_paths(self.job, query, slots, &order, |p| {
                             (!grep_ok || !self.lookup.searched_locally(p))
                                 && !self.opened.contains_key(p)
                                 && !paths.contains(p)
@@ -645,7 +650,9 @@ impl Repository<'_> {
                     }
                 }
                 let mut paths: Vec<_> = paths.into_iter().collect();
-                paths.sort_by_key(|p| !self.diff.files.iter().any(|f| f.path == *p));
+                paths.sort_by_cached_key(|p| {
+                    (order.rank(p), !self.diff.files.iter().any(|f| f.path == *p))
+                });
                 for path in paths.into_iter().take(MAX_READS) {
                     if let Some(text) = self.blob(&path, false).await {
                         if text.len() as u64 <= indexer::MAX_FILE_BYTES {
@@ -666,13 +673,27 @@ impl Repository<'_> {
         let full = self.opened.iter().chain(&files)
             .filter(|(p, _)| !related_only && allowed(p))
             .map(|(p, text)| (p.as_str(), 1, text.as_str()));
-        let excerpts = self.related.iter()
-            .filter(|s| allowed(&s.path) && (related_only ||
-                (!self.opened.contains_key(&s.path) && !files.contains_key(&s.path))))
+        let excerpts = self
+            .related
+            .iter()
+            .filter(|s| {
+                allowed(&s.path)
+                    && (related_only
+                        || (!self.opened.contains_key(&s.path) && !files.contains_key(&s.path)))
+            })
             .map(|s| (s.path.as_str(), s.start_line, s.content.as_str()));
         let results = references::select(
-            full.chain(windows.iter().map(|(p, first, text)| (p.as_str(), *first, text.as_str())))
-                .chain(excerpts), query, symbol, ledger, limit.saturating_sub(80).min(4800),
+            full.chain(
+                windows
+                    .iter()
+                    .map(|(p, first, text)| (p.as_str(), *first, text.as_str())),
+            )
+            .chain(excerpts),
+            query,
+            symbol,
+            ledger,
+            limit.saturating_sub(80).min(4800),
+            &order,
         );
         json!({"matches":results,"lookup_unavailable":partial,"exhaustive":false})
     }

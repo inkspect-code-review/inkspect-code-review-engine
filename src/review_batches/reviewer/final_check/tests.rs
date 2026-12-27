@@ -473,6 +473,160 @@ async fn local_check_only_cites_new_source_from_the_reviewed_head() {
     assert!(collect(&mut repo, &mut pending, None).await.is_none());
 }
 
+#[tokio::test]
+async fn final_check_keeps_verified_notes_and_explains_unresolved_questions() {
+    const FACT: &str = "Does `codec.wire_size` store the length in bytes?";
+    const PRODUCER: &str = "def wire_size(data): return len(data.encode())";
+    let dir = tempfile::tempdir().unwrap();
+    let job = crate::review_batches::source_fixture::trees(
+        dir.path(),
+        &[
+            ("pkg/stream/send.py", b"send(1)", b"send(10, 10)"),
+            (
+                "pkg/stream/codec.py",
+                PRODUCER.as_bytes(),
+                PRODUCER.as_bytes(),
+            ),
+            ("pkg/another/codec.py", b"wire_size = 0", b"wire_size = 0"),
+        ],
+    );
+    let head = PinnedHead {
+        dir: dir.path(),
+        token: "",
+        policy: None,
+    };
+    let (diff, _) =
+        crate::git::diff_with_policy(dir.path(), &job.base_sha, &job.head_sha, "", None)
+            .await
+            .unwrap();
+    for mode in [
+        "supplement",
+        "primary",
+        "unresolved",
+        "no_budget",
+        "blocking",
+    ] {
+        let mut host: HostConfig =
+            serde_json::from_str(include_str!("../../../../examples/host.example.json")).unwrap();
+        host.review_strategy = ReviewStrategy::Agentic;
+        host.retrieval.max_files = if mode == "no_budget" { 1 } else { 4 };
+        host.retrieval.content_bytes = 48_000;
+        let (model, finish) = mock_reviewer(move |turn, user| {
+            let severity = if mode == "blocking" { "P2" } else { "P3" };
+            let mut note = json!({"title":"Duplicated limit","severity":severity,
+                "reason":"The limits can drift.","suggestion":"Share one value.","verification":"Check both limits."});
+            match turn {
+                0 => {
+                    json!({"requests":[{"tool":"read_file","path":"pkg/stream/send.py","start":1}]})
+                }
+                1 => {
+                    note["location"] = json!("A1");
+                    let findings = if mode == "primary" {
+                        vec![note]
+                    } else {
+                        vec![]
+                    };
+                    json!({"submit_review":{"summary":format!("Updates the limits. {FACT}"),
+                        "decision":"needs_evidence","findings":findings}})
+                }
+                2 | 3 => {
+                    assert!(user.contains("known_candidates"));
+                    note["path"] = json!("pkg/stream/send.py");
+                    note["start_line"] = json!(1);
+                    note["end_line"] = json!(1);
+                    let findings = if turn == 2 && mode != "primary" {
+                        vec![note]
+                    } else {
+                        vec![]
+                    };
+                    json!({"summary":"Supplemental pass","decision":"ready","findings":findings})
+                }
+                4 => {
+                    assert!(user.contains("Duplicated limit"), "{user}");
+                    json!({"status":"confirmed","premise":"Duplicated limit","external_contract":false,
+                        "evidence":[{"source":0,"quote":"send(10, 10)","role":"trigger"},
+                                    {"source":0,"quote":"send(10, 10)","role":"premise"}]})
+                }
+                5 => {
+                    assert!(user.contains("verified_findings"));
+                    json!({"summary":"Updates both limits.","decision":"ready","findings":[],
+                        "scores":{"code_quality":{"score":5,"rationale":"Narrow change"},
+                                  "security":{"score":5,"rationale":"No exposure"}},
+                        "change_alignment":{"level":"aligned","rationale":"Updates both limits."}})
+                }
+                6 => {
+                    let extra: Value = serde_json::from_str(user.lines().last().unwrap()).unwrap();
+                    assert!(extra["question"].as_str().unwrap().ends_with(FACT));
+                    assert_eq!(extra["fresh_sources"][0]["content"], PRODUCER);
+                    if mode == "unresolved" {
+                        json!({"status":"unresolved"})
+                    } else {
+                        json!({"status":"resolved","summary":"The codec counts encoded bytes.",
+                            "evidence":[{"source":0,"quote":"return len(data.encode())"}]})
+                    }
+                }
+                _ => panic!("unexpected model turn"),
+            }
+        });
+        let result = super::super::run(
+            &model,
+            &host,
+            &job,
+            "Adjust stream limits",
+            "",
+            &diff,
+            &[],
+            &job.target_revision(),
+            &SourceRevision::default(),
+            None,
+            Some(&head),
+            &mut RequestLimits::new(None, &host),
+        )
+        .await;
+        let calls = finish();
+        let mut report = result.unwrap();
+        assert_eq!(
+            calls,
+            if matches!(mode, "no_budget" | "blocking") {
+                6
+            } else {
+                7
+            },
+            "{mode}"
+        );
+        assert_eq!(report.findings.len(), 1);
+        assert!(!report.findings[0].evidence_ids.is_empty());
+        assert!(report.scores.is_some());
+        crate::render::attach(&mut report);
+        let presentation = report.presentation.as_ref().unwrap();
+        let resolved = matches!(mode, "primary" | "supplement");
+        assert_eq!(report.run.coverage_complete, resolved);
+        assert_eq!(report.verification_gaps.is_empty(), resolved);
+        if resolved {
+            assert_eq!(report.decision, Decision::ReadyForReview);
+            assert!(report.summary.contains("encoded bytes"));
+        } else {
+            assert_eq!(report.verification_gaps[0].reason, FACT);
+            assert_eq!(
+                report.decision,
+                if mode == "blocking" {
+                    Decision::NeedsChanges
+                } else {
+                    Decision::NeedsEvidence
+                }
+            );
+        }
+        for text in [&presentation.github_summary, &presentation.markdown] {
+            assert_eq!(
+                text.matches(FACT).count(),
+                usize::from(!resolved),
+                "{mode}: {text}"
+            );
+            assert!(text.contains("Duplicated limit"));
+        }
+    }
+}
+
 // PR #334, reduced to a documentation follow-up. The captured excerpt lacks
 // a heading. Only a separate, pinned passage can tie the option to its profile.
 #[tokio::test]
