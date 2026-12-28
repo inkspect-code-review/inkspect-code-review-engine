@@ -458,11 +458,12 @@ async fn overlapping_cold_revisions_embed_shared_content_once() {
         assert!(child.success());
         return;
     }
-    struct Vectors(std::cell::Cell<usize>);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Vectors(AtomicUsize);
     impl DocumentVectors for Vectors {
         fn adaptive_batches(&self) -> bool { true }
         async fn documents(&self, docs: &[String]) -> Result<Vec<Vec<f32>>> {
-            self.0.set(self.0.get()+docs.len());
+            self.0.fetch_add(docs.len(), Ordering::Relaxed);
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             Ok(vec![vec![1.,0.,0.];docs.len()])
         }
@@ -481,11 +482,23 @@ async fn overlapping_cold_revisions_embed_shared_content_once() {
         chunk.key=chunk.computed_key();
         chunk
     }).collect();
-    let vectors=Vectors(0.into());
-    let (mut a,mut b)=(IndexProgress::default(),IndexProgress::default());
-    let (left,right)=tokio::join!(persist_chunks(&chunks,&base,&schema,&vectors,&db,&mut a),
-        persist_chunks(&chunks,&head,&schema,&vectors,&db,&mut b));
-    left.unwrap();right.unwrap();
-    assert_eq!(vectors.0.get(),chunks.len());
-    assert_eq!(a.reused+b.reused,chunks.len());
+    // Poll both revisions on a task with its own waker. The synchronous
+    // manifest read enters block_on and can consume the test thread's wakeup
+    // while the other revision is waiting for its Qdrant response.
+    let work = tokio::spawn(async move {
+        let vectors = Vectors(AtomicUsize::new(0));
+        let (mut a, mut b) = (IndexProgress::default(), IndexProgress::default());
+        let (left, right) = tokio::join!(
+            persist_chunks(&chunks, &base, &schema, &vectors, &db, &mut a),
+            persist_chunks(&chunks, &head, &schema, &vectors, &db, &mut b)
+        );
+        left.unwrap();
+        right.unwrap();
+        assert_eq!(vectors.0.load(Ordering::Relaxed), chunks.len());
+        assert_eq!(a.reused + b.reused, chunks.len());
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), work)
+        .await
+        .expect("overlapping revisions stalled")
+        .unwrap();
 }

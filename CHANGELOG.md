@@ -7,6 +7,12 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.38](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.37...v0.3.38) — 2026-12-28
+
+- 2026-12-28 — Update the locked versions of `anyhow` to 1.0.105, `aws-smithy-runtime-api` to 1.22.0, `aws-smithy-types` to 1.10.1, `sha2` to 0.11.3 and `clap` to 4.6.10, including its builder and derive dependencies.
+- 2026-12-28 — Build the engine Docker image with Rust 1.100.1 on Debian Bookworm.
+- 2026-12-28 — Run the concurrent Qdrant indexing test in a separate Tokio task and fail after 30 seconds if it stalls. Keep checking that both revisions share each embedding exactly once.
+
 ## [0.3.37](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.36...v0.3.37) — 2026-12-27
 
 - 2026-12-27 — Prioritize nearby implementation code in semantic and literal searches, including partial clones where generated metadata can crowd out source files.
