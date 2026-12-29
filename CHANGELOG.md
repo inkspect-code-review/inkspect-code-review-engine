@@ -7,6 +7,12 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.39](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.38...v0.3.39) — 2026-12-29
+
+- Preserve completed review work when an individual change exceeds the model input limit. Split on source lines, report gaps in coverage and continue with the remaining changes.
+- Retry interrupted Qdrant writes for immutable index chunks up to three times using the same embeddings and point IDs. Keep manifest publication single-attempt.
+- Add regression tests for partial reviews, budget limits, interrupted writes and retry boundaries.
+
 ## [0.3.38](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.37...v0.3.38) — 2026-12-28
 
 - 2026-12-28 — Update the locked versions of `anyhow` to 1.0.105, `aws-smithy-runtime-api` to 1.22.0, `aws-smithy-types` to 1.10.1, `sha2` to 0.11.3 and `clap` to 4.6.10, including its builder and derive dependencies.

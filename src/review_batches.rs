@@ -1,4 +1,4 @@
-//! Token-aware review of a pinned PR. One result is published after all parts succeed.
+//! Token-aware review of a pinned PR. One report combines all reviewed parts and coverage gaps.
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) mod priority;
@@ -426,16 +426,7 @@ async fn analyze(
                 let mid = start + split_point(files);
                 pending.extend([(mid, end, None), (start, mid, None)]);
             } else if let [file] = files {
-                // A long hunk header must not prevent even two short source
-                // lines from being split after a provider rejection.
-                let body_bytes = file
-                    .hunk_text
-                    .lines()
-                    .skip_while(|line| !line.starts_with("@@ "))
-                    .filter(|line| !line.starts_with("@@ "))
-                    .map(|line| line.len() + 1)
-                    .sum::<usize>();
-                let parts = fragments(file, body_bytes / 2);
+                let parts = split_rejected_file(file);
                 if parts.len() > 1 {
                     pending.extend(parts.into_iter().rev().map(|p| (start, end, Some(p))));
                 } else {
@@ -449,11 +440,7 @@ async fn analyze(
             let reason = fill(&merged.locale.labels().cross_file, &[("count", &missing_links.to_string())]);
             mark_gap(&mut merged, reason);
         }
-        if !omitted.is_empty() {
-            crate::telemetry::record(json!({"kind":"review.coverage_gap","reason":"omitted_fragments","count":omitted.len()}))?;
-            let reason = fill(&merged.locale.labels().input_limit, &[("count", &omitted.len().to_string()), ("paths", &omitted.join(", "))]);
-            mark_gap(&mut merged, reason);
-        }
+        note_omitted_fragments(&mut merged, &omitted)?;
         merged
     };
     if host.focus_start_nano_usd > 0 && job.followup.is_none() {
@@ -697,6 +684,28 @@ fn drops_supporting_code(
         .as_array()
         .is_some_and(|v| !v.is_empty())
         || scoped.is_some_and(|ctx| !ctx.select_keys(files).is_empty())
+}
+
+fn note_omitted_fragments(report: &mut Report, omitted: &[String]) -> Result<()> {
+    if omitted.is_empty() {
+        return Ok(());
+    }
+    crate::telemetry::record(json!({
+        "kind":"review.coverage_gap","reason":"omitted_fragments","count":omitted.len()
+    }))?;
+    let paths = omitted.iter().collect::<std::collections::BTreeSet<_>>();
+    let listed: Vec<_> = paths.iter().take(5).map(|p| p.as_str()).collect();
+    let labels = report.locale.labels();
+    let mut reason = fill(&labels.input_limit, &[
+        ("count", &omitted.len().to_string()),
+        ("paths", &listed.join(", ")),
+    ]);
+    if paths.len() > listed.len() {
+        reason.push(' ');
+        reason.push_str(&fill(&labels.more, &[("count", &(paths.len() - listed.len()).to_string())]));
+    }
+    mark_gap(report, crate::retrieval::bounded(&reason, 1024));
+    Ok(())
 }
 
 fn mark_gap(report: &mut Report, reason: String) {
@@ -1028,6 +1037,19 @@ Keep findings empty. The engine already has the findings and decision. For each 
         report.diagram = assessment.diagram;
     }
     Ok(())
+}
+
+// A long hunk header must not prevent even two short source lines
+// from being split after a size rejection.
+fn split_rejected_file(file: &ChangedFile) -> Vec<ChangedFile> {
+    let body_bytes = file
+        .hunk_text
+        .lines()
+        .skip_while(|line| !line.starts_with("@@ "))
+        .filter(|line| !line.starts_with("@@ "))
+        .map(|line| line.len() + 1)
+        .sum::<usize>();
+    hunk_fragments(file, body_bytes / 2)
 }
 
 // Partition very large text diffs on line boundaries, preserving both base and
@@ -1987,6 +2009,15 @@ mod tests {
     // The synthetic token counter accepts at most one line. Record every
     // inference request (not count requests) to check coverage and spending.
     async fn run_small_hunk(budget: u64) -> (Result<Report>, Vec<u32>) {
+        run_hunk_with_limits(budget, crate::config::ReviewStrategy::Current, &[]).await
+    }
+
+    async fn run_hunk_with_limits(
+        budget: u64,
+        strategy: crate::config::ReviewStrategy,
+        rejected: &'static [u32],
+    ) -> (Result<Report>, Vec<u32>) {
+        use crate::config::ReviewStrategy;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -2007,21 +2038,34 @@ mod tests {
                 let prompt = conversation["messages"][0]["content"][0]["text"]
                     .as_str()
                     .unwrap();
-                let payload: Value = serde_json::from_str(prompt.lines().nth(1).unwrap()).unwrap();
-                let hunk = payload["untrusted_changed_source"][0]["hunk"]
-                    .as_str()
-                    .unwrap();
-                let edit = crate::git::parse_hunk_header(
-                    hunk.lines().next().unwrap().trim_start_matches("@@ "),
-                )
-                .unwrap();
+                let assessment = prompt.starts_with('{');
+                let input = if assessment { prompt } else { prompt.lines().nth(1).unwrap() };
+                let payload: Value = serde_json::from_str(input).unwrap();
+                let hunk = payload["untrusted_changed_source"][0]["hunk"].as_str();
+                let edit = hunk.map(|h| {
+                    let header = h.lines().next().unwrap().trim_start_matches("@@ ");
+                    crate::git::parse_hunk_header(header).unwrap()
+                });
                 let response = if counting {
-                    json!({"inputTokens":if edit.target_lines > 1 {923_000} else {1000}})
+                    let large = edit.is_some_and(|e| e.target_lines > 1 || rejected.contains(&e.target_start));
+                    json!({"inputTokens":if large {923_000} else {1000}})
                 } else {
-                    assert_eq!(edit.target_lines, 1);
-                    seen.push(edit.target_start);
-                    assert_eq!(hunk.lines().nth(1), Some(format!("+line{}", edit.target_start).as_str()));
-                    json!({"output":{"message":{"role":"assistant","content":[{"text":r#"{"summary":"Reviewed","decision":"ready","findings":[]}"#}]}},
+                    let mut answer = json!({"summary":"Reviewed","decision":"ready","findings":[]});
+                    if assessment {
+                        assert_eq!(payload["coverage_complete"], false);
+                        answer["change_alignment"] = json!({"level":"unclear","rationale":"Partial view"});
+                    } else {
+                        let edit = edit.unwrap();
+                        assert_eq!(edit.target_lines, 1);
+                        seen.push(edit.target_start);
+                        let line = hunk.unwrap().lines().nth(1).unwrap();
+                        let prefix = if strategy == ReviewStrategy::Agentic { "A1 " } else { "" };
+                        assert_eq!(line, format!("{prefix}+line{}", edit.target_start));
+                        if strategy == ReviewStrategy::Agentic {
+                            answer = json!({"submit_review":answer});
+                        }
+                    }
+                    json!({"output":{"message":{"role":"assistant","content":[{"text":answer.to_string()}]}},
                         "stopReason":"end_turn","usage":{"inputTokens":1000,"outputTokens":10,"totalTokens":1010},"metrics":{"latencyMs":1}})
                 }.to_string();
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
@@ -2043,6 +2087,7 @@ mod tests {
         host.input_nano_usd = 1;
         host.output_nano_usd = 1;
         host.budget_nano_usd = budget;
+        host.review_strategy = strategy;
         let job: ReviewJob =
             serde_json::from_str(include_str!("../examples/job.example.json")).unwrap();
         let target = job.target_revision();
@@ -2050,18 +2095,14 @@ mod tests {
         file.hunk_text = "@@ -7,0 +8,4 @@ change\n+line8\n+line9\n+line10\n+line11\n".into();
         file.edits = vec![crate::git::parse_hunk_header("-7,0 +8,4 @@").unwrap()];
         let diff = DiffSummary { files: vec![file] };
-        let result = run(
-            &model,
-            &host,
-            &job,
-            "Change",
-            "",
-            &diff,
-            &[],
-            &target,
-            &target,
-        )
-        .await;
+        let result = if strategy == ReviewStrategy::Current {
+            run(&model, &host, &job, "Change", "", &diff, &[], &target, &target).await
+        } else {
+            run_with_context(
+                &model, &host, &job, "Change", "", &diff, &[], &target, &target, None, None,
+            )
+            .await
+        };
         // Closing an empty connection terminates the fixture even on a budget rejection.
         drop(std::net::TcpStream::connect(address).unwrap());
         (result, server.join().unwrap())
@@ -2086,6 +2127,42 @@ mod tests {
         assert_eq!(limits.reservation(Some(100), 400).unwrap(), Some(0));
         assert_eq!(limits.reservation(Some(1025), 400).unwrap(), None);
         assert_eq!(limits.reservation(Some(100), 8193).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn unsplittable_line_preserves_earlier_and_later_review_coverage() {
+        use crate::config::ReviewStrategy;
+        for strategy in [ReviewStrategy::Classic, ReviewStrategy::Agentic] {
+            let (result, seen) = run_hunk_with_limits(4 * 5096, strategy, &[9]).await;
+            let report = result.unwrap();
+            assert_eq!(seen, [8, 10, 11]);
+            assert_eq!(report.decision, Decision::NeedsEvidence);
+            assert!(!report.run.coverage_complete);
+            assert_eq!(report.verification_gaps.len(), 1);
+            let gap = &report.verification_gaps[0];
+            assert!(gap.blocking && gap.reason.contains("sample.rs"));
+            if strategy == ReviewStrategy::Agentic {
+                assert!(report.summary.contains(&gap.reason));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_fitting_line_still_fails_without_inference() {
+        let (result, seen) = run_hunk_with_limits(
+            4 * 5096, crate::config::ReviewStrategy::Agentic, &[8, 9, 10, 11],
+        ).await;
+        assert!(seen.is_empty());
+        assert_eq!(result.unwrap_err().reason, "no reviewable change fits the model context window");
+    }
+
+    #[tokio::test]
+    async fn review_budget_exhaustion_is_not_a_skippable_size_rejection() {
+        let (result, seen) = run_hunk_with_limits(
+            5096, crate::config::ReviewStrategy::Agentic, &[9],
+        ).await;
+        assert_eq!(seen, [8]);
+        assert_eq!(result.unwrap_err().code, Code::ReviewBudget);
     }
 
     #[tokio::test]

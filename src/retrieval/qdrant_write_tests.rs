@@ -5,31 +5,42 @@ use tokio::net::TcpListener;
 
 const OK: &str = r#"{"status":"ok","result":{"status":"completed"}}"#;
 
-// Read the entire PUT before dropping a connection. The client cannot
-// know whether the server already applied that batch.
-async fn writes(review: bool, replies: &[&str]) -> Result<serde_json::Value> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(8),
-        run_writes(review, replies),
-    )
-    .await
-    .expect("local Qdrant fixture timed out")
+#[derive(Clone, Copy)]
+enum Write {
+    Review,
+    Chunk,
+    Manifest,
 }
 
-async fn run_writes(review: bool, replies: &[&str]) -> Result<serde_json::Value> {
+// Read the entire PUT before dropping a connection. The client cannot
+// know whether the server already applied that batch.
+async fn writes(kind: Write, replies: &[&str]) -> Result<serde_json::Value> {
+    tokio::time::timeout(std::time::Duration::from_secs(8), run_writes(kind, replies))
+        .await
+        .expect("local Qdrant fixture timed out")
+}
+
+async fn run_writes(kind: Write, replies: &[&str]) -> Result<serde_json::Value> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let db = Qdrant::test_server(format!("http://{}", listener.local_addr().unwrap()));
-    let points = vec![json!({"id":17,"vector":[1,0],"payload":{"expires":12345}})];
+    let schema = Schema::cohere(2);
+    let (route, payload) = match kind {
+        Write::Review => ("/collections/test".to_owned(), json!({"expires":12345})),
+        Write::Chunk => (
+            db.collection_route(&schema),
+            json!({"kind":"chunk","content":"example"}),
+        ),
+        Write::Manifest => (db.collection_route(&schema), json!({"kind":"manifest"})),
+    };
+    let points =
+        vec![json!({"id":"00000000-0000-0000-0000-000000000017","vector":[1,0],"payload":payload})];
     let expected = serde_json::to_vec(&json!({"points":points})).unwrap();
     let mut request = tokio::spawn(async move {
-        if review {
+        if matches!(kind, Write::Review) {
             db.put_review_points("/collections/test", points).await
         } else {
-            db.put(
-                "/collections/test/points?wait=true",
-                &json!({"points":points}),
-            )
-            .await
+            db.upsert(&schema, points).await?;
+            Ok(json!({"status":"completed"}))
         }
     });
     let mut replies = replies.iter();
@@ -45,7 +56,7 @@ async fn run_writes(review: bool, replies: &[&str]) -> Result<serde_json::Value>
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
-        assert_eq!(line, "PUT /collections/test/points?wait=true HTTP/1.1\r\n");
+        assert_eq!(line, format!("PUT {route}/points?wait=true HTTP/1.1\r\n"));
         let mut length = None;
         loop {
             line.clear();
@@ -64,6 +75,13 @@ async fn run_writes(review: bool, replies: &[&str]) -> Result<serde_json::Value>
             "disconnect" => continue,
             "partial" => "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n{".to_string(),
             "denied" => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_string(),
+            "unavailable" => {
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_string()
+            }
+            "busy" => {
+                "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\n\r\n"
+                    .to_string()
+            }
             body => format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
@@ -79,30 +97,42 @@ async fn run_writes(review: bool, replies: &[&str]) -> Result<serde_json::Value>
 
 #[tokio::test]
 async fn interrupted_review_upsert_replays_only_the_identical_batch() {
-    let result = writes(true, &["disconnect", "partial", "disconnect", OK])
+    let result = writes(Write::Review, &["disconnect", "partial", "disconnect", OK])
         .await
         .unwrap();
     assert_eq!(result["status"], "completed");
 }
 
 #[tokio::test]
-async fn interrupted_review_upsert_stops_after_three_retries() {
-    let error = writes(true, &["disconnect"; 4]).await.unwrap_err();
-    assert_eq!(error.reason, "qdrant unavailable");
+async fn interrupted_index_chunk_replays_the_same_embedding_batch() {
+    writes(Write::Chunk, &["disconnect", "partial", "unavailable", OK])
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
-async fn rejected_invalid_and_non_review_writes_are_not_replayed() {
-    for (review, reply, reason) in [
-        (true, "denied", "qdrant put failed"),
-        (true, "{", "qdrant response decode failed"),
+async fn interrupted_upserts_stop_after_three_retries() {
+    for kind in [Write::Review, Write::Chunk] {
+        let error = writes(kind, &["disconnect"; 4]).await.unwrap_err();
+        assert_eq!(error.reason, "qdrant unavailable");
+    }
+}
+
+#[tokio::test]
+async fn rejected_invalid_and_manifest_writes_are_not_replayed() {
+    for (kind, reply, reason) in [
+        (Write::Review, "denied", "qdrant put failed"),
+        (Write::Chunk, "denied", "qdrant put failed"),
+        (Write::Chunk, "busy", "qdrant put failed"),
+        (Write::Review, "{", "qdrant response decode failed"),
         (
-            true,
+            Write::Review,
             r#"{"status":"error","result":null}"#,
             "qdrant status not ok",
         ),
-        (false, "disconnect", "qdrant unavailable"),
+        (Write::Manifest, "disconnect", "qdrant unavailable"),
+        (Write::Manifest, "unavailable", "qdrant put failed"),
     ] {
-        assert_eq!(writes(review, &[reply]).await.unwrap_err().reason, reason);
+        assert_eq!(writes(kind, &[reply]).await.unwrap_err().reason, reason);
     }
 }

@@ -1296,6 +1296,7 @@ pub(super) async fn run(
     };
     let mut pending = vec![diff.files.clone()];
     let mut reports = Vec::new();
+    let mut omitted = Vec::new();
     let mut check = None;
     crate::telemetry::record(json!({"kind":"review.plan","strategy":host.review_strategy,
         "parts_limit":(1+diff.files.iter().map(|f| f.hunk_text.lines().count()).sum::<usize>())*(ROUNDS+1)}))?;
@@ -1304,7 +1305,7 @@ pub(super) async fn run(
         if let Some(report) = part(
             model, host, &prompt, &scope, target, base, limits, &mut repo, retrieved,
             if reports.is_empty() { &initial } else { &[] },
-            (reports.is_empty() && pending.is_empty()).then_some(&mut check),
+            (reports.is_empty() && pending.is_empty() && omitted.is_empty()).then_some(&mut check),
         )
         .await?
         {
@@ -1316,17 +1317,18 @@ pub(super) async fn run(
         }
         // Split only before inference or on an explicit pre-inference length rejection.
         let mut files = scope.files;
-        if files.len() == 1 {
-            let pieces = hunk_fragments(&files[0], files[0].hunk_text.len() / 2);
-            if pieces.len() > 1 {
-                files = pieces;
+        if let [file] = files.as_slice() {
+            let pieces = split_rejected_file(file);
+            if pieces.len() <= 1 {
+                // Preserve completed work and continue with the other changes.
+                // combine() still rejects a review with no successful part.
+                omitted.push(file.path.clone());
+                continue;
             }
+            files = pieces;
         }
-        if files.len() <= 1 {
-            return Err(err(
-                Code::Model,
-                "no reviewable change fits the model context window",
-            ));
+        if files.is_empty() {
+            continue;
         }
         let groups = if host.review_strategy == ReviewStrategy::Agentic {
             crate::review_focus::partition::split(&files)
@@ -1354,6 +1356,7 @@ pub(super) async fn run(
         .map(|e| (e.id.clone(), e))
         .collect();
     let mut result = combine(reports)?;
+    note_omitted_fragments(&mut result, &omitted)?;
     // At this point only the reviewer's own gaps exist. Verifier diagnostics
     // added later belong in the detailed report, never in the public summary.
     let reviewer_gaps = result.verification_gaps.len();

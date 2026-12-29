@@ -10,6 +10,7 @@ use super::{chunk_point_id, Chunk, Namespace, Schema};
 use crate::error::{err, Code, Result};
 
 const MANIFEST_PREFIX: &str = "manifest";
+const POINT_RETRY_MS: &[u64] = &[100, 200, 400];
 
 #[cfg(test)]
 #[path = "review_pipeline_tests.rs"]
@@ -369,7 +370,7 @@ impl Qdrant {
         self.put_with_backoff(
             &format!("{collection}/points?wait=true"),
             &serde_json::json!({"points":points}),
-            &[100, 200, 400],
+            POINT_RETRY_MS,
         ).await
     }
 
@@ -387,6 +388,9 @@ impl Qdrant {
                 Ok(res) if res.status() == reqwest::StatusCode::NOT_FOUND => {
                     return Ok(serde_json::Value::Null);
                 }
+                Ok(res) if !delays_ms.is_empty()
+                    && matches!(res.status().as_u16(), 408 | 502 | 503 | 504)
+                    && !res.headers().contains_key(reqwest::header::RETRY_AFTER) => true,
                 Ok(res) if !res.status().is_success() => {
                     return Err(err(Code::Retrieval, "qdrant put failed"));
                 }
@@ -480,8 +484,14 @@ impl Qdrant {
     pub async fn upsert(&self, schema: &Schema, points: Vec<serde_json::Value>) -> Result<()> {
         // Point upsert is PUT; POST /points is the "retrieve by ids" endpoint.
         let route = format!("{}/points?wait=true", self.collection_route(schema));
+        // A lost response can follow a successful write. Only immutable chunks
+        // can be replayed here. A manifest retry could overwrite a newer index.
+        let chunks = !points.is_empty() && points.iter().all(|p| {
+            p["payload"]["kind"] == "chunk" && p["id"].as_str().is_some_and(|id| !id.is_empty())
+        });
         let body = serde_json::json!({ "points": points });
-        let result = self.put(&route, &body).await?;
+        let delays = if chunks { POINT_RETRY_MS } else { &[] };
+        let result = self.put_with_backoff(&route, &body, delays).await?;
         if result.get("status").and_then(|v| v.as_str()) != Some("completed") {
             return Err(err(Code::Retrieval, "qdrant write incomplete"));
         }
