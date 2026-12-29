@@ -385,6 +385,86 @@ fn four_medium_candidates_take_independent_ratings_by_id() {
 }
 
 #[test]
+fn continuing_priority_requires_a_verified_impact_change_at_the_causal_edit() {
+    for case in [
+        "unrelated test", "recited test", "narrowed", "downgrade", "missing citation",
+        "base citation", "no impact", "invalid quote", "proven", "direct", "new", "rejected",
+    ] {
+        let mut setup = Setup::new();
+        for file in &mut setup.diff.files {
+            file.edits.push(crate::git::LineEdit {
+                base_start: 1, base_lines: 1, target_start: 1, target_lines: 1,
+            });
+        }
+        let direct = matches!(case, "direct" | "new");
+        let edited = if direct { "first.rs" } else { "second.rs" };
+        let old = if case == "downgrade" { "P2" } else { "P3" };
+        let mut claim = json!({"title":"Retry loses data","reason":"A retry discards one record",
+            "path":"first.rs","start_line":1,"end_line":1,"severity":"P2",
+            "suggestion":"Preserve it","verification":"Retry the request","continuing_diagnosis":1});
+        setup.job.followup = Some(serde_json::from_value(json!({
+            "previous_head":"a".repeat(40),"incremental":true,
+            "ranges":[{"path":edited,"start_line":1,"end_line":1}],
+            "previous_findings":[{"title":claim["title"],"reason":claim["reason"],"path":"first.rs",
+                "published":{"severity":old,"suggestion":"Preserve it","verification":"Retry the request"},
+                "current_location":{"path":"first.rs","start_line":1,"end_line":1}}]
+        })).unwrap());
+        if case == "new" {
+            claim.as_object_mut().unwrap().remove("continuing_diagnosis");
+            claim["reason"] = json!("Another failure at this site");
+        } else if matches!(case, "unrelated test" | "narrowed" | "downgrade" | "rejected") {
+            claim["reason"] = json!("A rephrased diagnosis");
+        } else {
+            if case != "recited test" {
+                claim["reason"] = json!("The new batch operation discards every record on retry");
+            }
+            claim["change_evidence"] = json!({"path":edited,"line":1,
+                "quote":if case == "invalid quote" {"other()"} else {"discard()"}});
+        }
+        let mut report = crate::review::build_report("run", &SourceRevision::default(),
+            &SourceRevision::default(), "test", "test", &setup.diff,
+            serde_json::from_value(json!({"summary":"Review","decision":"needs_changes",
+                "findings":[claim]})).unwrap(), Some(&setup.job));
+        let candidates: Vec<_> = report.findings.iter().collect();
+        assert_eq!(candidates.len(), 1, "{case}");
+        let prompt = verdict::prompt(&candidates, &setup.diff);
+        assert!(!prompt["content"].as_str().unwrap().contains("previous_severity"));
+        assert_eq!(prompt["content"].as_str().unwrap().contains("impact_change"),
+            matches!(case, "proven" | "direct" | "no impact" | "missing citation" | "base citation"), "{case}");
+        let mut item = answer("A", "confirmed", &format!("head/{edited}"));
+        item["severity"] = json!(if case == "downgrade" { "P3" } else { "P2" });
+        if case != "no impact" {
+            item["impact_changed"] = json!(true);
+        }
+        match case {
+            "missing citation" => item["evidence"][0]["path"] = json!("head/first.rs"),
+            "base citation" => item["evidence"][0]["path"] = json!("base/second.rs"),
+            "rejected" => item["verdict"] = json!("false_positive"),
+            "narrowed" => item["narrowed"] = json!({"title":"Retry","reason":"One lost record",
+                "suggestion":"Keep it","verification":"Check it"}),
+            _ => {}
+        }
+        let raw = json!({"results":[item]}).to_string();
+        let outcomes = verdict::outcomes(&raw, &candidates, |_, _| true).unwrap();
+        apply_outcomes(&setup.job, &mut report, &setup.diff, VerificationMode::AgenticCli, outcomes).unwrap();
+        if case == "rejected" {
+            assert!(report.findings.is_empty());
+            continue;
+        }
+        let f = &report.findings[0];
+        let saved = json!(f);
+        if case == "new" {
+            assert!(saved.get("continuation").is_none());
+        } else {
+            assert_eq!(saved["continuation"], json!({"previous_severity":old}), "{case}");
+        }
+        let blocking = matches!(case, "proven" | "direct" | "new" | "downgrade");
+        assert_eq!(f.severity, if blocking { Severity::Medium } else { Severity::Low }, "{case}");
+        assert_eq!(report.decision, if blocking { Decision::NeedsChanges } else { Decision::ReadyForReview }, "{case}");
+    }
+}
+
+#[test]
 fn rating_alone_updates_decision_without_losing_fix_or_assessment() {
     let setup = Setup::new();
     for (before, after, decision) in [

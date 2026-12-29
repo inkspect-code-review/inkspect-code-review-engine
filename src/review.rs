@@ -430,9 +430,25 @@ pub fn build_report(
             rf.rule_source = None;
         }
         let id = finding_id(target, &loc, &rf.title, &rf.reason);
+        // Resolve identity before discarding the reviewer's mapped reference.
+        // A changed explanation alone cannot establish a change in impact.
+        let continuation = job.and_then(|j| j.followup.as_ref()).and_then(|scope| {
+            let old = previous_diagnosis(scope, &rf)?;
+            let previous_severity = old.published.as_ref()?.severity;
+            let impact = rf.change_evidence.as_ref()
+                .filter(|cause| scope.includes(&cause.path, cause.line)
+                    && rf.reason.trim() != old.reason.trim())
+                .and_then(|cause| causal_location(diff, cause))
+                .map(|edit| crate::domain::ImpactChange { previous_reason: old.reason.clone(), edit });
+            Some(crate::domain::Continuation { previous_severity, impact })
+        });
+        if let Some(prior) = continuation.as_ref().filter(|c| c.impact.is_none()) {
+            rf.severity = prior.previous_severity;
+        }
         let (edit, replacement_lines) = rf.code_fix
             .and_then(|fix| verified_suggestion(fix, &loc, diff)).unzip();
         findings.push(Finding {
+            continuation,
             evidence_terms: rf.evidence_terms.unwrap_or_default(),
             rule_source: job.and_then(|j| {
                 j.review_rules

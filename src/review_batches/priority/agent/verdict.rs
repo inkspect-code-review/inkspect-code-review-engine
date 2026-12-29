@@ -40,10 +40,13 @@ pub(super) fn prompt(candidates: &[&Finding], diff: &DiffSummary) -> Value {
         .iter()
         .enumerate()
         .map(|(index, f)| {
-            // No discovery labels, scores or citations. The same fields go
-            // to every candidate so field presence cannot reveal priority.
-            json!({"id":id(index),"claim":f.title,"description":f.reason,"remedy":f.suggestion,
-                "path":f.location.path,"line":f.location.start_line,"end":f.location.end_line})
+            // Keep both discovery and published ratings out of the independent check.
+            let mut claim = json!({"id":id(index),"claim":f.title,"description":f.reason,"remedy":f.suggestion,
+                "path":f.location.path,"line":f.location.start_line,"end":f.location.end_line});
+            if let Some(change) = f.continuation.as_ref().and_then(|c| c.impact.as_ref()) {
+                claim["impact_change"] = json!(change);
+            }
+            claim
         })
         .collect();
     let data = json!({"candidates":claims,"changed_files":paths});
@@ -61,7 +64,7 @@ fn id(index: usize) -> String {
 }
 
 pub(super) fn instructions() -> String {
-    format!("{INSTRUCTIONS}\n{}\n{}", super::super::super::CONTRACT_RULE, super::super::super::IMPACT_GUIDE)
+    format!("{INSTRUCTIONS}\n{}\n{}", super::super::super::CONTRACT_RULE, super::super::super::IMPACT_GUIDE) + super::super::IMPACT_CHANGE_RULE
 }
 
 pub(super) fn definition(count: usize) -> Value {
@@ -78,6 +81,7 @@ pub(super) fn definition(count: usize) -> Value {
                     "verdict":{"type":"string","enum":["confirmed","false_positive","uncertain"]},
                     "severity":{"type":["string","null"],"enum":["P0","P1","P2","P3",null],
                         "description":"Independent impact rating for confirmed findings. Null otherwise."},
+                    "impact_changed":{"type":"boolean"},
                     "reason":{"type":"string"},"external_contract":{"type":"boolean"},
                     "evidence":{"type":"array","maxItems":MAX_CITATIONS,"items":{
                         "type":"object","additionalProperties":false,"required":["path","start","end"],
@@ -116,6 +120,8 @@ struct Answer {
     id: String,
     verdict: Decision,
     severity: Option<Severity>,
+    #[serde(default, deserialize_with = "crate::model::optional_field")]
+    impact_changed: Option<bool>,
     #[serde(default)]
     evidence: Value,
     #[serde(default)]
@@ -189,9 +195,11 @@ impl Answer {
                         .filter(Narrowed::valid_text);
                     (None, change)
                 };
+                let mut evidence = source_links(self.evidence, observed);
+                evidence.impact_changed = self.impact_changed == Some(true);
                 return Some(Outcome {
                     status: Status::Confirmed,
-                    evidence: source_links(self.evidence, observed),
+                    evidence,
                     reason: "verified",
                     blocking: false,
                     fix,
