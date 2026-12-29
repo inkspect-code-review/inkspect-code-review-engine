@@ -7,7 +7,9 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
-- 2026-12-29 — Preserve the published priority of continuing findings unless verification confirms a material change in impact and cites the causal edit. Include the prior priority in reports for publishers.
+## [0.3.40](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.39...v0.3.40) — 2026-12-29
+
+- Preserve the published priority of continuing findings unless verification confirms a material change in impact and cites the causal edit. Include the prior priority in reports for publishers.
 
 ## [0.3.39](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.38...v0.3.39) — 2026-12-29
 
