@@ -87,6 +87,8 @@ impl Narrowed {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Verdict {
+    #[serde(default, deserialize_with = "crate::model::optional_field")]
+    impact_changed: Option<bool>,
     #[serde(default)]
     narrowed: Option<Narrowed>,
     #[serde(default, deserialize_with = "crate::model::optional_field")]
@@ -171,6 +173,7 @@ fn changed_anchor(diff: &DiffSummary, site: &Location) -> Location {
 
 #[derive(Default, Debug)]
 struct VerifiedLocations {
+    impact_changed: bool,
     head: Vec<Location>,
     base: Vec<Location>,
 }
@@ -199,7 +202,10 @@ impl Verdict {
         if self.evidence.is_empty() || self.evidence.len() > MAX_CITATIONS {
             return Err("citation_count");
         }
-        let mut locations = VerifiedLocations::default();
+        let mut locations = VerifiedLocations {
+            impact_changed: self.impact_changed == Some(true),
+            ..Default::default()
+        };
         let mut anchored = false;
         let mut trigger = false;
         let mut premise = false;
@@ -876,6 +882,10 @@ On insufficient only, you may additionally return one "evidence_request". Ask th
     if !previous.is_empty() {
         instructions.push_str("\nSources marked revision=base show the previous implementation only. For changed behavior compare the same operation before and after. Cite old behavior as premise only. The trigger and changed anchor must come from the head. Base code cannot prove a current external contract.");
     }
+    let impact = f.continuation.as_ref().and_then(|c| c.impact.as_ref());
+    if impact.is_some() {
+        instructions.push_str(IMPACT_CHANGE_RULE);
+    }
     let mut n = sources.len();
     let minimum_sources = if retry.is_some() { n.clamp(1, 2) } else { 1 };
     while n >= minimum_sources {
@@ -892,6 +902,9 @@ On insufficient only, you may additionally return one "evidence_request". Ask th
             item
         }).collect();
         let mut input = json!({"candidate":{"title":f.title,"reason":f.reason,"location":f.location},"sources":numbered});
+        if let Some(change) = impact {
+            input["candidate"]["impact_change"] = json!(change);
+        }
         if agentic || f.severity == Severity::Low {
             input["candidate"]["suggestion"] = json!(f.suggestion);
             input["candidate"]["severity"] = json!(f.severity);
@@ -977,6 +990,8 @@ fn evaluate_verdict(
     }
     result
 }
+
+const IMPACT_CHANGE_RULE: &str = "\nOnly for candidates with impact_change, include impact_changed=true in the verdict if the specified head edit demonstrably changes the consequence or reachability compared with previous_reason. Cite that exact edited line. Otherwise omit the flag. Extra citations, rewording or testing the same behavior are insufficient.";
 
 struct Outcome {
     status: Status,
@@ -1376,12 +1391,16 @@ pub(super) async fn apply(
             .await?;
         let mut shared: Vec<Option<Result<Check>>> = (0..chunk.len()).map(|_| None).collect();
         if !agentic && model.provider() == "bedrock" && host.model_max_output_tokens >= 2048 {
+            // Pairs share the basic verdict prompt. An impact comparison needs
+            // its own previous explanation and exact causal edit.
+            let pairable = |f: &Finding| f.severity != Severity::Low
+                && f.continuation.as_ref().is_none_or(|c| c.impact.is_none());
             for i in 0..chunk.len() {
-                if shared[i].is_some() || chunk[i].severity == Severity::Low {
+                if shared[i].is_some() || !pairable(chunk[i]) {
                     continue;
                 }
                 for j in i + 1..chunk.len() {
-                    if shared[j].is_some() || chunk[j].severity == Severity::Low {
+                    if shared[j].is_some() || !pairable(chunk[j]) {
                         continue;
                     }
                     let Some(pair) = paired::Pair::new(&prepared[i].1, &prepared[j].1) else {
@@ -1458,16 +1477,29 @@ fn apply_outcomes(
         if status == Status::Confirmed {
             if let Some(impact) = severity {
                 f.severity = impact;
-                recalibrated |= proposed != impact;
+            }
+            let previous_id = narrowed.filter(|_| agentic).map(|change| {
+                let previous = f.id.clone();
+                change.replace(&mut f);
+                revised = true;
+                previous
+            });
+            // Independent ratings and narrowed diagnoses can both change priority.
+            // A continuation needs a verified change in impact before either can.
+            if let Some(prior) = &f.continuation {
+                let proven = prior.impact.as_ref().is_some_and(|change|
+                    evidence.impact_changed && f.reason.trim() != change.previous_reason.trim()
+                        && evidence.head.iter().any(|loc| loc.overlaps(&change.edit)));
+                if !proven {
+                    f.severity = prior.previous_severity;
+                }
+            }
+            recalibrated |= proposed != f.severity;
+            if let Some(previous) = previous_id {
+                crate::telemetry::record(json!({"kind":"review.finding_narrowed",
+                    "previous_id":previous, "finding_id":f.id,"severity":f.severity}))?;
             }
             if agentic {
-                if let Some(change) = narrowed {
-                    let previous = f.id.clone();
-                    change.replace(&mut f);
-                    revised = true;
-                    crate::telemetry::record(json!({"kind":"review.finding_narrowed",
-                        "previous_id":previous, "finding_id":f.id,"severity":f.severity}))?;
-                }
                 let (edit, lines) = fix
                     .filter(|change| change.replacement.len() <= 20)
                     .and_then(|change| crate::review::verified_suggestion(change, &f.location, diff))
@@ -1631,6 +1663,7 @@ mod tests {
 
     pub(super) fn candidate() -> Finding {
         Finding {
+            continuation: None,
             evidence_terms: vec![],
             id: "fixture".into(),
             title: "Data loss".into(),
@@ -1649,6 +1682,25 @@ mod tests {
                 end_line: 10,
             },
         }
+    }
+
+    #[test]
+    fn excerpt_impact_confirmation_requires_a_boolean_and_verified_sources() {
+        let sources = [Retrieved { path:"handler".into(), start_line:10, end_line:11,
+            content:"clearChoice()\nsend(previous)".into() }];
+        let mut data = json!({"status":"confirmed", "external_contract":false,"premise":"Stale input",
+            "evidence":[{"source":0,"quote":"clearChoice()","role":"trigger"},
+                        {"source":0,"quote":"send(previous)","role":"premise"}]});
+        let check = |data: &serde_json::Value| Check::from_verdict(
+            parse_verdict(&data.to_string()), &sources, &candidate().location, sources.len());
+        for flag in [json!(false), json!("true"), json!(null), json!(true)] {
+            data["impact_changed"] = flag.clone();
+            let result = check(&data);
+            assert_eq!(result.status, Status::Confirmed);
+            assert_eq!(result.evidence.impact_changed, flag == json!(true));
+        }
+        data["evidence"][1]["quote"] = json!("invented()");
+        assert!(!check(&data).evidence.impact_changed);
     }
 
     #[test]
@@ -1975,6 +2027,7 @@ mod tests {
             },
         ];
         let mut v = Verdict {
+            impact_changed: None,
             narrowed: None,
             code_fix: None,
             missing_terms: None,

@@ -81,9 +81,26 @@ pub enum Severity {
     Low,
 }
 
-/// Final, verified finding. Shape matches the Go `domain.Finding`.
+/// A mapped diagnosis can continue even when it never had an inline thread.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Continuation {
+    pub previous_severity: Severity,
+    /// Only the verifier needs the old explanation and the candidate causal edit.
+    #[serde(skip)]
+    pub(crate) impact: Option<ImpactChange>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ImpactChange {
+    pub previous_reason: String,
+    pub edit: Location,
+}
+
+/// Final, verified finding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<Continuation>,
     /// Discovery hints only. Never publish or restore model search terms.
     #[serde(skip)]
     pub(crate) evidence_terms: Vec<String>,
