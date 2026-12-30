@@ -7,9 +7,11 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
-- 2026-12-30 — Index eligible pinned files up to 8 MiB. Recheck files omitted by older size limits, bound concurrent reads and line buffering, and retain the smaller limit for review caches and auxiliary reads.
+## [0.3.41](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.40...v0.3.41) — 2026-12-30
 
-- 2026-12-30 — Batch pinned Git object transfers and local reads. Apply configured parallel document embedding to review snapshots, isolate gateway retries, report scan and embedding progress for deltas, and reuse verified file mappings across reviews of the same base without changing the published index.
+- Index eligible pinned files up to 8 MiB. Recheck files omitted by older size limits, bound concurrent reads and line buffering, and retain the smaller limit for review caches and auxiliary reads.
+
+- Batch pinned Git object transfers and local reads. Apply configured parallel document embedding to review snapshots, isolate gateway retries, report scan and embedding progress for deltas, and reuse verified file mappings across reviews of the same base without changing the published index.
 
 ## [0.3.40](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.39...v0.3.40) — 2026-12-29
 
