@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Compile natively on the builder, including when targeting amd64 on Apple Silicon.
-FROM --platform=$BUILDPLATFORM rust:1.100.0-bookworm AS build
+FROM --platform=$BUILDPLATFORM rust:1.100.1-bookworm AS build
 ARG TARGETARCH
 ARG BUILDARCH
 RUN test "$TARGETARCH" = amd64 && apt-get update \
