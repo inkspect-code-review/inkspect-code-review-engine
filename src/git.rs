@@ -10,7 +10,7 @@
 //! as the model prompt context and to build RAG queries. No raw file bytes
 //! leave this module except the diff hunks themselves.
 
-use crate::error::Result;
+use crate::error::{err, Code, Result};
 use crate::ignore::IgnorePolicy;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -66,6 +66,24 @@ async fn index_git_args<S>(repo_dir: &Path, args: &[S], token: &str, remaining: 
 where
     S: AsRef<OsStr>,
 {
+    run_index_git(repo_dir, args, token, remaining, None).await
+}
+
+pub(crate) const INDEX_BATCH_LIMIT: usize = 128;
+
+/// Batch commands receive only validated, pinned object IDs on stdin. Disable
+/// implicit lazy fetches so probing the local store never makes network calls.
+pub(crate) async fn index_batch(repo: &Path, args: &[&str], ids: &[&str], token: &str) -> Result<Vec<u8>> {
+    if ids.is_empty() || ids.len() > INDEX_BATCH_LIMIT || ids.iter().any(|id|
+        !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(err(Code::Source, "invalid indexing object IDs"));
+    }
+    let input = ids.join("\n") + "\n";
+    run_index_git(repo, args, token, None, Some(input.as_bytes())).await
+}
+
+async fn run_index_git<S: AsRef<OsStr>>(repo_dir: &Path, args: &[S], token: &str,
+    remaining: Option<u64>, input: Option<&[u8]>) -> Result<Vec<u8>> {
     use base64::Engine;
     let mut cmd = tokio::process::Command::new("git");
     cmd.kill_on_drop(true);
@@ -117,14 +135,15 @@ where
         Some("grep") => "source.git_grep",
         Some("ls-tree") => "source.git_ls_tree",
         Some("cat-file") => "source.git_cat_file",
+        Some("fetch") => "source.git_batch_fetch",
         _ => "source.git_read",
     };
-    if matches!(operation, "source.git_grep" | "source.git_rev_list") {
+    if input.is_some() || matches!(operation, "source.git_grep" | "source.git_rev_list") {
         // An optional verification lookup must not fetch a whole partial clone.
         cmd.env("GIT_NO_LAZY_FETCH", "1");
     }
     cmd.stdout(std::process::Stdio::piped());
-    crate::git_process::run(cmd, operation, remaining).await
+    crate::git_process::run_with_input(cmd, operation, remaining, input).await
 }
 
 /// Compute the diff between base and head. Both commits/trees are present in

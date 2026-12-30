@@ -35,6 +35,8 @@ pub type SnapshotFiles = BTreeMap<String, IndexedFile>;
 pub struct IndexedFile {
     pub blob: String,
     pub text: bool,
+    #[serde(default)]
+    pub checked_limit: u64,
     pub input_bytes: usize,
     /// Content/location key -> immutable Qdrant point, possibly from an earlier commit.
     pub points: BTreeMap<String, String>,
@@ -147,6 +149,17 @@ impl Qdrant {
     /// Fetch the repository manifest point. Returns None when no index exists.
     pub fn manifest(&self, ns: &Namespace, schema: &Schema) -> Result<Option<Manifest>> {
         self.read_manifest(ns, schema, Self::manifest_id(ns, schema), "manifest")
+    }
+
+    // A review cache is only a source of path + blob hints. It must never
+    // be resolved by active or archived snapshot lookups.
+    pub(super) fn review_cache_id(ns: &Namespace, schema: &Schema, base: &str) -> String {
+        super::hash::point_id(&GoJson::Array(vec![GoJson::s("review-cache-v1"),
+            ns.go_json(), schema.go_json(), GoJson::s(base)]))
+    }
+
+    pub(super) fn review_cache(&self, ns: &Namespace, schema: &Schema, base: &str) -> Result<Option<Manifest>> {
+        self.read_manifest(ns, schema, Self::review_cache_id(ns, schema, base), "review_cache")
     }
 
     fn archive_id(ns: &Namespace, schema: &Schema, snapshot: &str) -> String {
@@ -503,15 +516,15 @@ impl Qdrant {
             GoJson::s(snapshot),GoJson::s(page.to_string())]))
     }
 
-    pub(super) async fn attach_files(&self,ns:&Namespace,schema:&Schema,snapshot:&str,manifest:&mut serde_json::Value,files:SnapshotFiles)->Result<()> {
+    pub(super) async fn attach_files(&self,ns:&Namespace,schema:&Schema,snapshot:&str,manifest:&mut serde_json::Value,files:&SnapshotFiles)->Result<()> {
         if files.len()<512 && files.values().map(|f|f.points.len()).sum::<usize>()<8_192 {
             manifest["payload"]["files_v1"]=serde_json::json!(files);
             return Ok(());
         }
-        let mut entries=files.into_iter().peekable();
+        let mut entries=files.iter().peekable();
         let mut pages=Vec::new();
         while entries.peek().is_some() {
-            let mut page=SnapshotFiles::new();
+            let mut page=BTreeMap::new();
             let mut points=0;
             while page.len()<512 && points<8192 {
                 let Some((path,file))=entries.next() else {break};

@@ -29,6 +29,7 @@ use crate::ignore::IgnorePolicy;
 use crate::index_progress::{IndexProgress, Scan};
 
 use super::scratch::ScratchRecords;
+mod blobs;
 mod delta;
 mod source;
 pub(crate) use source::{accepts, candidate};
@@ -40,10 +41,16 @@ const CHUNK_BYTES: usize = 2400;
 const OVERLAP_LINES: usize = 8;
 const EMBED_BATCH: usize = 32;
 const EMBED_BATCH_BYTES: usize = 48_000;
+// Keep the smaller limit for review caches, auxiliary reads and edits.
+// Indexing and transient review reads both check the entire pinned source.
 pub(crate) const MAX_FILE_BYTES: u64 = 512 * 1024;
-// Review tools scan one pinned source at a time. Never index or cache these
-// larger bodies, and apply the same whole-file checks before selecting lines.
+const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REVIEW_BYTES: u64 = 8 * 1024 * 1024;
+
+fn reusable(file: &IndexedFile) -> bool {
+    // Older maps used text=false for both oversized and rejected files.
+    file.text || file.checked_limit >= MAX_INDEX_BYTES
+}
 
 /// Index the repository at `head_sha` from the prepared bare clone into Qdrant.
 /// Returns the number of chunks indexed. A repository with no eligible files
@@ -78,52 +85,73 @@ async fn collect_snapshot(
 }
 
 async fn collect_files(
-    repo_dir: &Path, tree: Vec<(String, String)>, mut files: SnapshotFiles, token: &str,
+    repo_dir: &Path, mut tree: Vec<(String, String)>, mut files: SnapshotFiles, token: &str,
     ignore: Option<&IgnorePolicy>, progress: &mut IndexProgress, max_input_bytes: usize,
     previous: Option<&Manifest>, concurrency: usize,
 ) -> Result<(ScratchRecords<Chunk>, SnapshotFiles)> {
     let previous_files = previous.and_then(|m| m.files.as_ref());
+    // A delta normally never visits unchanged paths. Recheck old negative
+    // entries too, but only after deletions and exclusions have been applied.
+    files.retain(|path, file| {
+        if reusable(file) { return true; }
+        tree.push((path.clone(), file.blob.clone()));
+        false
+    });
     let inherited: usize = files.values().map(|f| f.points.len()).sum();
     progress.chunks += inherited;
     progress.reused += inherited;
     let mut changed = ScratchRecords::new()?;
     progress.scan = Scan { measured: true, stage: "reading".into(), total: tree.len(), ..Scan::default() };
     progress.stage("reading", "Checking files against the previous index.".into());
-    // Bound lazy reads separately from embedding. Preserve tree order for scratch
-    // records and check exclusions and reusable blobs before scheduling any I/O.
-    let mut reads = stream::iter(tree).map(|(path, blob)| async move {
+    // Filter before touching Git. Each window needs at most one network fetch.
+    // Keep scratch writes ordered regardless of the order readers finish.
+    let promisor = !tree.is_empty() && crate::git::index_git(repo_dir,
+        &["config", "--bool", "--default=false", "remote.origin.promisor"], "").await? == b"true\n";
+    let mut entries = tree.into_iter().map(|(path, blob)| {
         let eligible = candidate(&path) && !ignore.is_some_and(|policy| policy.excluded(&path));
-        let cached = previous_files.and_then(|fs| fs.get(&path)).filter(|f| f.blob == blob);
-        let content = if eligible && cached.is_none() {
-            read_pinned_blob(repo_dir, &blob, token).await?.filter(|s| accepts(&path, s))
-        } else { None };
-        Ok::<_, crate::error::EngineError>((path, blob, eligible, cached, content))
-    }).buffered(concurrency.clamp(1, 4));
-    while let Some(read) = reads.next().await {
-        let (path, blob, eligible, cached, content) = read?;
-        progress.scan.processed += 1;
-        let mut count = 0;
-        if eligible {
-            if let Some(cached) = cached {
-                count = cached.points.len();
-                progress.reused += count;
-                progress.scan.read += usize::from(cached.text);
-                files.insert(path, cached.clone());
-            } else {
-                let mut file = IndexedFile { blob, text: content.is_some(), ..Default::default() };
-                if let Some(content) = content {
-                    let chunks = chunk_file(&path, &content);
-                    count = chunks.len();
-                    file.input_bytes = chunks.iter().map(|c| c.input().len()).sum();
-                    progress.scan.read += 1;
-                    changed.write(&chunks)?;
+        let cached = previous_files.and_then(|fs| fs.get(&path)).filter(|f| f.blob == blob && reusable(f));
+        blobs::Entry { path, blob, eligible, cached }
+    });
+    loop {
+        let window: Vec<_> = entries.by_ref().take(blobs::WINDOW).collect();
+        if window.is_empty() { break; }
+        let objects = window.iter().filter_map(blobs::Entry::needed).collect();
+        let sizes = &blobs::prepare(repo_dir, objects, promisor, token).await?;
+        let mut reads = stream::iter(blobs::groups(&window, sizes)).map(|group| async move {
+            let ids: std::collections::BTreeSet<_> = group.iter().filter_map(blobs::Entry::needed)
+                .filter(|id| sizes[*id] <= MAX_INDEX_BYTES).collect();
+            (group, blobs::read(repo_dir, &ids.into_iter().collect::<Vec<_>>(), sizes).await)
+        }).buffered(concurrency.clamp(1, 4));
+        while let Some((group, contents)) = reads.next().await {
+            let contents = contents?;
+            for entry in group {
+                let (path, blob) = (&entry.path, &entry.blob);
+                progress.scan.processed += 1;
+                let mut count = 0;
+                if entry.eligible {
+                    if let Some(cached) = entry.cached {
+                        count = cached.points.len();
+                        progress.reused += count;
+                        progress.scan.read += usize::from(cached.text);
+                        files.insert(path.clone(), cached.clone());
+                    } else {
+                        let content = contents.get(blob).filter(|s| accepts(path, s));
+                        let mut file = IndexedFile { blob: blob.clone(), text: content.is_some(), checked_limit: MAX_INDEX_BYTES, ..Default::default() };
+                        if let Some(content) = content {
+                            let chunks = chunk_file(path, content);
+                            count = chunks.len();
+                            file.input_bytes = chunks.iter().map(|c| c.input().len()).sum();
+                            progress.scan.read += 1;
+                            changed.write(&chunks)?;
+                        }
+                        files.insert(path.clone(), file);
+                    }
                 }
-                files.insert(path, file);
+                if count == 0 { progress.scan.skipped += 1; }
+                progress.chunks += count;
+                progress.reading(false);
             }
         }
-        if count == 0 { progress.scan.skipped += 1; }
-        progress.chunks += count;
-        progress.reading(false);
     }
     progress.scan.stage = "completed".into();
     progress.reading(true);
@@ -168,8 +196,21 @@ pub(crate) fn archived_review_base(db: &Qdrant, active: Option<&Manifest>, rev: 
     Some(archived)
 }
 
-/// Keep this review's file membership in memory. Only immutable chunk points
-/// are shared with concurrent reviews and the default-branch indexer.
+async fn save_review_cache(db: &Qdrant, rev: &SourceRevision, schema: &Schema,
+    base: &str, files: &SnapshotFiles, total: usize) -> Result<()> {
+    let ns = Namespace::for_revision(rev);
+    let snapshot = snapshot_id(rev, schema);
+    let mut point = manifest_point(&ns, schema, &snapshot, rev, total);
+    point["id"] = Qdrant::review_cache_id(&ns, schema, base).into();
+    point["payload"]["kind"] = "review_cache".into();
+    db.attach_files(&ns, schema, &snapshot, &mut point, files).await?;
+    db.upsert(schema, vec![point]).await
+}
+
+/// Only a verified base may supply inherited membership. On other branches
+/// re-list the pinned tree and recheck exclusions, paths and exact blob IDs
+/// against the latest completed review for this base. Concurrent writers can
+/// affect hit rate, never which files belong to a review.
 pub async fn review_snapshot(
     repo_dir: &Path, rev: &SourceRevision, schema: &Schema,
     embedder: &impl super::pull::DocumentVectors, qdrant: &Qdrant, token: &str,
@@ -177,13 +218,27 @@ pub async fn review_snapshot(
     previous: Option<&Manifest>, merge_base: &str,
 ) -> Result<Manifest> {
     qdrant.ensure(schema).await?;
-    let (changed, mut files) = if let Some(base) = review_base(previous, rev, schema, merge_base) {
+    let base = review_base(previous, rev, schema, merge_base);
+    let cacheable = base.is_none() && !merge_base.is_empty();
+    let cache = if cacheable {
+        qdrant.review_cache(&Namespace::for_revision(rev), schema, merge_base).ok().flatten()
+            .filter(|m| m.files.is_some() && m.revision.as_ref().is_some_and(|r|
+                r.same_repository(rev) && m.snapshot == snapshot_id(r, schema)))
+    } else { None };
+    let previous = cache.as_ref().or(previous);
+    let readers = 4;
+    let (changed, mut files) = if let Some(base) = base {
         let (tree, inherited) = delta::changes(repo_dir, merge_base, &rev.revision_id, token, base, ignore).await?;
-        collect_files(repo_dir, tree, inherited, token, ignore, progress, max_input_bytes, previous, 1).await?
+        collect_files(repo_dir, tree, inherited, token, ignore, progress, max_input_bytes, previous, readers).await?
     } else {
-        collect_snapshot(repo_dir, &rev.revision_id, token, ignore, progress, max_input_bytes, previous, 1).await?
+        collect_snapshot(repo_dir, &rev.revision_id, token, ignore, progress, max_input_bytes, previous, readers).await?
     };
+    progress.stage("embedding", format!("Indexing changes for {} review chunks.", progress.chunks));
     persist_store(changed, &mut files, previous, rev, schema, embedder, qdrant, progress).await?;
+    if cacheable && cache.as_ref().and_then(|m| m.revision.as_ref()) != Some(rev)
+        && save_review_cache(qdrant, rev, schema, merge_base, &files, progress.chunks).await.is_err() {
+        tracing::warn!("could not save review index cache");
+    }
     Ok(Manifest { snapshot: snapshot_id(rev, schema), revision: Some(rev.clone()), files: Some(files) })
 }
 
@@ -336,7 +391,7 @@ async fn publish_files(files: SnapshotFiles, rev: &SourceRevision, schema: &Sche
     // 3. Manifest LAST: this is what flips the active snapshot for readers.
     progress.stage("publishing", "Publishing the completed repository index.".into());
     let mut manifest = manifest_point(&namespace, schema, &snapshot, rev, total);
-    qdrant.attach_files(&namespace,schema,&snapshot,&mut manifest,files).await?;
+    qdrant.attach_files(&namespace,schema,&snapshot,&mut manifest,&files).await?;
     qdrant.upsert(schema, vec![manifest]).await?;
     progress.indexed = true;
     progress.stage("summarizing", "Index saved. Preparing the repository description.".into());
@@ -372,12 +427,12 @@ pub async fn scan_repository(
     progress.scan = Scan { measured: true, stage: "reading".into(), total: files.len(), ..Scan::default() };
     progress.stage("discovering", format!("Scanning files: {} found.", files.len()));
     progress.stage("reading", "Reading repository files.".into());
-    for (path, _) in files {
+    for (path, blob) in files {
         if !candidate(&path) || ignore.is_some_and(|policy| policy.excluded(&path)) {
             count_file(&path, None, progress);
             continue;
         }
-        let content = read_blob(repo_dir, head_sha, &path, token).await?;
+        let content = checked_blob(repo_dir, &blob, token, MAX_INDEX_BYTES).await?;
         count_file(&path, content.as_deref().filter(|s| accepts(&path, s)), progress);
     }
     progress.scan.stage = "completed".into();
@@ -480,22 +535,24 @@ fn chunk_file(path: &str, content: &str) -> Vec<Chunk> {
         h.update(content.as_bytes());
         hex::encode(h.finalize())
     };
-    let lines: Vec<&str> = split_keep_newlines(content);
-    // Skip the file if any single line exceeds the byte budget.
-    if lines.iter().any(|l| l.len() > CHUNK_BYTES) {
-        tracing::debug!(path, "skipping file: a line exceeds the chunk byte limit");
+    // Keep at most one window of offsets even for millions of short lines.
+    if content.split_inclusive('\n').any(|line| line.len() > CHUNK_BYTES) {
         return Vec::new();
     }
     let mut chunks = Vec::new();
-    let mut start = 0usize; // 0-based line index
-    while start < lines.len() {
-        let mut end = start;
-        let mut bytes = 0usize;
-        while end < lines.len() && end - start < CHUNK_LINES && bytes + lines[end].len() <= CHUNK_BYTES {
-            bytes += lines[end].len();
-            end += 1;
+    let mut start = 0usize;
+    let mut rest = content;
+    while !rest.is_empty() {
+        let mut offsets = [0; CHUNK_LINES + 1];
+        let mut count = 0;
+        for line in rest.split_inclusive('\n').take(CHUNK_LINES) {
+            let next = offsets[count] + line.len();
+            if next > CHUNK_BYTES { break; }
+            count += 1;
+            offsets[count] = next;
         }
-        let text: String = lines[start..end].concat();
+        let end = start + count;
+        let text = &rest[..offsets[count]];
         if !text.trim().is_empty() {
             let mut c = Chunk {
                 key: String::new(),
@@ -503,35 +560,17 @@ fn chunk_file(path: &str, content: &str) -> Vec<Chunk> {
                 start_line: (start + 1) as u32,
                 end_line: end as u32,
                 file_sha256: file_sha.clone(),
-                content: text,
+                content: text.to_owned(),
             };
             c.key = digest_string(&c.input());
             chunks.push(c);
         }
-        if end == lines.len() {
-            break;
-        }
-        start = (start + 1).max(end.saturating_sub(OVERLAP_LINES));
+        if text.len() == rest.len() { break; }
+        let advance = count.saturating_sub(OVERLAP_LINES).max(1);
+        start += advance;
+        rest = &rest[offsets[advance]..];
     }
     chunks
-}
-
-/// Split content into lines, each retaining its trailing '\n' (last line may
-/// have none). Matches the Go window input.
-fn split_keep_newlines(content: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let bytes = content.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            out.push(&content[start..=i]);
-            start = i + 1;
-        }
-    }
-    if start < content.len() {
-        out.push(&content[start..]);
-    }
-    out
 }
 
 /// Blob identity comes from the pinned tree, including on force-pushes and
@@ -751,6 +790,21 @@ mod tests {
         let chunks = chunk_file("a.rs", &content);
         assert!(!chunks.is_empty());
         assert_eq!(chunks[0].start_line, 1);
+    }
+
+    #[test]
+    fn large_windows_keep_exact_ranges_and_overlap_across_byte_boundaries() {
+        let line = "x".repeat(119) + "\r\n";
+        let content = line.repeat(5_500) + "last line";
+        let chunks = chunk_file("src/large.py", &content);
+        assert!(content.len() > MAX_FILE_BYTES as usize);
+        assert_eq!((chunks[0].start_line, chunks[0].end_line), (1, 19));
+        assert_eq!(chunks[1].start_line, 12);
+        assert!(chunks.iter().all(|c| c.content.len() <= CHUNK_BYTES && c.key == c.computed_key()));
+        let last = chunks.last().unwrap();
+        assert_eq!(last.end_line, 5501);
+        assert!(last.content.ends_with("\r\nlast line"));
+        assert!(chunk_file("src/large.py", &(content + &"z".repeat(CHUNK_BYTES))).is_empty());
     }
 
     #[test]

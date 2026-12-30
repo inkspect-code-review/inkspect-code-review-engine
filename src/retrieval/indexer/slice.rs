@@ -139,13 +139,13 @@ pub(in crate::retrieval) async fn run_at(
                 .as_ref()
                 .and_then(|m| m.files.as_ref())
                 .and_then(|f| f.get(&path))
-                .filter(|f| f.blob == blob)
+                .filter(|f| f.blob == blob && reusable(f))
             {
                 progress.chunks += old.points.len();
                 progress.reused += old.points.len();
                 old.clone()
             } else {
-                let content = read_pinned_blob(repo, &blob, token).await?.filter(|s| accepts(&path, s));
+                let content = checked_blob(repo, &blob, token, MAX_INDEX_BYTES).await?.filter(|s| accepts(&path, s));
                 let chunks = content
                     .as_ref()
                     .map(|text| chunk_file(&path, text))
@@ -160,6 +160,7 @@ pub(in crate::retrieval) async fn run_at(
                     IndexedFile {
                         blob,
                         text: content.is_some(),
+                        checked_limit: MAX_INDEX_BYTES,
                         input_bytes: bytes,
                         ..Default::default()
                     },
