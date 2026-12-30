@@ -499,6 +499,7 @@ pub async fn run(host: &HostConfig, path: &Path, base: Option<&str>) -> Result<R
             return Err(failure("local review exceeds the configured model budget"));
         }
         let job = ReviewJob {
+            source_origin: None,
             run_id: run_id.clone(),
             owner: "local".into(),
             repo: "local".into(),

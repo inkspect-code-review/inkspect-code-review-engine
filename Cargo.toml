@@ -41,6 +41,5 @@ aws-smithy-runtime-api = { version = "1", features = ["client"] }
 rsa = { version = "0.9", features = ["sha2"] }
 rand = "0.10"
 
-[dev-dependencies]
-# Build disposable Git object fixtures without touching a real checkout.
+# Git object identifiers for isolated, in-memory source manifests.
 sha1 = "0.10"

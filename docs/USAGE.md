@@ -1085,3 +1085,11 @@ review. For every non-English language, that same response translates all
 headings and publication labels. The engine saves those labels with the report
 and reuses them for later batches and rendering. An entirely excluded change skips inference and
 shows the PR title, revision and excluded file count.
+
+### Prepared source manifests
+
+`prepared --mode export --repo PATH --request input.json --out output.json` reads a pinned local object database with Git supporting `cat-file --batch-command`. Supply `revision`, `policy_revision` and optionally a list of `exclude` patterns. Only eligible regular text files are returned. The trusted host must verify both revisions and select the trusted policy revision before calling the command.
+
+`prepared --mode inspect --request input.json --out report.json` accepts a validated review job under `job`, an origin (`provider` and `instance`), and filtered `base` and `head` path-to-text maps. It verifies that the temporary trees can be read and compared. No source checkout or network credentials are required. The operator remains responsible for associating these filtered trees with the supplied original revision IDs.
+
+With a trusted `--config host.json`, `index` publishes a default-branch index, `review` uses indexed context and `projected-review` restricts tools to an externally selected set of files. The latter must include both versions of all edits and unchanged evidence on both sides. Only the indexed mode prepares a Qdrant snapshot. None of these commands publish comments.

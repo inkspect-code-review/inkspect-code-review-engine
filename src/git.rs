@@ -87,6 +87,7 @@ async fn run_index_git<S: AsRef<OsStr>>(repo_dir: &Path, args: &[S], token: &str
     use base64::Engine;
     let mut cmd = tokio::process::Command::new("git");
     cmd.kill_on_drop(true);
+    let routed = crate::prepared::route(repo_dir, args);
     cmd.arg("--no-pager")
         .arg("--no-replace-objects")
         .arg("-C")
@@ -104,8 +105,12 @@ async fn run_index_git<S: AsRef<OsStr>>(repo_dir: &Path, args: &[S], token: &str
             "protocol.https.allow=always",
             "-c",
             "submodule.recurse=false",
-        ])
-        .args(args);
+        ]);
+    if let Some(ref mapped) = routed {
+        cmd.args(mapped);
+    } else {
+        cmd.args(args);
+    }
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()))
         .env("HOME", repo_dir)
@@ -143,7 +148,11 @@ async fn run_index_git<S: AsRef<OsStr>>(repo_dir: &Path, args: &[S], token: &str
         cmd.env("GIT_NO_LAZY_FETCH", "1");
     }
     cmd.stdout(std::process::Stdio::piped());
-    crate::git_process::run_with_input(cmd, operation, remaining, input).await
+    let mut bytes = crate::git_process::run_with_input(cmd, operation, remaining, input).await?;
+    if routed.is_some() && operation == "source.git_grep" {
+        crate::prepared::restore_grep_labels(repo_dir, &mut bytes);
+    }
+    Ok(bytes)
 }
 
 /// Compute the diff between base and head. Both commits/trees are present in

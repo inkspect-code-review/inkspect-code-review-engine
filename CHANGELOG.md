@@ -7,6 +7,8 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+- 2026-12-28 — Add isolated, provider-scoped source manifests for filtered export, inspection, indexing and review without remote credentials.
+
 ## [0.3.41](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.40...v0.3.41) — 2026-12-30
 
 - Index eligible pinned files up to 8 MiB. Recheck files omitted by older size limits, bound concurrent reads and line buffering, and retain the smaller limit for review caches and auxiliary reads.
