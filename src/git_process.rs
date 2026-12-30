@@ -100,7 +100,12 @@ async fn stderr_tail(mut stream: impl AsyncRead + Unpin) -> std::io::Result<Vec<
     }
 }
 
-pub async fn run(mut cmd: Command, operation: &'static str, limit: Option<u64>) -> Result<Vec<u8>> {
+pub async fn run(cmd: Command, operation: &'static str, limit: Option<u64>) -> Result<Vec<u8>> {
+    run_with_input(cmd, operation, limit, None).await
+}
+
+pub async fn run_with_input(mut cmd: Command, operation: &'static str, limit: Option<u64>, input: Option<&[u8]>) -> Result<Vec<u8>> {
+    if input.is_some() { cmd.stdin(Stdio::piped()); }
     let mut child = cmd
         .kill_on_drop(true)
         .stderr(Stdio::piped())
@@ -122,7 +127,15 @@ pub async fn run(mut cmd: Command, operation: &'static str, limit: Option<u64>) 
         }
         Ok(bytes)
     };
-    let (bytes, stderr, status) = tokio::try_join!(
+    let stdin = child.stdin.take();
+    let ((), bytes, stderr, status) = tokio::try_join!(
+        async move {
+            use tokio::io::AsyncWriteExt;
+            if let (Some(mut pipe), Some(bytes)) = (stdin, input) {
+                pipe.write_all(bytes).await.map_err(|e| io_error(operation, "write stdin", e))?;
+            }
+            Ok(())
+        },
         read_stdout,
         async {
             stderr_tail(stderr)

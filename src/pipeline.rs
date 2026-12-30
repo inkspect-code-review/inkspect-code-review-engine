@@ -492,6 +492,9 @@ async fn retrieve(
         rc.adaptive_document_rate,
     )
     .await?;
+    let bedrock = if host.token_planned_review && host.require_indexed_context && host.prepare_review_snapshot {
+        bedrock.for_index(rc.index_concurrency, &rc.region)
+    } else { bedrock };
     let qdrant = Qdrant::from_env()?;
     let schema = Schema::cohere(rc.dimensions);
     let namespace = crate::retrieval::Namespace::for_revision(target);
@@ -506,7 +509,9 @@ async fn retrieve(
             let archived = crate::retrieval::indexer::archived_review_base(&qdrant, manifest.as_ref(), target, &schema, &job.base_sha);
             let previous = archived.as_ref().or(manifest.as_ref());
             let delta = crate::retrieval::indexer::review_base(previous, target, &schema, &job.base_sha).is_some();
-            if !delta { record_index_start()?; }
+            crate::telemetry::record(index_start_receipt(
+                target, previous.and_then(|m| m.revision.as_ref()),
+            ))?;
             let prepared = crate::retrieval::indexer::review_snapshot(
                 repo_dir, target, &schema, &bedrock, &qdrant, token, policy,
                 &mut progress, host.index_max_input_bytes, previous, &job.base_sha,

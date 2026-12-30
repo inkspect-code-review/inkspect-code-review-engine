@@ -317,6 +317,25 @@ async fn merged_tree_reuses_only_current_chunks_and_preserves_previous_sources()
     review_snapshot(dir.path(), &pr, &schema, &embed, &db, "", None,
         &mut fallback, 0, Some(&before), &next).await.unwrap();
     assert_eq!(fallback.scan.processed, 5);
+    // A non-default base never becomes an active or archived manifest. The
+    // next head checks every path, reuses exact blobs and drops excluded ones.
+    let cached = db.review_cache(&ns, &schema, &next).unwrap().unwrap();
+    assert_eq!(cached.revision.as_ref(), Some(&pr));
+    assert!(db.review_cache(&ns, &schema, &first).unwrap().is_none());
+    assert!(db.archived_manifest(&ns, &schema, &cached.snapshot).unwrap().is_none());
+    let other = tree(dir.path(), &[("keep.rs","keep"), ("edited.rs","different"),
+        ("added.rs","new file"),("nowignored.rs","excluded")]);
+    let other_pr = SourceRevision { revision_id: other, ..pr.clone() };
+    let other_policy = IgnorePolicy::parse(b"nowignored.rs\n").unwrap();
+    let mut warm = IndexProgress::default();
+    let other_view = review_snapshot(dir.path(), &other_pr, &schema, &embed, &db, "", Some(&other_policy),
+        &mut warm, 0, Some(&before), &next).await.unwrap();
+    assert_eq!((warm.scan.processed, warm.reused, warm.embedded), (4, 2, 1));
+    assert_eq!(other_view.files.unwrap().keys().cloned().collect::<Vec<_>>(), ["added.rs","edited.rs","keep.rs"]);
+    assert_eq!(db.manifest(&ns,&schema).unwrap().unwrap().revision.as_ref(), Some(&rev));
+    assert!(review_snapshot(dir.path(), &pr, &schema, &embed, &db, "", None,
+        &mut IndexProgress::default(), limit, Some(&before), &next).await.is_err());
+    assert_eq!(db.review_cache(&ns, &schema, &next).unwrap().unwrap().revision, Some(other_pr));
     // Older releases stored just a revision and snapshot. Their vectors must
     // remain reusable on the first incremental refresh after upgrading.
     let route = format!("{}/points", db.collection_route(&schema));

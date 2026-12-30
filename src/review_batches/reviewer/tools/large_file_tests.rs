@@ -136,7 +136,7 @@ async fn large_file_checks_apply_even_outside_the_requested_lines() {
 }
 
 #[tokio::test]
-async fn review_limit_is_separate_from_the_index_limit() {
+async fn transient_review_reads_stop_at_eight_mib() {
     let dir = tempfile::tempdir().unwrap();
     let mut bytes = b"first\r\n".to_vec();
     bytes.resize(8 * 1024 * 1024 + 1, b'x');

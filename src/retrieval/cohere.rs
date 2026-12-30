@@ -136,6 +136,9 @@ impl Bedrock {
                 let status = e.raw_response().map(|r| r.status().as_u16());
                 let reason = match status {
                     Some(429) => THROTTLED,
+                    Some(400) if e.raw_response()
+                        .and_then(|r| r.headers().get("x-amzn-errortype"))
+                        .and_then(|s| s.split(':').next()) == Some("ServiceQuotaExceededException") => THROTTLED,
                     Some(500..=599) | None => TRANSIENT,
                     _ => "embedding call failed",
                 };
@@ -183,8 +186,17 @@ impl Bedrock {
         loop {
             match self.embed_batch(texts, "search_document").await {
                 Err(e) if e.reason == THROTTLED => {
-                    self.document_rate.throttled()?;
-                    if attempt >= 3 { return Err(e); }
+                    if self.adaptive_document_rate && self.index_concurrency > 1 {
+                        // The gateway tracks availability per account. A rejected
+                        // batch must not freeze other jobs or in-flight batches.
+                        // Allow a minute-long quota window to turn over even
+                        // when every account rejects a batch without a hint.
+                        if attempt >= 5 { return Err(e); }
+                        tokio::time::sleep(std::time::Duration::from_secs(2 << attempt)).await;
+                    } else {
+                        self.document_rate.throttled()?;
+                        if attempt >= 3 { return Err(e); }
+                    }
                 }
                 Err(e) if e.reason == TRANSIENT && attempt < 3 => {
                     tokio::time::sleep(std::time::Duration::from_secs(4 << attempt)).await;

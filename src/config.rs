@@ -150,7 +150,7 @@ pub struct RetrievalConfig {
     /// without reserving a fixed local token allowance for every successful batch.
     #[serde(default)]
     pub adaptive_document_rate: bool,
-    /// Optional parallelism for full repository indexing. Zero keeps serial execution.
+    /// Optional parallelism for repository and review indexing. Zero keeps serial execution.
     #[serde(default)]
     pub index_concurrency: usize,
     pub region: String,
