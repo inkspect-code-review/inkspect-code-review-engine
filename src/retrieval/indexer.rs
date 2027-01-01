@@ -528,7 +528,7 @@ fn manifest_point(
 /// Window a file into chunks: up to 80 lines / 2400 bytes per window, 8-line
 /// overlap, skipping whitespace-only windows. Lines keep their trailing '\n'.
 /// A single line over 2400 bytes causes the whole file to be skipped.
-fn chunk_file(path: &str, content: &str) -> Vec<Chunk> {
+pub(crate) fn chunk_file(path: &str, content: &str) -> Vec<Chunk> {
     let file_sha = {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();

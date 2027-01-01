@@ -231,6 +231,10 @@ impl Default for SandboxConfig {
 /// validated to be 40-hex before any git operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewJob {
+    /// Bound only by the prepared-source entry point. Ordinary jobs cannot
+    /// substitute an external namespace through their serialized input.
+    #[serde(skip)]
+    pub source_origin: Option<(String, String)>,
     /// Review run id; also used as the finding-comment dedup key on GitHub.
     pub run_id: String,
     pub owner: String,
@@ -495,8 +499,8 @@ impl ReviewJob {
     pub fn target_revision(&self) -> crate::domain::SourceRevision {
         crate::domain::SourceRevision {
             tenant_id: self.tenant_id.clone(),
-            provider: "github".into(),
-            provider_instance: "github.com".into(),
+            provider: self.source_origin.as_ref().map_or_else(|| "github".into(), |s| s.0.clone()),
+            provider_instance: self.source_origin.as_ref().map_or_else(|| "github.com".into(), |s| s.1.clone()),
             repository_id: self.repository_id.clone(),
             revision_id: self.head_sha.clone(),
         }

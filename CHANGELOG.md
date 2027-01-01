@@ -7,6 +7,11 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.42](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.41...v0.3.42) — 2027-01-01
+
+- Export, inspect, index and review filtered source manifests with the new `prepared` command. Reports identify the source provider and instance. The engine can review the supplied files without remote credentials.
+- Keep tenant and repository information on paged index manifests. Test source exclusions and the reported revision and provider instance.
+
 ## [0.3.41](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.40...v0.3.41) — 2026-12-30
 
 - Index eligible pinned files up to 8 MiB. Recheck files omitted by older size limits, bound concurrent reads and line buffering, and retain the smaller limit for review caches and auxiliary reads.

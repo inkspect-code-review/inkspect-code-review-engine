@@ -534,7 +534,7 @@ impl Qdrant {
             let hash=hex::encode(Sha256::digest(serde_json::to_vec(&page).map_err(|_|err(Code::Retrieval,"invalid manifest page"))?));
             self.upsert(schema,vec![serde_json::json!({"id":Self::page_id(ns,schema,snapshot,&hash),
                 "vector":vec![0.0f32;schema.dimensions as usize],
-                "payload":{"kind":"manifest_page","snapshot":snapshot,"files":page}})]).await?;
+                "payload":{"kind":"manifest_page","namespace":{"tenant":ns.tenant,"repository":ns.repository},"snapshot":snapshot,"files":page}})]).await?;
             pages.push(hash);
         }
         manifest["payload"]["file_pages"]=serde_json::json!(pages);

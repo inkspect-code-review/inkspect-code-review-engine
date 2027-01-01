@@ -333,6 +333,7 @@ pub async fn run(host: &HostConfig, mut input: Input) -> Result<Output> {
     }
     let run_id = format!("S-{}", prompts::new_nonce());
     let job = ReviewJob {
+        source_origin: None,
         run_id: run_id.clone(),
         owner: "snapshot".into(),
         repo: "snapshot".into(),

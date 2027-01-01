@@ -21,6 +21,7 @@
 //!   auth; otherwise the standard AWS credential chain applies.
 
 mod audit;
+mod prepared;
 mod local;
 mod snapshot;
 mod byok;
@@ -70,6 +71,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Work with a filtered, provider-independent source manifest.
+    Prepared {
+        #[arg(long, value_parser = ["export", "inspect", "index", "review", "projected-review"])] mode: String,
+        #[arg(long)] request: PathBuf,
+        #[arg(long)] out: PathBuf,
+        #[arg(long)] config: Option<PathBuf>,
+        #[arg(long)] repo: Option<PathBuf>,
+    },
     /// Prepare a private local-review configuration; call a provider only with --run.
     Setup(setup::SetupOptions),
     /// Pass an environment-held provider key to a review through a private pipe.
@@ -165,6 +174,8 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli, run_id: &mut Option<String>) -> error::Result<()> {
     match cli.command {
+        Command::Prepared { mode, request, out, config, repo } =>
+            prepared::run(&mode, request, out, config, repo).await,
         Command::ReviewBench { config } => reviewbench::run(config).await,
         Command::Setup(options) => setup::prepare(options),
         Command::PrepareJob(options) => setup::prepare_job(options),
