@@ -7,6 +7,10 @@ link related commits where available; do not invent released version numbers.
 
 ## Unreleased
 
+## [0.3.43](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.42...v0.3.43) — 2027-01-02
+
+- Let prepared reviews verify fixes for prior findings on supplied source paths. Reject duplicate thread identifiers, out-of-scope paths and review history on indexing or inspection requests. Add regression tests for these boundaries.
+
 ## [0.3.42](https://github.com/inkspect-code-review/inkspect-code-review-engine/compare/v0.3.41...v0.3.42) — 2027-01-01
 
 - Export, inspect, index and review filtered source manifests with the new `prepared` command. Reports identify the source provider and instance. The engine can review the supplied files without remote credentials.

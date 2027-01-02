@@ -324,6 +324,15 @@ fn tree(root: &Path, files: &Files) -> Result<String> {
     }
     Ok(hex::encode(top.write(root)?))
 }
+// A mounted review can use a caller's prior findings as untrusted evidence.
+// The engine still has no provider credentials or publishing capability.
+fn valid_history(mode: &str, prior: &[crate::config::PriorFinding], base: &Files, head: &Files) -> bool {
+    let mut ids = std::collections::BTreeSet::new();
+    prior.is_empty() || (matches!(mode, "review" | "projected-review") && prior.iter().all(|finding| {
+        ids.insert(&finding.thread) && (base.contains_key(&finding.path) || head.contains_key(&finding.path))
+    }))
+}
+
 async fn process(mode: &str, input: Input, config: Option<PathBuf>) -> Result<Value> {
     let Input {
         mut job,
@@ -342,7 +351,7 @@ async fn process(mode: &str, input: Input, config: Option<PathBuf>) -> Result<Va
                 .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
     }) || job.publish_inline_comments
         || job.followup.is_some()
-        || !job.prior_findings.is_empty()
+        || !valid_history(mode, &job.prior_findings, &base, &head)
         || title.len() > 2048
         || body.len() > 32768
         || (mode == "index" && !base.is_empty())
@@ -427,6 +436,23 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_requires_unique_threads_on_supplied_review_paths() {
+        let prior = crate::config::PriorFinding {
+            thread: "2".into(), path: "lib.rs".into(), title: "Mismatch".into(),
+            reason: "Wrong total".into(), suggestion: "Recompute".into(),
+        };
+        let empty = Files::new();
+        let files = Files::from([("lib.rs".into(), "fn example() {}".into())]);
+        let one = std::slice::from_ref(&prior);
+        assert!(valid_history("review", one, &empty, &files));
+        assert!(valid_history("projected-review", one, &files, &empty));
+        assert!(!valid_history("index", one, &empty, &files));
+        assert!(!valid_history("inspect", one, &files, &files));
+        assert!(!valid_history("review", one, &empty, &empty));
+        assert!(!valid_history("review", &[prior.clone(),prior], &files, &files));
+    }
+
     #[test]
     fn rejects_unsafe_source() {
         for p in [

@@ -172,8 +172,7 @@ pub(crate) async fn review_prepared(
         ReviewSource::GitHub(token) => token,
         ReviewSource::Mounted(_) => {
             if host.review_strategy != crate::config::ReviewStrategy::Agentic || !host.token_planned_review
-                || job.publish_inline_comments || job.followup.is_some()
-                || !job.prior_findings.is_empty() {
+                || job.publish_inline_comments || job.followup.is_some() {
                 return Err(crate::error::err(Code::QueueInvalid, "invalid mounted review configuration"));
             }
             ""
